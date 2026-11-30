@@ -375,6 +375,39 @@ fn an_unconfirmed_owner_fails_the_initial_connect() {
 }
 
 #[test]
+fn an_unconfirmed_owner_on_every_endpoint_is_terminal() {
+    // Unlike a partial or mixed round, a round in which every endpoint lacks the
+    // capability fails at once, for a standalone sender and a pool borrow alike.
+    let first = OwnedByServer::spawn(&[(Answer::Ignore, Then::AckAll)]);
+    let second = OwnedByServer::spawn(&[(Answer::Ignore, Then::AckAll)]);
+    let addr = format!("127.0.0.1:{},127.0.0.1:{}", first.port, second.port);
+
+    let err = SenderBuilder::from_conf(format!("ws::addr={addr};owned_by={OWNER};"))
+        .unwrap()
+        .build()
+        .expect_err("a sender must not connect where no endpoint confirms its owner");
+    assert_eq!(err.code(), ErrorCode::ProtocolVersionError, "{err}");
+    assert_eq!(err.msg(), unconfirmed_owner_message(second.port, NO_ECHO));
+
+    let db = QuestDb::connect(&format!(
+        "ws::addr={addr};owned_by={OWNER};\
+         sender_pool_min=0;sender_pool_max=1;query_pool_min=0;pool_reap=manual;"
+    ))
+    .unwrap();
+    let err = db.borrow_direct_column_sender().unwrap_err();
+    assert_eq!(err.code(), ErrorCode::ProtocolVersionError, "{err}");
+    assert_eq!(err.msg(), unconfirmed_owner_message(second.port, NO_ECHO));
+
+    // Each walk dialled every endpoint exactly once.
+    let two_walks = [
+        Some(OWNER_ENCODED.to_owned()),
+        Some(OWNER_ENCODED.to_owned()),
+    ];
+    assert_eq!(first.owned_by_requests(), two_walks);
+    assert_eq!(second.owned_by_requests(), two_walks);
+}
+
+#[test]
 fn an_unconfirmed_owner_and_a_replica_report_role_mismatch() {
     let old = OwnedByServer::spawn(&[(Answer::Ignore, Then::AckAll)]);
     let (replica, worker) = spawn_role_reject_upgrade_server(1, "REPLICA");
