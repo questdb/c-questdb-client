@@ -206,11 +206,28 @@ fn serve(
         return;
     }
 
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
     let mut next_wire_seq = 0u64;
     while !stop.load(Ordering::SeqCst) {
+        // Wait for the next frame in short slices, so the loop sees `stop`, but
+        // read the frame itself under the long timeout. A short one could
+        // expire in the middle of the frame and lose the bytes read so far, and
+        // the next read would parse the rest of the frame as a new one.
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+        match stream.peek(&mut [0u8; 1]) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         match read_frame(&mut stream) {
-            Ok((_, 0x8, _)) => break,
             Ok((_, 0x2, _)) => {
                 if matches!(then, Then::DropAfterFirstFrame) {
                     break;
@@ -220,13 +237,8 @@ fn serve(
                 }
                 next_wire_seq += 1;
             }
+            Ok((_, 0x8, _)) | Err(_) => break,
             Ok(_) => {}
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(_) => break,
         }
     }
 }
