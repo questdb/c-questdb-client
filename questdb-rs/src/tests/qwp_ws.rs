@@ -1287,6 +1287,20 @@ fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut predicate: F) -> bool {
     predicate()
 }
 
+/// Bounds a background-orphan close test from the start of the close until
+/// the orphan's slot is reusable again. The pool stops a stalled worker after
+/// its 2.5s graceful drain and 0.5s stop grace; the remaining 7s absorb a
+/// stalled CI host. A worker the close failed to interrupt keeps its slot
+/// until its socket times out (the 15s default `auth_timeout` during the
+/// upgrade, the 30s `request_timeout` after it) or the mock's
+/// [`STALLED_ORPHAN_PARK`] expires, all later than this.
+const ORPHAN_CLOSE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long a stalled-orphan mock waits for the test's explicit release. It
+/// outlasts [`ORPHAN_CLOSE_DEADLINE`], so a slow pass still releases the mock
+/// and an expired park cannot free a worker in time for the test to pass.
+const STALLED_ORPHAN_PARK: Duration = Duration::from_secs(30);
+
 fn reopen_orphan_before_deadline(conf: &str, deadline: Instant) -> crate::ingress::Sender {
     loop {
         match SenderBuilder::from_conf(conf).unwrap().build() {
@@ -1848,7 +1862,7 @@ fn spawn_stalled_background_orphan_drain_server() -> (u16, mpsc::Receiver<Vec<u8
         // lets a slow CI host time out before the test gets to release.
         // Tests release best-effort for the same reason: an expired park has
         // dropped the receiver, which is not a product failure.
-        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        let _ = release_rx.recv_timeout(STALLED_ORPHAN_PARK);
     });
 
     (port, rx, release_tx)
@@ -1877,7 +1891,7 @@ fn spawn_stalled_background_orphan_connect_server() -> (
         assert!(request.ends_with(b"\r\n\r\n"));
         accepted_tx.send(()).unwrap();
         assert_ne!(
-            release_rx.recv_timeout(Duration::from_secs(10)),
+            release_rx.recv_timeout(STALLED_ORPHAN_PARK),
             Err(mpsc::RecvTimeoutError::Timeout),
             "stalled-connect mock expired before explicit release"
         );
@@ -1909,7 +1923,7 @@ fn spawn_stalled_first_background_orphan_connect_server() -> (
         assert!(request.ends_with(b"\r\n\r\n"));
         accepted_tx.send(listener.try_clone().unwrap()).unwrap();
         assert_ne!(
-            release_rx.recv_timeout(Duration::from_secs(10)),
+            release_rx.recv_timeout(STALLED_ORPHAN_PARK),
             Err(mpsc::RecvTimeoutError::Timeout),
             "stalled-connect mock expired before explicit release"
         );
@@ -1956,7 +1970,7 @@ fn spawn_blocked_background_orphan_send_server() -> (
         // Expiry invalidates the blocked-send premise; the test joins this
         // thread to surface it. Disconnection is allowed for panic cleanup.
         assert_ne!(
-            release_rx.recv_timeout(Duration::from_secs(10)),
+            release_rx.recv_timeout(STALLED_ORPHAN_PARK),
             Err(mpsc::RecvTimeoutError::Timeout),
             "blocked-send mock expired before explicit release"
         );
@@ -6549,7 +6563,7 @@ fn qwp_ws_background_orphan_close_is_bounded_and_leaves_orphan_recoverable() {
     let elapsed = started.elapsed();
 
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < ORPHAN_CLOSE_DEADLINE,
         "background orphan shutdown took {elapsed:?}"
     );
     assert!(!orphan_slot.join(".failed").exists());
@@ -6607,7 +6621,7 @@ fn qwp_ws_background_orphan_close_interrupts_stalled_connect() {
     sender.close_drain().unwrap();
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < ORPHAN_CLOSE_DEADLINE,
         "background orphan shutdown took {elapsed:?}"
     );
 
@@ -6618,7 +6632,7 @@ fn qwp_ws_background_orphan_close_interrupts_stalled_connect() {
         sf_dir.path().display()
     );
     let mut recover_sender =
-        reopen_orphan_before_deadline(&recover_conf, started + Duration::from_secs(5));
+        reopen_orphan_before_deadline(&recover_conf, started + ORPHAN_CLOSE_DEADLINE);
     recover_sender.close_drain().unwrap();
     let recovered = recover_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(recovered.received_frames.len(), 1);
@@ -6647,14 +6661,14 @@ fn qwp_ws_background_orphan_close_does_not_dial_next_slot() {
         .unwrap();
     let listener = listener_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-    // The mock parks on the stalled orphan for 10s. Without a bound here, a
-    // close that waited for that park to expire would still find no second
-    // dial and pass.
+    // The mock parks on the stalled orphan for `STALLED_ORPHAN_PARK`. Without
+    // a bound here, a close that waited for that park to expire would still
+    // find no second dial and pass.
     let started = Instant::now();
     sender.close_drain().unwrap();
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < ORPHAN_CLOSE_DEADLINE,
         "background orphan shutdown took {elapsed:?}"
     );
 
@@ -6668,8 +6682,7 @@ fn qwp_ws_background_orphan_close_does_not_dial_next_slot() {
              sf_dir={};sender_id={slot};sf_max_segment_bytes=256;sf_max_total_bytes=1024;",
             sf_dir.path().display()
         );
-        let reopened =
-            reopen_orphan_before_deadline(&reopen_conf, started + Duration::from_secs(5));
+        let reopened = reopen_orphan_before_deadline(&reopen_conf, started + ORPHAN_CLOSE_DEADLINE);
         drop(reopened);
     }
     assert!(slot_has_sfa_file(&sf_dir.path().join("orphan-a")));
@@ -6708,7 +6721,7 @@ fn qwp_ws_background_orphan_close_interrupts_blocked_send() {
     sender.close_drain().unwrap();
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < ORPHAN_CLOSE_DEADLINE,
         "background orphan shutdown waited for the socket write timeout: {elapsed:?}"
     );
 
@@ -6718,7 +6731,7 @@ fn qwp_ws_background_orphan_close_interrupts_blocked_send() {
          sf_dir={};sender_id=orphan;sf_max_segment_bytes=16777216;",
         sf_dir.path().display()
     );
-    let reopened = reopen_orphan_before_deadline(&reopen_conf, started + Duration::from_secs(5));
+    let reopened = reopen_orphan_before_deadline(&reopen_conf, started + ORPHAN_CLOSE_DEADLINE);
     drop(reopened);
     assert!(slot_has_sfa_file(&sf_dir.path().join("orphan")));
 
