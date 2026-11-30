@@ -120,6 +120,13 @@ drainers included, and the server checks it there:
   A failed multi-host round can instead report a retryable role or transport
   error from another endpoint. See the [compatibility matrix](COMPATIBILITY.md).
 
+An orphan drainer replays queued data with the adopting sender's credentials
+and `owned_by`, not the original publisher's. If the adopter leaves `owned_by`
+unset, it requests no owner even if the publisher named one. With
+`drain_orphans=on`, use separate `sf_dir` directories for backlogs that must
+retain different owners. Distinct `sender_id` values name separate slots but
+do not prevent one sender from adopting another's slot.
+
 The server checks the owner again before it creates each table or column: if
 the principal may no longer name it, the write is rejected with a security
 error and nothing is created. Writing to existing tables and columns needs no

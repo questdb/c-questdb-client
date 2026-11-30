@@ -44,7 +44,10 @@ A multi-host connect round returns `protocol_version_error` for this capability
 gap only if every configured endpoint reports a protocol-version error. For
 example, in a two-host round where an old primary omits the echo, the round
 returns `role_mismatch` if the other host is a replica or `socket_error` if
-it is unreachable. Both mixed failures remain retryable.
+it is unreachable. Both mixed failures remain retryable. If a reconnect or
+pool borrow tries only part of the list and each endpoint it tries lacks the
+capability, it returns a retryable `socket_error` naming the last endpoint
+and its upgrade failure.
 
 Before the server release is published, QWP/WebSocket release qualification
 must include a full system-test pass against the approved QuestDB 10.0

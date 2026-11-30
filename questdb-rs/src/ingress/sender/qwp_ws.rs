@@ -3652,7 +3652,7 @@ pub(crate) fn connect_qwp_ws_endpoint_round<A: QwpWsHealthAccess>(
                 }
                 if err.code() == crate::ErrorCode::ProtocolVersionError {
                     version_reject_count += 1;
-                    last_version_reject = Some(err);
+                    last_version_reject = Some((idx, err));
                 } else {
                     last_transport_failure = Some((idx, err));
                 }
@@ -3660,15 +3660,23 @@ pub(crate) fn connect_qwp_ws_endpoint_round<A: QwpWsHealthAccess>(
         }
     }
 
-    // ProtocolVersionError is terminal, so it wins only when every configured
-    // endpoint failed with it in THIS round -- counted against endpoints.len()
-    // because rounds can be partial (a reconnect round skips the endpoint whose
-    // mid-stream failure triggered it). Anything less -- a rolling upgrade
-    // where the rest of the fleet is transiently down -- must stay retryable.
-    if version_reject_count == endpoints.len()
-        && let Some(err) = last_version_reject
-    {
-        return Err(err);
+    if let Some((idx, err)) = last_version_reject {
+        // A capability failure is terminal only if this walk saw it on every
+        // configured endpoint. A previous connection or another pool borrower
+        // may already have claimed some endpoints in the shared round.
+        if version_reject_count == endpoints.len() {
+            return Err(err);
+        }
+        if last_role_mismatch.is_none() && last_transport_failure.is_none() {
+            // Keep a partial walk retryable, but report the actual upgrade
+            // failure rather than announcing that all endpoints are unreachable.
+            let endpoint = &endpoints[idx];
+            let msg = format!(
+                "QWP/WebSocket partial connection round; last endpoint {}:{} failed: {err}",
+                endpoint.host, endpoint.port
+            );
+            return Err(err.reclassified(crate::ErrorCode::SocketError, msg));
+        }
     }
     if qwp_ws.request_durable_ack.is_enabled() && role_reject_count == endpoints.len() {
         let role_reject = last_role_mismatch

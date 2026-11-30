@@ -513,6 +513,36 @@ fn an_orphan_drainer_names_the_owner() {
 }
 
 #[test]
+fn an_orphan_drainer_records_an_owner_refusal_without_blaming_credentials() {
+    let reason = "owned_by refused: caf\u{e9} team does not exist";
+    let sf_dir = tempfile::TempDir::new().unwrap();
+    seed_orphan_slot(sf_dir.path());
+    let server = OwnedByServer::spawn(&[
+        (Answer::Confirm, Then::AckAll),
+        (Answer::Refuse(reason), Then::AckAll),
+    ]);
+    let mut sender = SenderBuilder::from_conf(orphan_drain_conf(server.port, sf_dir.path()))
+        .unwrap()
+        .build()
+        .unwrap();
+    let slot = sf_dir.path().join("orphan");
+    let last_error = slot.join(".last_error");
+    assert!(wait_until(Duration::from_secs(10), || {
+        sender.drive_once().unwrap();
+        last_error.is_file()
+    }));
+    let message = std::fs::read_to_string(last_error).unwrap();
+    assert!(message.contains("given up for this session"), "{message}");
+    assert!(
+        message.contains(&format!("HTTP status 403 [reason={reason}]")),
+        "{message}"
+    );
+    assert!(!message.contains("credential"), "{message}");
+    assert!(slot_has_sfa_file(&slot));
+    assert!(!slot.join(".failed").exists());
+}
+
+#[test]
 fn an_orphan_drainer_retries_a_server_that_does_not_confirm_the_owner() {
     // As after any failed connect, the drainer keeps the slot and dials again
     // later: the server may yet be upgraded to one that confirms the owner.
@@ -585,6 +615,46 @@ fn an_orphan_drainer_retires_its_slot_when_a_reconnect_does_not_confirm_the_owne
     );
     assert!(!sender.must_close());
     assert_orphan_slot_kept(&orphan_slot, server.port);
+}
+
+#[test]
+fn a_partial_pool_walk_reports_the_unconfirmed_owner_and_stays_retryable() {
+    use crate::ingress::ConnectionEventKind::{Connected, EndpointAttemptFailed, Reconnected};
+
+    let current = OwnedByServer::spawn(&[(Answer::Confirm, Then::AckAll)]);
+    let legacy = OwnedByServer::spawn(&[(Answer::Ignore, Then::AckAll)]);
+    let conf = format!(
+        "ws::addr=127.0.0.1:{},127.0.0.1:{};owned_by={OWNER};\
+         sender_pool_min=0;sender_pool_max=2;query_pool_min=0;pool_reap=manual;",
+        current.port, legacy.port
+    );
+    let (tx, rx) = mpsc::channel();
+    let db = QuestDb::connect_with_listener(
+        &conf,
+        Arc::new(move |event| tx.send(event.kind).unwrap()),
+        0,
+    )
+    .unwrap();
+
+    // Keep the first lease: the second borrow has to dial, and only the
+    // legacy endpoint is unclaimed in this round.
+    let _first = db.borrow_direct_column_sender().unwrap();
+    let err = db.borrow_direct_column_sender().unwrap_err();
+    assert_eq!(err.code(), ErrorCode::SocketError, "{err}");
+    assert!(
+        err.msg()
+            .contains(&unconfirmed_owner_message(legacy.port, NO_ECHO)),
+        "{err}"
+    );
+    assert!(!err.msg().contains("all endpoints unreachable"), "{err}");
+
+    let _next = db
+        .borrow_direct_column_sender()
+        .expect("a fresh round reaches the confirming endpoint");
+    // The failed attempt is visible, but there was no fleet-wide outage.
+    for kind in [Connected, EndpointAttemptFailed, Reconnected] {
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), kind);
+    }
 }
 
 #[test]

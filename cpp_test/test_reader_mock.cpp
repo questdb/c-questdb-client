@@ -1966,7 +1966,7 @@ TEST_CASE(
     qm::Script s = {qm::ActionReject401{}};
     qm::MockServer srv({s});
 
-    const std::string conf = "ws::addr=" + srv.addr() + ";";
+    const std::string conf = "ws::addr=" + srv.addr() + ";owned_by=team_a;";
     line_sender_utf8 c{conf.size(), conf.c_str()};
     questdb_error* err = nullptr;
     qwp_reader* r = qwp_reader_from_conf(c, &err);
