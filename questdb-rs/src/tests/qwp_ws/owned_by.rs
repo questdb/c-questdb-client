@@ -470,6 +470,32 @@ fn a_refused_owner_fails_the_initial_connect_with_the_server_reason() {
 }
 
 #[test]
+fn a_refusal_does_not_reveal_the_token_it_echoes() {
+    // A server or a proxy may echo the request in its reason, the credential
+    // included. The reason reaches the error, and from there events, logs and
+    // an orphan slot's `.last_error`, so the token must not.
+    const TOKEN: &str = "sentinel-secret-token";
+    let server = OwnedByServer::spawn(&[(
+        Answer::Refuse("owned_by refused [Authorization: Bearer sentinel-secret-token]"),
+        Then::AckAll,
+    )]);
+    let conf = format!(
+        "ws::addr=127.0.0.1:{};token={TOKEN};owned_by={OWNER};",
+        server.port
+    );
+    let err = SenderBuilder::from_conf(conf)
+        .unwrap()
+        .build()
+        .expect_err("a refused owner must fail the connect");
+    assert_eq!(err.code(), ErrorCode::AuthError);
+    assert_eq!(
+        err.msg(),
+        "WebSocket upgrade authentication failed: HTTP status 403 \
+         [reason=owned_by refused [Authorization: Bearer [redacted credential]]]"
+    );
+}
+
+#[test]
 fn owned_by_is_sent_again_on_a_reconnect() {
     // The owner travels in every upgrade, so the tables a re-established
     // connection auto-creates get it too.

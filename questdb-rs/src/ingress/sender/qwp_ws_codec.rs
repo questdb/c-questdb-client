@@ -27,6 +27,8 @@
 //! buffer-in / buffer-out, so the same routines drive both transports without
 //! coupling them to a particular runtime.
 
+use std::borrow::Cow;
+
 use crate::error;
 use crate::ingress::QwpWsRoleReject;
 use crate::ingress::conf::DurableAckTiers;
@@ -231,16 +233,45 @@ fn extract_server_max_batch_size(headers: &crate::ws::handshake::Headers) -> usi
         .unwrap_or(0)
 }
 
-/// Cap on the body bytes of a rejected upgrade read for its reason, before the
-/// reason itself is capped for display.
+/// Cap, in bytes, on the text of a rejected upgrade's body read for its
+/// reason, before the reason itself is capped for display.
 const MAX_REJECT_REASON_BYTES: usize = 4096;
+
+/// What [`redact_credential`] leaves in place of a credential.
+const REDACTED_CREDENTIAL: &str = "[redacted credential]";
+
+/// The credential of an `Authorization` header value: what follows its
+/// scheme, such as the token of `Bearer <token>`.
+fn authorization_credential(header: &str) -> &str {
+    header
+        .split_once(' ')
+        .map_or(header, |(_, credential)| credential)
+        .trim()
+}
+
+/// `text` with every occurrence of `credential` replaced by
+/// [`REDACTED_CREDENTIAL`].
+fn redact_credential<'a>(text: &'a str, credential: &str) -> Cow<'a, str> {
+    if credential.is_empty() || !text.contains(credential) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.replace(credential, REDACTED_CREDENTIAL))
+}
 
 /// The plain-text body of a rejected upgrade, sanitized for display, or `None`
 /// when the response carried none. QuestDB explains some refusals there: a
 /// 403 for an `owned_by` the principal may not name, for instance, which would
 /// otherwise read like a rejected credential. Only a `text/plain` body that
 /// arrived whole, as its `Content-Length` declares it, counts.
-fn upgrade_reject_reason(reject: &crate::ws::handshake::HttpReject) -> Option<String> {
+///
+/// A server or a proxy may echo the request in that body, so the credential of
+/// `auth_header`, the `Authorization` value the request carried, is redacted
+/// from it: the reason reaches errors, connection events, logs and an orphan
+/// slot's `.last_error`, none of which may show a secret.
+fn upgrade_reject_reason(
+    reject: &crate::ws::handshake::HttpReject,
+    auth_header: Option<&str>,
+) -> Option<String> {
     let content_type = reject.headers.find_ci("content-type")?;
     let media_type = content_type.split(';').next()?.trim_matches([' ', '\t']);
     if !media_type.eq_ignore_ascii_case("text/plain") {
@@ -251,17 +282,24 @@ fn upgrade_reject_reason(reject: &crate::ws::handshake::HttpReject) -> Option<St
         .find_ci("content-length")?
         .parse::<usize>()
         .ok()?;
-    let body = reject.body.get(..length)?;
-    let body = &body[..body.len().min(MAX_REJECT_REASON_BYTES)];
-    let reason = sanitize_error_text(String::from_utf8_lossy(body).trim());
+    let body = String::from_utf8_lossy(reject.body.get(..length)?);
+    // Redact before either cap: a cap that cuts the credential keeps a part of
+    // it, which no longer matches.
+    let body = redact_credential(&body, auth_header.map_or("", authorization_credential));
+    let body = &body[..body.floor_char_boundary(MAX_REJECT_REASON_BYTES)];
+    let reason = sanitize_error_text(body.trim());
     let reason = reason.trim();
     (!reason.is_empty()).then(|| reason.to_owned())
 }
 
 /// The ` [reason=...]` suffix of a rejected upgrade's error, empty when the
 /// response carried no reason, see [`upgrade_reject_reason`].
-fn upgrade_reject_reason_detail(reject: &crate::ws::handshake::HttpReject) -> String {
-    upgrade_reject_reason(reject).map_or_else(String::new, |reason| format!(" [reason={reason}]"))
+fn upgrade_reject_reason_detail(
+    reject: &crate::ws::handshake::HttpReject,
+    auth_header: Option<&str>,
+) -> String {
+    upgrade_reject_reason(reject, auth_header)
+        .map_or_else(String::new, |reason| format!(" [reason={reason}]"))
 }
 
 /// Map a non-101 HTTP response (from
@@ -269,9 +307,11 @@ fn upgrade_reject_reason_detail(reject: &crate::ws::handshake::HttpReject) -> St
 /// ingress error code. Handles QWP-specific 421 role rejection (carries
 /// X-QuestDB-Role / X-QuestDB-Zone hints), 401/403 auth failure, and
 /// falls back to a generic SocketError for everything else. The two latter
-/// name the server's reason when the response carried one.
+/// name the server's reason when the response carried one, without the
+/// credential of `auth_header`, the `Authorization` value the request carried.
 pub(super) fn classify_qwp_handshake_reject(
     reject: crate::ws::handshake::HttpReject,
+    auth_header: Option<&str>,
 ) -> crate::Error {
     if reject.status == 401 || reject.status == 403 {
         // A Bearer challenge's `error` decides whether the 401 is worth a
@@ -287,7 +327,7 @@ pub(super) fn classify_qwp_handshake_reject(
             "WebSocket upgrade authentication failed: HTTP status {}{}{}",
             reject.status,
             detail,
-            upgrade_reject_reason_detail(&reject)
+            upgrade_reject_reason_detail(&reject, auth_header)
         )
         .with_ws_http_status(reject.status)
         .with_bearer_challenge_error(bearer_error);
@@ -322,14 +362,18 @@ pub(super) fn classify_qwp_handshake_reject(
         SocketError,
         "WebSocket upgrade failed: HTTP status {}{}",
         reject.status,
-        upgrade_reject_reason_detail(&reject)
+        upgrade_reject_reason_detail(&reject, auth_header)
     )
     .with_ws_http_status(reject.status)
 }
 
 /// Map a [`crate::ws::handshake::HandshakeError`] from the shared handshake
-/// module to the matching ingress error.
-pub(super) fn handshake_error_to_ingress(e: crate::ws::handshake::HandshakeError) -> crate::Error {
+/// module to the matching ingress error. `auth_header` is the `Authorization`
+/// value the upgrade request carried, see [`classify_qwp_handshake_reject`].
+pub(super) fn handshake_error_to_ingress(
+    e: crate::ws::handshake::HandshakeError,
+    auth_header: Option<&str>,
+) -> crate::Error {
     use crate::ws::handshake::HandshakeError;
     match e {
         HandshakeError::Io(io) => {
@@ -349,7 +393,7 @@ pub(super) fn handshake_error_to_ingress(e: crate::ws::handshake::HandshakeError
         HandshakeError::Protocol(msg) => {
             error::fmt!(SocketError, "WebSocket upgrade failed: {}", msg)
         }
-        HandshakeError::HttpStatus(reject) => classify_qwp_handshake_reject(reject),
+        HandshakeError::HttpStatus(reject) => classify_qwp_handshake_reject(reject, auth_header),
         HandshakeError::BadAccept => error::fmt!(
             SocketError,
             "WebSocket upgrade failed: invalid Sec-WebSocket-Accept"
@@ -803,25 +847,32 @@ mod tests {
     }
 
     fn rejected_upgrade(status: u16, headers: &[(&str, &str)], body: &[u8]) -> crate::Error {
-        classify_qwp_handshake_reject(HttpReject {
-            status,
-            headers: Headers::from_pairs(headers.iter().copied()),
-            body: body.to_vec(),
-        })
+        classify_qwp_handshake_reject(
+            HttpReject {
+                status,
+                headers: Headers::from_pairs(headers.iter().copied()),
+                body: body.to_vec(),
+            },
+            None,
+        )
     }
 
     /// A rejection whose body is the plain-text `reason`, described by its own
     /// headers.
-    fn rejected_upgrade_with_reason(status: u16, reason: &str) -> crate::Error {
+    fn reject_with_reason(status: u16, reason: &str) -> HttpReject {
         let length = reason.len().to_string();
-        rejected_upgrade(
+        HttpReject {
             status,
-            &[
+            headers: Headers::from_pairs([
                 ("Content-Type", "text/plain"),
                 ("Content-Length", length.as_str()),
-            ],
-            reason.as_bytes(),
-        )
+            ]),
+            body: reason.as_bytes().to_vec(),
+        }
+    }
+
+    fn rejected_upgrade_with_reason(status: u16, reason: &str) -> crate::Error {
+        classify_qwp_handshake_reject(reject_with_reason(status, reason), None)
     }
 
     #[test]
@@ -962,6 +1013,73 @@ mod tests {
                 "x".repeat(253)
             )
         );
+    }
+
+    /// A token long enough to tell apart from the text around it.
+    const TOKEN: &str = "sentinel-secret-token";
+
+    #[test]
+    fn classify_qwp_handshake_reject_redacts_the_credential_from_the_reason() {
+        // A server or a proxy may echo the request in its rejection, the
+        // credential included, whatever the status.
+        let bearer = format!("Bearer {TOKEN}");
+        let reason = format!("token {TOKEN} refused [Authorization: {bearer}]");
+        let redacted =
+            "token [redacted credential] refused [Authorization: Bearer [redacted credential]]";
+        for (status, message) in [
+            (
+                401,
+                "WebSocket upgrade authentication failed: HTTP status 401",
+            ),
+            (
+                403,
+                "WebSocket upgrade authentication failed: HTTP status 403",
+            ),
+            (400, "WebSocket upgrade failed: HTTP status 400"),
+        ] {
+            let err =
+                classify_qwp_handshake_reject(reject_with_reason(status, &reason), Some(&bearer));
+            assert_eq!(err.msg(), format!("{message} [reason={redacted}]"));
+        }
+
+        // The encoded pair of Basic authentication, too.
+        let err = classify_qwp_handshake_reject(
+            reject_with_reason(403, "refused [Authorization: Basic dXNlcjpwYXNz]"),
+            Some("Basic dXNlcjpwYXNz"),
+        );
+        assert_eq!(
+            err.msg(),
+            "WebSocket upgrade authentication failed: HTTP status 403 \
+             [reason=refused [Authorization: Basic [redacted credential]]]"
+        );
+
+        // A reason without the credential is kept whole.
+        let err = classify_qwp_handshake_reject(
+            reject_with_reason(403, "owned_by refused: bob is not in group team"),
+            Some(&bearer),
+        );
+        assert_eq!(
+            err.msg(),
+            "WebSocket upgrade authentication failed: HTTP status 403 \
+             [reason=owned_by refused: bob is not in group team]"
+        );
+    }
+
+    #[test]
+    fn classify_qwp_handshake_reject_redacts_the_credential_before_capping_the_reason() {
+        // Either cap would cut the token after its first 8 characters,
+        // "sentinel", and keep them: the 256 characters displayed, and the
+        // 4096 bytes of the body read for the reason, shown here because
+        // nothing before the token is displayable.
+        let bearer = format!("Bearer {TOKEN}");
+        for padding in ["x".repeat(245), "\u{7}".repeat(4088)] {
+            let err = classify_qwp_handshake_reject(
+                reject_with_reason(401, &format!("{padding}{TOKEN}")),
+                Some(&bearer),
+            );
+            assert!(err.msg().contains("[reason="), "{}", err.msg());
+            assert!(!err.msg().contains("sentinel"), "{}", err.msg());
+        }
     }
 
     #[test]
@@ -1157,7 +1275,7 @@ mod tests {
             ]),
             body: vec![],
         };
-        let err = classify_qwp_handshake_reject(reject);
+        let err = classify_qwp_handshake_reject(reject, None);
         assert_eq!(err.code(), crate::ErrorCode::RoleMismatch);
         assert!(err.msg().contains("role=PRIMARY_CATCHUP"));
         assert!(err.msg().contains("zone=az-a"));
@@ -1174,7 +1292,7 @@ mod tests {
             headers: Headers::from_pairs([("X-QuestDB-Role", "PRIMARY_CATCHUP")]),
             body: vec![],
         };
-        let err = classify_qwp_handshake_reject(reject);
+        let err = classify_qwp_handshake_reject(reject, None);
         assert_eq!(err.code(), crate::ErrorCode::RoleMismatch);
         assert!(err.msg().contains("role=PRIMARY_CATCHUP"));
         assert!(!err.msg().contains("zone="));
@@ -1191,7 +1309,7 @@ mod tests {
                 headers: Headers::default(),
                 body: vec![],
             };
-            let err = classify_qwp_handshake_reject(reject);
+            let err = classify_qwp_handshake_reject(reject, None);
             assert_eq!(err.code(), crate::ErrorCode::AuthError);
             assert_eq!(err.ws_http_status(), Some(status));
             assert!(
@@ -1212,7 +1330,7 @@ mod tests {
                 headers: Headers::default(),
                 body: vec![],
             };
-            let err = classify_qwp_handshake_reject(reject);
+            let err = classify_qwp_handshake_reject(reject, None);
             assert_eq!(err.code(), crate::ErrorCode::SocketError);
             assert_eq!(err.ws_http_status(), Some(status));
             assert!(err.qwp_ws_role_reject().is_none());

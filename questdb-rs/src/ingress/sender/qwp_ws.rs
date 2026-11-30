@@ -2844,7 +2844,7 @@ pub(crate) fn perform_upgrade<S: Read + Write>(
         None,
     );
     let handshake = crate::ws::handshake::upgrade(stream, host_header, codec::WS_PATH, &extras)
-        .map_err(codec::handshake_error_to_ingress)?;
+        .map_err(|err| codec::handshake_error_to_ingress(err, auth_header))?;
     let result = codec::validate_qwp_handshake_headers(
         &handshake.headers,
         max_version,
@@ -3346,7 +3346,7 @@ pub(crate) fn establish_connection(
         let mut tls_stream = rustls::Stream::new(&mut conn, &mut tcp);
         let handshake =
             crate::ws::handshake::upgrade(&mut tls_stream, &host_header, codec::WS_PATH, &extras)
-                .map_err(codec::handshake_error_to_ingress)?;
+                .map_err(|err| codec::handshake_error_to_ingress(err, auth_header))?;
         let handshake_result = codec::validate_qwp_handshake_headers(
             &handshake.headers,
             max_version,
@@ -3370,7 +3370,7 @@ pub(crate) fn establish_connection(
         );
         let handshake =
             crate::ws::handshake::upgrade(&mut tcp, &host_header, codec::WS_PATH, &extras)
-                .map_err(codec::handshake_error_to_ingress)?;
+                .map_err(|err| codec::handshake_error_to_ingress(err, auth_header))?;
         let handshake_result = codec::validate_qwp_handshake_headers(
             &handshake.headers,
             max_version,
