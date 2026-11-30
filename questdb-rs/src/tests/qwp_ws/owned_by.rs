@@ -377,6 +377,47 @@ fn an_unconfirmed_owner_and_a_replica_report_role_mismatch() {
 }
 
 #[test]
+fn an_unconfirmed_owner_and_an_unreachable_endpoint_report_all_endpoints_unreachable() {
+    use crate::ingress::ConnectionEventKind::{AllEndpointsUnreachable, EndpointAttemptFailed};
+
+    // The walk tried every endpoint, so it is not a partial round: it reports the
+    // transport failure and the fleet-wide event, as it would without an owner.
+    let old = OwnedByServer::spawn(&[(Answer::Ignore, Then::AckAll)]);
+    let unreachable = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let conf = format!(
+        "ws::addr=127.0.0.1:{},127.0.0.1:{unreachable};owned_by={OWNER};\
+         sender_pool_min=0;sender_pool_max=1;query_pool_min=0;pool_reap=manual;",
+        old.port
+    );
+    let (tx, rx) = mpsc::channel();
+    let db = QuestDb::connect_with_listener(
+        &conf,
+        Arc::new(move |event| tx.send(event.kind).unwrap()),
+        0,
+    )
+    .unwrap();
+
+    let err = db.borrow_direct_column_sender().unwrap_err();
+    assert_eq!(err.code(), ErrorCode::SocketError, "{err}");
+    let expected_prefix = format!(
+        "QWP/WebSocket all endpoints unreachable; last endpoint 127.0.0.1:{unreachable} \
+         failed: "
+    );
+    assert!(err.msg().starts_with(&expected_prefix), "{err}");
+    assert_eq!(old.owned_by_requests(), [Some(OWNER_ENCODED.to_owned())]);
+    for kind in [
+        EndpointAttemptFailed,
+        EndpointAttemptFailed,
+        AllEndpointsUnreachable,
+    ] {
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), kind);
+    }
+}
+
+#[test]
 fn an_unconfirmed_owner_is_not_retried_by_a_sync_initial_connect() {
     // A sync initial connect retries a failed connect within its budget, but
     // not a server without the capability: that is the caller's to see now.
