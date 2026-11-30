@@ -2416,9 +2416,12 @@ int64_t line_sender_now_micros(void);
 #define questdb_connection_event_failed_over 3u
 #define questdb_connection_event_endpoint_attempt_failed 4u
 #define questdb_connection_event_all_endpoints_unreachable 5u
-/** The server rejected the credential the client presented: HTTP 401 or 403
- *  on the WebSocket upgrade. `host` / `port` are set and `cause_code` is
- *  `line_sender_error_auth_error`; one event per connect round. Before a
+/** The server refused the WebSocket upgrade with HTTP 401 or 403. A 403 can
+ *  also mean that the server refused the owner requested with `owned_by`
+ *  (see `line_sender_opts_owned_by()`), even when the credential is valid or
+ *  none is configured: `cause_msg` then carries the server's reason, such as
+ *  `[reason=owned_by refused: ...]`. `host` / `port` are set and `cause_code`
+ *  is `line_sender_error_auth_error`; one event per connect round. Before a
  *  sender's first connection, and for a connect the caller waits for (a pool
  *  borrow), it is terminal. Once connected, a store-and-forward sender keeps
  *  reconnecting with capped backoff and keeps its unacknowledged data,
