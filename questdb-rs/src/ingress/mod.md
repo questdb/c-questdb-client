@@ -346,9 +346,13 @@ reason: QuestDB Open Source refuses every owner, as it cannot set one. If a
 server does not confirm the owner, the client rejects that upgrade with
 [`ErrorCode::ProtocolVersionError`](crate::ErrorCode::ProtocolVersionError)
 rather than write without the owner. A multi-host round fails with that code
-only if every configured endpoint answers without the confirmation. Otherwise
-its error is retryable: a role or transport error from another endpoint, or,
-when a reconnect or pool borrow tried only part of the list, an
+only if every configured endpoint answers without the confirmation. A 401
+or 403 from any endpoint ends the round with an
+[`ErrorCode::AuthError`](crate::ErrorCode::AuthError), which is terminal
+before the sender's first connection and for a pool borrow; once connected, a
+store-and-forward sender keeps retrying it. Otherwise the round's error is
+retryable: a role or transport error from another endpoint, or, when a
+reconnect or pool borrow tried only part of the list, an
 [`ErrorCode::SocketError`](crate::ErrorCode::SocketError) naming the last
 endpoint it tried and the missing confirmation. Other transports reject
 `owned_by`.

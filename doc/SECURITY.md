@@ -118,8 +118,11 @@ drainers included, and the server checks it there:
 - A server that predates `owned_by` ignores it. The client rejects that
   upgrade with `protocol_version_error` rather than write without the owner.
   A multi-host round fails with that code only if every configured endpoint
-  answers without the confirmation, and with a retryable error otherwise. See
-  the [compatibility matrix](COMPATIBILITY.md).
+  answers without the confirmation. A 401 or 403 from any endpoint ends the
+  round with `auth_error`, which is terminal before the sender's first
+  connection and for a pool borrow; once connected, a store-and-forward
+  sender keeps retrying it. Otherwise the round's error is retryable. See the
+  [compatibility matrix](COMPATIBILITY.md).
 
 An orphan drainer replays queued data with the adopting sender's credentials
 and `owned_by`, not the original publisher's. If the adopter leaves `owned_by`

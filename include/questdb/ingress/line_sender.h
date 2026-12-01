@@ -1801,10 +1801,14 @@ bool line_sender_opts_token_y(
  * client rejects that upgrade with `line_sender_error_protocol_version_error`
  * rather than write without the owner. A multi-host round fails with that
  * code only if every configured endpoint answers without the confirmation.
- * Otherwise its error is retryable: a role or transport error from another
- * endpoint, or, when a reconnect or pool borrow tried only part of the list,
- * a `line_sender_error_socket_error` naming the last endpoint it tried and
- * the missing confirmation.
+ * A 401 or 403 from any endpoint ends the round with
+ * `line_sender_error_auth_error`, which is terminal before the sender's first
+ * connection and for a pool borrow; once connected, a store-and-forward
+ * sender keeps retrying it (see `questdb_connection_event_auth_failed`).
+ * Otherwise the round's error is retryable: a role or transport error from
+ * another endpoint, or, when a reconnect or pool borrow tried only part of
+ * the list, a `line_sender_error_socket_error` naming the last endpoint it
+ * tried and the missing confirmation.
  *
  * Equivalent to the `owned_by` connect-string key. This setting is only
  * supported for `line_sender_protocol_ws` and `line_sender_protocol_wss`;

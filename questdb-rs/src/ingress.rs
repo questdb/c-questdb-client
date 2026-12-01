@@ -2135,11 +2135,15 @@ impl SenderBuilder {
     /// [`ProtocolVersionError`](crate::ErrorCode::ProtocolVersionError) rather
     /// than write without the owner. A multi-host round fails with that code
     /// only if every configured endpoint answers without the confirmation.
-    /// Otherwise its error is retryable: a role or transport error from
-    /// another endpoint, or, when a reconnect or pool borrow tried only part
-    /// of the list, a [`SocketError`](crate::ErrorCode::SocketError) naming
-    /// the last endpoint it tried and the missing confirmation. Requires
-    /// QuestDB Enterprise with access control.
+    /// A 401 or 403 from any endpoint ends the round with an
+    /// [`AuthError`](crate::ErrorCode::AuthError), which is terminal before
+    /// the sender's first connection and for a pool borrow; once connected, a
+    /// store-and-forward sender keeps retrying it. Otherwise the round's error
+    /// is retryable: a role or transport error from another endpoint, or,
+    /// when a reconnect or pool borrow tried only part of the list, a
+    /// [`SocketError`](crate::ErrorCode::SocketError) naming the last
+    /// endpoint it tried and the missing confirmation. Requires QuestDB
+    /// Enterprise with access control.
     ///
     /// Connect-string key: `owned_by`. Only supported for QWP/WebSocket.
     pub fn owned_by(self, owner: &str) -> Result<Self> {
