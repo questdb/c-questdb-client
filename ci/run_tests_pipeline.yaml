@@ -328,6 +328,7 @@ stages:
             displayName: "Cleanup /tmp leftovers"
           - bash: |
               set -eux
+              bash ci/use_hetzner_apt_mirror.sh
               sudo apt-get update
               # Ubuntu 24.04's python3-numpy is 1.26 which caps NPY_MAXDIMS at 32;
               # the >32-dim sender-rejection test (TestSender.test_f64_arr_max_dims)
@@ -488,6 +489,7 @@ stages:
             displayName: "Cleanup /tmp leftovers"
           - bash: |
               set -eux
+              bash ci/use_hetzner_apt_mirror.sh
               sudo apt-get update
               sudo apt-get install -y --no-install-recommends cmake python3-pip
               sudo python3 -m pip install --break-system-packages 'numpy>=2' pyarrow polars
