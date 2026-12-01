@@ -2133,9 +2133,13 @@ impl SenderBuilder {
     /// server's reason. If a server does not confirm the owner, the client
     /// rejects that upgrade with a
     /// [`ProtocolVersionError`](crate::ErrorCode::ProtocolVersionError) rather
-    /// than write without the owner. A failed multi-host round can instead
-    /// report a retryable role or transport error from another endpoint.
-    /// Requires QuestDB Enterprise with access control.
+    /// than write without the owner. A multi-host round fails with that code
+    /// only if every configured endpoint answers without the confirmation.
+    /// Otherwise its error is retryable: a role or transport error from
+    /// another endpoint, or, when a reconnect or pool borrow tried only part
+    /// of the list, a [`SocketError`](crate::ErrorCode::SocketError) naming
+    /// the last endpoint it tried and the missing confirmation. Requires
+    /// QuestDB Enterprise with access control.
     ///
     /// Connect-string key: `owned_by`. Only supported for QWP/WebSocket.
     pub fn owned_by(self, owner: &str) -> Result<Self> {

@@ -2913,7 +2913,9 @@ pub unsafe extern "C" fn line_sender_opts_token_y(
 /// The owner is sent on the WebSocket upgrade of every connection. A server
 /// that refuses it fails the connection with `line_sender_error_auth_error`,
 /// naming its reason, and one that does not confirm it, as a server without
-/// the feature does, with `line_sender_error_protocol_version_error`.
+/// the feature does, with `line_sender_error_protocol_version_error`. A
+/// multi-host round fails with the latter only if every configured endpoint
+/// answers without the confirmation, and with a retryable error otherwise.
 ///
 /// Equivalent to the `owned_by` connect-string key. QWP/WebSocket only: other
 /// protocols, and an empty or blank owner, return a config error.

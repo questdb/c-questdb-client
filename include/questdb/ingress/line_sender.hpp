@@ -1601,8 +1601,12 @@ public:
      * whose message carries the server's reason. If a server does not confirm
      * the owner, the client rejects that upgrade with
      * `error_code::protocol_version_error` rather than write without the owner.
-     * A failed multi-host round can instead report a retryable role or
-     * transport error from another endpoint.
+     * A multi-host round fails with that code only if every configured
+     * endpoint answers without the confirmation. Otherwise its error is
+     * retryable: a role or transport error from another endpoint, or, when a
+     * reconnect or pool borrow tried only part of the list, an
+     * `error_code::socket_error` naming the last endpoint it tried and the
+     * missing confirmation.
      *
      * Equivalent to the `owned_by` connect-string key. This setting is only
      * supported for `protocol::ws` and `protocol::wss`: other protocols, and

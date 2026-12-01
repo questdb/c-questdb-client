@@ -117,8 +117,9 @@ drainers included, and the server checks it there:
   refuse every owner the same way.
 - A server that predates `owned_by` ignores it. The client rejects that
   upgrade with `protocol_version_error` rather than write without the owner.
-  A failed multi-host round can instead report a retryable role or transport
-  error from another endpoint. See the [compatibility matrix](COMPATIBILITY.md).
+  A multi-host round fails with that code only if every configured endpoint
+  answers without the confirmation, and with a retryable error otherwise. See
+  the [compatibility matrix](COMPATIBILITY.md).
 
 An orphan drainer replays queued data with the adopting sender's credentials
 and `owned_by`, not the original publisher's. If the adopter leaves `owned_by`

@@ -345,9 +345,13 @@ orphan drainers included. A server that refuses it fails the connection with
 reason: QuestDB Open Source refuses every owner, as it cannot set one. If a
 server does not confirm the owner, the client rejects that upgrade with
 [`ErrorCode::ProtocolVersionError`](crate::ErrorCode::ProtocolVersionError)
-rather than write without the owner. A failed multi-host round can instead
-report a retryable role or transport error from another endpoint. Other
-transports reject `owned_by`.
+rather than write without the owner. A multi-host round fails with that code
+only if every configured endpoint answers without the confirmation. Otherwise
+its error is retryable: a role or transport error from another endpoint, or,
+when a reconnect or pool borrow tried only part of the list, an
+[`ErrorCode::SocketError`](crate::ErrorCode::SocketError) naming the last
+endpoint it tried and the missing confirmation. Other transports reject
+`owned_by`.
 
 ## Encryption on the Wire: TLS
 
