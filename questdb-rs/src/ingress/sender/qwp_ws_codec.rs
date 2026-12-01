@@ -1015,6 +1015,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn classify_qwp_handshake_reject_cuts_a_long_reason_on_a_char_boundary() {
+        // Byte 4096 of each body falls inside a character: a two-byte \u{e9}, or
+        // the three-byte U+FFFD that replaces an invalid byte. Cutting there
+        // must not panic, which through the C API would abort the host.
+        let prefix = "x".repeat(MAX_REJECT_REASON_BYTES - 1);
+        let tails: [&[u8]; 2] = ["\u{e9} tail".as_bytes(), b"\xff tail"];
+        for tail in tails {
+            let body = [prefix.as_bytes(), tail].concat();
+            let length = body.len().to_string();
+            let err = rejected_upgrade(
+                403,
+                &[
+                    ("Content-Type", "text/plain"),
+                    ("Content-Length", length.as_str()),
+                ],
+                &body,
+            );
+            assert_eq!(
+                err.msg(),
+                format!(
+                    "WebSocket upgrade authentication failed: HTTP status 403 [reason={}...]",
+                    "x".repeat(253)
+                ),
+                "{tail:?}"
+            );
+        }
+    }
+
     /// A token long enough to tell apart from the text around it.
     const TOKEN: &str = "sentinel-secret-token";
 

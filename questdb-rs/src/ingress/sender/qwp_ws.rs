@@ -5682,9 +5682,9 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// Completes the upgrade on `stream` with the `X-QWP-Owned-By` echo of
-    /// the owner the request named, or without it when `confirm` is false.
-    fn upgrade_with_owned_by_echo(stream: &mut (impl Read + Write), confirm: bool) {
+    /// Reads an upgrade request from `stream`, up to the blank line that ends
+    /// its headers.
+    fn read_upgrade_request(stream: &mut impl Read) -> String {
         let mut request = Vec::new();
         let mut chunk = [0u8; 256];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -5692,14 +5692,24 @@ mod tests {
             assert!(read > 0, "client closed before sending the upgrade request");
             request.extend_from_slice(&chunk[..read]);
         }
-        let request = String::from_utf8(request).unwrap();
-        let header = |name: &str| {
-            request.split("\r\n").find_map(|line| {
-                let (key, value) = line.split_once(':')?;
-                key.eq_ignore_ascii_case(name)
-                    .then(|| value.trim().to_owned())
-            })
-        };
+        String::from_utf8(request).unwrap()
+    }
+
+    /// The value of the header `name` in an upgrade `request`, matched
+    /// case-insensitively.
+    fn upgrade_request_header(request: &str, name: &str) -> Option<String> {
+        request.split("\r\n").find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
+        })
+    }
+
+    /// Completes the upgrade on `stream` with the `X-QWP-Owned-By` echo of
+    /// the owner the request named, or without it when `confirm` is false.
+    fn upgrade_with_owned_by_echo(stream: &mut (impl Read + Write), confirm: bool) {
+        let request = read_upgrade_request(stream);
+        let header = |name: &str| upgrade_request_header(&request, name);
         let accept = crate::ws::crypto::compute_accept(&header("Sec-WebSocket-Key").unwrap());
         let owned_by = header("X-QWP-Owned-By").unwrap();
         let echo = if confirm {
@@ -5719,46 +5729,79 @@ mod tests {
         stream.flush().unwrap();
     }
 
-    #[test]
-    fn tls_upgrade_requires_the_owned_by_echo() {
+    /// Refuses the upgrade on `stream` with a 403 whose plain-text reason
+    /// echoes the request's `Authorization` header, as a proxy may.
+    fn refuse_upgrade_echoing_authorization(stream: &mut (impl Read + Write)) {
+        let request = read_upgrade_request(stream);
+        let authorization = upgrade_request_header(&request, "Authorization").unwrap();
+        let reason = format!("refused [Authorization: {authorization}]");
+        let response = format!(
+            "HTTP/1.1 403 Forbidden\r\n\
+             Content-Type: text/plain\r\n\
+             Content-Length: {}\r\n\
+             \r\n\
+             {reason}",
+            reason.len()
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    }
+
+    /// Connects with `establish_connection` to a one-shot TLS mock, configured
+    /// by a `wss` connect string with the extra `settings`, and returns the
+    /// mock's port and the outcome. After the TLS handshake, `answer` responds
+    /// to the upgrade request.
+    fn establish_tls_connection_to_mock(
+        settings: &str,
+        answer: impl FnOnce(&mut rustls::Stream<'_, rustls::ServerConnection, std::net::TcpStream>)
+        + Send
+        + 'static,
+    ) -> (u16, crate::Result<()>) {
         use std::net::{Ipv4Addr, TcpListener};
 
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_config = test_tls_server_config();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut conn = rustls::ServerConnection::new(server_config).unwrap();
+            answer(&mut rustls::Stream::new(&mut conn, &mut peer));
+        });
+
+        let mut root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        root.pop();
+        root.push("tls_certs/server_rootCA.pem");
+        let builder = crate::ingress::SenderBuilder::from_conf(format!(
+            "wss::addr=localhost:{port};tls_roots={};{settings}",
+            root.display()
+        ))
+        .unwrap();
+        let (use_tls, tls_settings, qwp_ws, auth_header) =
+            builder.resolve_qwp_ws_ingredients().unwrap();
+        let result = establish_connection(
+            "localhost",
+            &port.to_string(),
+            use_tls,
+            tls_settings,
+            QwpWsConnectKind::Foreground,
+            &qwp_ws,
+            auth_header.as_deref(),
+            None,
+        );
+        server.join().unwrap();
+        (port, result.map(|_| ()))
+    }
+
+    #[test]
+    fn tls_upgrade_requires_the_owned_by_echo() {
         for confirm in [true, false] {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let server_config = test_tls_server_config();
-            let server = std::thread::spawn(move || {
-                let (mut peer, _) = listener.accept().unwrap();
-                peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                let mut conn = rustls::ServerConnection::new(server_config).unwrap();
-                let mut tls_stream = rustls::Stream::new(&mut conn, &mut peer);
-                upgrade_with_owned_by_echo(&mut tls_stream, confirm);
-            });
-
-            let mut root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            root.pop();
-            root.push("tls_certs/server_rootCA.pem");
-            let builder = crate::ingress::SenderBuilder::from_conf(format!(
-                "wss::addr=localhost:{port};tls_roots={};owned_by=team_a;",
-                root.display()
-            ))
-            .unwrap();
-            let (use_tls, tls_settings, qwp_ws, auth_header) =
-                builder.resolve_qwp_ws_ingredients().unwrap();
-            let result = establish_connection(
-                "localhost",
-                &port.to_string(),
-                use_tls,
-                tls_settings,
-                QwpWsConnectKind::Foreground,
-                &qwp_ws,
-                auth_header.as_deref(),
-                None,
-            );
-            server.join().unwrap();
-
+            let (port, result) =
+                establish_tls_connection_to_mock("owned_by=team_a;", move |stream| {
+                    upgrade_with_owned_by_echo(stream, confirm)
+                });
             match result {
-                Ok(_) => assert!(confirm, "connected without the owned_by echo"),
+                Ok(()) => assert!(confirm, "connected without the owned_by echo"),
                 Err(err) => {
                     assert!(!confirm, "{err}");
                     assert_eq!(err.code(), crate::ErrorCode::ProtocolVersionError);
@@ -5774,6 +5817,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_tls_refusal_does_not_reveal_the_token_it_echoes() {
+        // The wss twin of `a_refusal_does_not_reveal_the_token_it_echoes`: the
+        // TLS branch of `establish_connection` must pass on the credential it
+        // sent too, or the reason it reports keeps the token.
+        let (_, result) =
+            establish_tls_connection_to_mock("token=sentinel-secret-token;", |stream| {
+                refuse_upgrade_echoing_authorization(stream)
+            });
+        let err = result.expect_err("a refused upgrade must fail the connection");
+        assert_eq!(err.code(), crate::ErrorCode::AuthError);
+        assert_eq!(
+            err.msg(),
+            "WebSocket upgrade authentication failed: HTTP status 403 \
+             [reason=refused [Authorization: Bearer [redacted credential]]]"
+        );
     }
 
     #[test]
