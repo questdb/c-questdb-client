@@ -114,6 +114,7 @@ stages:
             displayName: "Cleanup /tmp leftovers"
           - bash: |
               set -eux
+              bash ci/use_hetzner_apt_mirror.sh
               sudo apt-get update
               sudo apt-get install -y --no-install-recommends cmake python3-pip
               sudo python3 -m pip install --break-system-packages 'numpy>=2' pyarrow polars
