@@ -1804,11 +1804,15 @@ bool line_sender_opts_token_y(
  * A 401 or 403 from any endpoint ends the round with
  * `line_sender_error_auth_error`, which is terminal before the sender's first
  * connection and for a pool borrow; once connected, a store-and-forward
- * sender keeps retrying it (see `questdb_connection_event_auth_failed`).
- * Otherwise the round's error is retryable: a role or transport error from
- * another endpoint, or, when a reconnect or pool borrow tried only part of
- * the list, a `line_sender_error_socket_error` naming the last endpoint it
- * tried and the missing confirmation.
+ * sender keeps retrying it (see `questdb_connection_event_auth_failed`). If
+ * acquiring a replacement credential after a 401 fails, the round ends with
+ * the token provider's error instead, ordinarily
+ * `line_sender_error_socket_error` (see
+ * `questdb_connection_event_credential_unavailable`). Otherwise the round's
+ * error is retryable: a role or transport error from another endpoint, or,
+ * when a reconnect or pool borrow tried only part of the list, a
+ * `line_sender_error_socket_error` naming the last endpoint it tried and the
+ * missing confirmation.
  *
  * Equivalent to the `owned_by` connect-string key. This setting is only
  * supported for `line_sender_protocol_ws` and `line_sender_protocol_wss`;

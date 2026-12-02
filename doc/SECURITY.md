@@ -121,8 +121,11 @@ drainers included, and the server checks it there:
   answers without the confirmation. A 401 or 403 from any endpoint ends the
   round with `auth_error`, which is terminal before the sender's first
   connection and for a pool borrow; once connected, a store-and-forward
-  sender keeps retrying it. Otherwise the round's error is retryable. See the
-  [compatibility matrix](COMPATIBILITY.md).
+  sender keeps retrying it. If acquiring a replacement credential after a
+  401 fails, the round ends with the token provider's error instead,
+  ordinarily `socket_error` (see
+  [Rotating bearer tokens](#rotating-bearer-tokens)). Otherwise the round's
+  error is retryable. See the [compatibility matrix](COMPATIBILITY.md).
 
 An orphan drainer replays queued data with the adopting sender's credentials
 and `owned_by`, not the original publisher's. If the adopter leaves `owned_by`

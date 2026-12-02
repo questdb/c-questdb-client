@@ -1605,11 +1605,14 @@ public:
      * endpoint answers without the confirmation. A 401 or 403 from any
      * endpoint ends the round with `error_code::auth_error`, which is
      * terminal before the sender's first connection and for a pool borrow;
-     * once connected, a store-and-forward sender keeps retrying it.
-     * Otherwise the round's error is retryable: a role or transport error
-     * from another endpoint, or, when a reconnect or pool borrow tried only
-     * part of the list, an `error_code::socket_error` naming the last
-     * endpoint it tried and the missing confirmation.
+     * once connected, a store-and-forward sender keeps retrying it. If
+     * acquiring a replacement credential after a 401 fails, the round ends
+     * with the token provider's error instead, ordinarily
+     * `error_code::socket_error`. Otherwise the round's error is retryable:
+     * a role or transport error from another endpoint, or, when a reconnect
+     * or pool borrow tried only part of the list, an
+     * `error_code::socket_error` naming the last endpoint it tried and the
+     * missing confirmation.
      *
      * Equivalent to the `owned_by` connect-string key. This setting is only
      * supported for `protocol::ws` and `protocol::wss`: other protocols, and

@@ -2138,9 +2138,13 @@ impl SenderBuilder {
     /// A 401 or 403 from any endpoint ends the round with an
     /// [`AuthError`](crate::ErrorCode::AuthError), which is terminal before
     /// the sender's first connection and for a pool borrow; once connected, a
-    /// store-and-forward sender keeps retrying it. Otherwise the round's error
-    /// is retryable: a role or transport error from another endpoint, or,
-    /// when a reconnect or pool borrow tried only part of the list, a
+    /// store-and-forward sender keeps retrying it. If acquiring a replacement
+    /// credential after a 401 fails, the round ends with the token provider's
+    /// error instead, ordinarily a
+    /// [`SocketError`](crate::ErrorCode::SocketError) (see
+    /// [`ConnectionEventKind::CredentialUnavailable`]). Otherwise the round's
+    /// error is retryable: a role or transport error from another endpoint,
+    /// or, when a reconnect or pool borrow tried only part of the list, a
     /// [`SocketError`](crate::ErrorCode::SocketError) naming the last
     /// endpoint it tried and the missing confirmation. Requires QuestDB
     /// Enterprise with access control.
