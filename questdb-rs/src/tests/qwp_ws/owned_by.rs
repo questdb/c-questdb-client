@@ -67,6 +67,10 @@ enum Then {
 struct OwnedByServer {
     port: u16,
     owned_by_requests: Arc<Mutex<Vec<Option<String>>>>,
+    /// One entry per answer that left the owner a request named unconfirmed,
+    /// in the order the answers go out: `None` until the client hangs up, then
+    /// the number of bytes it sent after the answer.
+    unconfirmed_writes: Arc<Mutex<Vec<Option<usize>>>>,
     stop: Arc<AtomicBool>,
     accept_loop: Option<thread::JoinHandle<()>>,
 }
@@ -78,10 +82,12 @@ impl OwnedByServer {
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let owned_by_requests = Arc::new(Mutex::new(Vec::new()));
+        let unconfirmed_writes = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let plan = plan.to_vec();
         let accept_loop = {
             let owned_by_requests = Arc::clone(&owned_by_requests);
+            let unconfirmed_writes = Arc::clone(&unconfirmed_writes);
             let stop = Arc::clone(&stop);
             thread::spawn(move || {
                 let mut connections = Vec::new();
@@ -90,9 +96,17 @@ impl OwnedByServer {
                         Ok((stream, _)) => {
                             let (answer, then) = plan[connections.len().min(plan.len() - 1)];
                             let owned_by_requests = Arc::clone(&owned_by_requests);
+                            let unconfirmed_writes = Arc::clone(&unconfirmed_writes);
                             let stop = Arc::clone(&stop);
                             connections.push(thread::spawn(move || {
-                                serve(stream, answer, then, &owned_by_requests, &stop)
+                                serve(
+                                    stream,
+                                    answer,
+                                    then,
+                                    &owned_by_requests,
+                                    &unconfirmed_writes,
+                                    &stop,
+                                )
                             }));
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -109,6 +123,7 @@ impl OwnedByServer {
         Self {
             port,
             owned_by_requests,
+            unconfirmed_writes,
             stop,
             accept_loop: Some(accept_loop),
         }
@@ -128,6 +143,26 @@ impl OwnedByServer {
         );
         self.owned_by_requests()
     }
+
+    /// Asserts that the client, once it hung up on every answer that did not
+    /// confirm its owner, sent nothing after any of them: no frame may reach a
+    /// server that would apply it without the owner.
+    fn assert_nothing_written_without_confirmation(&self) {
+        let writes = || self.unconfirmed_writes.lock().unwrap().clone();
+        assert!(
+            wait_until(Duration::from_secs(10), || writes()
+                .iter()
+                .all(Option::is_some)),
+            "the client did not hang up on an unconfirmed owner: {:?}",
+            writes()
+        );
+        let writes = writes();
+        assert!(!writes.is_empty(), "no answer left the owner unconfirmed");
+        assert!(
+            writes.iter().all(|written| *written == Some(0)),
+            "the client wrote where its owner was not confirmed: {writes:?}"
+        );
+    }
 }
 
 impl Drop for OwnedByServer {
@@ -144,6 +179,7 @@ fn serve(
     answer: Answer,
     then: Then,
     owned_by_requests: &Mutex<Vec<Option<String>>>,
+    unconfirmed_writes: &Mutex<Vec<Option<usize>>>,
     stop: &AtomicBool,
 ) {
     stream.set_nonblocking(false).unwrap();
@@ -163,6 +199,14 @@ fn serve(
     let request = String::from_utf8_lossy(&request).into_owned();
     let owned_by = parse_header(&request, "X-QWP-Owned-By");
     owned_by_requests.lock().unwrap().push(owned_by.clone());
+    // An answer that leaves the owner the request named unconfirmed. Noted
+    // before the answer goes out, so a test that sees the client fail also
+    // finds the connection here.
+    let unconfirmed = (owned_by.is_some() && !matches!(answer, Answer::Confirm)).then(|| {
+        let mut unconfirmed_writes = unconfirmed_writes.lock().unwrap();
+        unconfirmed_writes.push(None);
+        unconfirmed_writes.len() - 1
+    });
 
     let response = match answer {
         Answer::Refuse(reason) => format!(
@@ -194,15 +238,26 @@ fn serve(
             )
         }
     };
-    if stream.write_all(response.as_bytes()).is_err() {
-        return;
-    }
+    let answered = stream.write_all(response.as_bytes()).is_ok();
     if !matches!(answer, Answer::Confirm) {
-        // Whatever the client does now, it must not write: it either failed the
-        // upgrade or was refused. Wait for it to hang up.
+        // A client that named an owner must hang up without writing: it either
+        // failed the upgrade or was refused. Wait for it to hang up, counting
+        // what it sends anyway.
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let mut buf = [0u8; 256];
-        while matches!(stream.read(&mut buf), Ok(n) if n > 0) && !stop.load(Ordering::SeqCst) {}
+        let mut written = 0;
+        while answered && !stop.load(Ordering::SeqCst) {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => written += read,
+            }
+        }
+        if let Some(idx) = unconfirmed {
+            unconfirmed_writes.lock().unwrap()[idx] = Some(written);
+        }
+        return;
+    }
+    if !answered {
         return;
     }
 
@@ -371,6 +426,7 @@ fn an_unconfirmed_owner_fails_the_initial_connect() {
             [Some(OWNER_ENCODED.to_owned())],
             "{answer:?}"
         );
+        server.assert_nothing_written_without_confirmation();
     }
 }
 
@@ -405,6 +461,8 @@ fn an_unconfirmed_owner_on_every_endpoint_is_terminal() {
     ];
     assert_eq!(first.owned_by_requests(), two_walks);
     assert_eq!(second.owned_by_requests(), two_walks);
+    first.assert_nothing_written_without_confirmation();
+    second.assert_nothing_written_without_confirmation();
 }
 
 #[test]
@@ -418,6 +476,7 @@ fn an_unconfirmed_owner_and_a_replica_report_role_mismatch() {
     let err = SenderBuilder::from_conf(conf).unwrap().build().unwrap_err();
     assert_eq!(err.code(), ErrorCode::RoleMismatch);
     assert_eq!(old.owned_by_requests(), [Some(OWNER_ENCODED.to_owned())]);
+    old.assert_nothing_written_without_confirmation();
     assert_eq!(worker.join().unwrap(), 1);
 }
 
@@ -453,6 +512,7 @@ fn an_unconfirmed_owner_and_an_unreachable_endpoint_report_all_endpoints_unreach
     );
     assert!(err.msg().starts_with(&expected_prefix), "{err}");
     assert_eq!(old.owned_by_requests(), [Some(OWNER_ENCODED.to_owned())]);
+    old.assert_nothing_written_without_confirmation();
     for kind in [
         EndpointAttemptFailed,
         EndpointAttemptFailed,
@@ -482,6 +542,7 @@ fn an_unconfirmed_owner_is_not_retried_by_a_sync_initial_connect() {
     assert_eq!(err.code(), ErrorCode::ProtocolVersionError);
     assert_eq!(err.msg(), unconfirmed_owner_message(server.port, NO_ECHO));
     assert_eq!(server.owned_by_requests().len(), 1);
+    server.assert_nothing_written_without_confirmation();
 }
 
 #[test]
@@ -500,6 +561,7 @@ fn a_refused_owner_fails_the_initial_connect_with_the_server_reason() {
         err.msg(),
         format!("WebSocket upgrade authentication failed: HTTP status 403 [reason={reason}]")
     );
+    server.assert_nothing_written_without_confirmation();
 }
 
 #[test]
@@ -592,6 +654,8 @@ fn a_reconnect_to_a_server_that_does_not_confirm_the_owner_is_terminal() {
             Some(OWNER_ENCODED.to_owned())
         ]
     );
+    // The replay never reached the connection that left the owner unconfirmed.
+    server.assert_nothing_written_without_confirmation();
 }
 
 #[test]
@@ -652,6 +716,7 @@ fn an_orphan_drainer_records_an_owner_refusal_without_blaming_credentials() {
     assert!(!message.contains("credential"), "{message}");
     assert!(slot_has_sfa_file(&slot));
     assert!(!slot.join(".failed").exists());
+    server.assert_nothing_written_without_confirmation();
 }
 
 #[test]
@@ -679,6 +744,7 @@ fn an_orphan_drainer_retries_a_server_that_does_not_confirm_the_owner() {
     );
     assert!(!sender.must_close());
     assert_orphan_slot_kept(&sf_dir.path().join("orphan"), server.port);
+    server.assert_nothing_written_without_confirmation();
 }
 
 #[test]
@@ -727,6 +793,7 @@ fn an_orphan_drainer_retires_its_slot_when_a_reconnect_does_not_confirm_the_owne
     );
     assert!(!sender.must_close());
     assert_orphan_slot_kept(&orphan_slot, server.port);
+    server.assert_nothing_written_without_confirmation();
 }
 
 #[test]
@@ -759,6 +826,7 @@ fn a_partial_pool_walk_reports_the_unconfirmed_owner_and_stays_retryable() {
         "{err}"
     );
     assert!(!err.msg().contains("all endpoints unreachable"), "{err}");
+    legacy.assert_nothing_written_without_confirmation();
 
     let _next = db
         .borrow_direct_column_sender()

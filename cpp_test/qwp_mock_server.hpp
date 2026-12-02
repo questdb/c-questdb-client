@@ -376,6 +376,15 @@ public:
         int n,
         std::chrono::milliseconds timeout = std::chrono::seconds(5)) const;
 
+    // Block until at least `n` accepted connections have been served to the
+    // end of their script or until the client hung up, or `timeout` elapses;
+    // returns true if the count was reached. A client's failed connect can
+    // return before the server has read what it sent, so wait for this before
+    // asserting that a connection captured no frame.
+    bool wait_for_finished(
+        int n,
+        std::chrono::milliseconds timeout = std::chrono::seconds(5)) const;
+
     // Snapshot of every payload (msg_kind + body) the workers have seen
     // from the client, in arrival order. Each entry is the bare client→
     // server frame payload.

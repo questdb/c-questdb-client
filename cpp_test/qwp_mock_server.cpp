@@ -1069,6 +1069,7 @@ struct MockServer::Impl
     uint16_t port = 0;
     std::vector<Script> scripts;
     std::atomic<int> accept_count{0};
+    std::atomic<int> finished_count{0};
     std::atomic<bool> shutdown{false};
     std::thread listener_thread;
     std::vector<std::thread> workers;
@@ -1121,7 +1122,10 @@ struct MockServer::Impl
                 script = scripts[n];
             else if (!scripts.empty())
                 script = scripts.back();
-            std::thread t(&Impl::run_worker, this, client, std::move(script));
+            std::thread t([this, client, script = std::move(script)]() mutable {
+                run_worker(client, std::move(script));
+                finished_count.fetch_add(1);
+            });
             std::lock_guard<std::mutex> g(workers_mtx);
             workers.push_back(std::move(t));
         }
@@ -1425,6 +1429,19 @@ bool MockServer::wait_for_accepts(
     {
         if (std::chrono::steady_clock::now() >= deadline)
             return _impl->accept_count.load() >= n;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+bool MockServer::wait_for_finished(
+    int n, std::chrono::milliseconds timeout) const
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (_impl->finished_count.load() < n)
+    {
+        if (std::chrono::steady_clock::now() >= deadline)
+            return _impl->finished_count.load() >= n;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return true;

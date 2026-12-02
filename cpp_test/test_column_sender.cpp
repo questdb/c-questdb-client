@@ -920,6 +920,10 @@ TEST_CASE("line_sender fails to connect where its owner is not confirmed")
             mock.addr().substr(mock.addr().find(':') + 1) + ", owned_by=" +
             owned_by_owner + ", echoed=<no X-QWP-Owned-By header>]");
     CHECK(mock.captured_owned_by() == owned_by_requests{owned_by_encoded});
+    // The client hung up without sending a frame the server would apply
+    // without the owner.
+    REQUIRE(mock.wait_for_finished(1));
+    CHECK(mock.captured_requests().empty());
 }
 
 TEST_CASE("a 401 upgrade still captures the requested owner")

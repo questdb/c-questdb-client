@@ -5707,7 +5707,9 @@ mod tests {
 
     /// Completes the upgrade on `stream` with the `X-QWP-Owned-By` echo of
     /// the owner the request named, or without it when `confirm` is false.
-    fn upgrade_with_owned_by_echo(stream: &mut (impl Read + Write), confirm: bool) {
+    /// Returns the number of bytes the client sent after the response, until
+    /// it hung up.
+    fn upgrade_with_owned_by_echo(stream: &mut (impl Read + Write), confirm: bool) -> usize {
         let request = read_upgrade_request(stream);
         let header = |name: &str| upgrade_request_header(&request, name);
         let accept = crate::ws::crypto::compute_accept(&header("Sec-WebSocket-Key").unwrap());
@@ -5727,6 +5729,12 @@ mod tests {
         );
         stream.write_all(response.as_bytes()).unwrap();
         stream.flush().unwrap();
+        let mut written = 0;
+        let mut buf = [0u8; 256];
+        while let Ok(read @ 1..) = stream.read(&mut buf) {
+            written += read;
+        }
+        written
     }
 
     /// Refuses the upgrade on `stream` with a 403 whose plain-text reason
@@ -5749,14 +5757,16 @@ mod tests {
 
     /// Connects with `establish_connection` to a one-shot TLS mock, configured
     /// by a `wss` connect string with the extra `settings`, and returns the
-    /// mock's port and the outcome. After the TLS handshake, `answer` responds
-    /// to the upgrade request.
-    fn establish_tls_connection_to_mock(
+    /// mock's port, the outcome, and what `answer` returned. After the TLS
+    /// handshake, `answer` responds to the upgrade request. The client's stream
+    /// is dropped before the mock is joined, so `answer` may read until the
+    /// client hangs up.
+    fn establish_tls_connection_to_mock<T: Send + 'static>(
         settings: &str,
-        answer: impl FnOnce(&mut rustls::Stream<'_, rustls::ServerConnection, std::net::TcpStream>)
+        answer: impl FnOnce(&mut rustls::Stream<'_, rustls::ServerConnection, std::net::TcpStream>) -> T
         + Send
         + 'static,
-    ) -> (u16, crate::Result<()>) {
+    ) -> (u16, crate::Result<()>, T) {
         use std::net::{Ipv4Addr, TcpListener};
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -5766,7 +5776,7 @@ mod tests {
             let (mut peer, _) = listener.accept().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut conn = rustls::ServerConnection::new(server_config).unwrap();
-            answer(&mut rustls::Stream::new(&mut conn, &mut peer));
+            answer(&mut rustls::Stream::new(&mut conn, &mut peer))
         });
 
         let mut root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -5788,15 +5798,16 @@ mod tests {
             &qwp_ws,
             auth_header.as_deref(),
             None,
-        );
-        server.join().unwrap();
-        (port, result.map(|_| ()))
+        )
+        .map(|_| ());
+        let answered = server.join().unwrap();
+        (port, result, answered)
     }
 
     #[test]
     fn tls_upgrade_requires_the_owned_by_echo() {
         for confirm in [true, false] {
-            let (port, result) =
+            let (port, result, written) =
                 establish_tls_connection_to_mock("owned_by=team_a;", move |stream| {
                     upgrade_with_owned_by_echo(stream, confirm)
                 });
@@ -5804,6 +5815,7 @@ mod tests {
                 Ok(()) => assert!(confirm, "connected without the owned_by echo"),
                 Err(err) => {
                     assert!(!confirm, "{err}");
+                    assert_eq!(written, 0, "the client wrote without the owned_by echo");
                     assert_eq!(err.code(), crate::ErrorCode::ProtocolVersionError);
                     assert_eq!(
                         err.msg(),
@@ -5824,7 +5836,7 @@ mod tests {
         // The wss twin of `a_refusal_does_not_reveal_the_token_it_echoes`: the
         // TLS branch of `establish_connection` must pass on the credential it
         // sent too, or the reason it reports keeps the token.
-        let (_, result) =
+        let (_, result, ()) =
             establish_tls_connection_to_mock("token=sentinel-secret-token;", |stream| {
                 refuse_upgrade_echoing_authorization(stream)
             });
