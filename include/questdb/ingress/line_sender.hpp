@@ -1602,15 +1602,16 @@ public:
      * the owner, the client rejects that upgrade with
      * `error_code::protocol_version_error` rather than write without the owner.
      * A multi-host round fails with that code only if every configured
-     * endpoint answers without the confirmation. A 401 or 403 from any
-     * endpoint ends the round with `error_code::auth_error`, which is
-     * terminal before the sender's first connection and for a pool borrow;
-     * once connected, a store-and-forward sender keeps retrying it. If
-     * acquiring a replacement credential after a 401 fails, the round ends
-     * with the token provider's error instead, ordinarily
-     * `error_code::socket_error`. Otherwise the round's error is retryable:
-     * a role or transport error from another endpoint, or, when a reconnect
-     * or pool borrow tried only part of the list, an
+     * endpoint answers without a confirmation the sender requires: the
+     * owner's, or that of a durable ACK requested with `request_durable_ack`.
+     * A 401 or 403 from any endpoint ends the round with
+     * `error_code::auth_error`, which is terminal before the sender's first
+     * connection and for a pool borrow; once connected, a store-and-forward
+     * sender keeps retrying it. If acquiring a replacement credential after a
+     * 401 fails, the round ends with the token provider's error instead,
+     * ordinarily `error_code::socket_error`. Otherwise the round's error is
+     * retryable: a role or transport error from another endpoint, or, when a
+     * reconnect or pool borrow tried only part of the list, an
      * `error_code::socket_error` naming the last endpoint it tried and the
      * missing confirmation.
      *

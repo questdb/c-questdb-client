@@ -1799,9 +1799,10 @@ bool line_sender_opts_token_y(
  * fails the connection with `line_sender_error_auth_error`, whose message
  * carries the server's reason. If a server does not confirm the owner, the
  * client rejects that upgrade with `line_sender_error_protocol_version_error`
- * rather than write without the owner. A multi-host round fails with that
- * code only if every configured endpoint answers without the confirmation.
- * A 401 or 403 from any endpoint ends the round with
+ * rather than write without the owner. A multi-host round fails with that code
+ * only if every configured endpoint answers without a confirmation the sender
+ * requires: the owner's, or that of a durable ACK requested with
+ * `request_durable_ack`. A 401 or 403 from any endpoint ends the round with
  * `line_sender_error_auth_error`, which is terminal before the sender's first
  * connection and for a pool borrow; once connected, a store-and-forward
  * sender keeps retrying it (see `questdb_connection_event_auth_failed`). If

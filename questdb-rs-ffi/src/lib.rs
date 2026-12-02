@@ -2915,13 +2915,14 @@ pub unsafe extern "C" fn line_sender_opts_token_y(
 /// naming its reason, and one that does not confirm it, as a server without
 /// the feature does, with `line_sender_error_protocol_version_error`. A
 /// multi-host round fails with the latter only if every configured endpoint
-/// answers without the confirmation. A 401 or 403 from any endpoint ends the
-/// round with `line_sender_error_auth_error`, which is terminal before the
-/// sender's first connection and for a pool borrow; once connected, a
-/// store-and-forward sender keeps retrying it. If acquiring a replacement
-/// credential after a 401 fails, the round ends with the token provider's
-/// error instead, ordinarily `line_sender_error_socket_error`. Otherwise the
-/// round's error is retryable.
+/// answers without a confirmation the sender requires: the owner's, or that of
+/// a durable ACK requested with `request_durable_ack`. A 401 or 403 from any
+/// endpoint ends the round with `line_sender_error_auth_error`, which is
+/// terminal before the sender's first connection and for a pool borrow; once
+/// connected, a store-and-forward sender keeps retrying it. If acquiring a
+/// replacement credential after a 401 fails, the round ends with the token
+/// provider's error instead, ordinarily `line_sender_error_socket_error`.
+/// Otherwise the round's error is retryable.
 ///
 /// Equivalent to the `owned_by` connect-string key. QWP/WebSocket only: other
 /// protocols, and an empty or blank owner, return a config error.

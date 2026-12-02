@@ -2134,13 +2134,14 @@ impl SenderBuilder {
     /// rejects that upgrade with a
     /// [`ProtocolVersionError`](crate::ErrorCode::ProtocolVersionError) rather
     /// than write without the owner. A multi-host round fails with that code
-    /// only if every configured endpoint answers without the confirmation.
-    /// A 401 or 403 from any endpoint ends the round with an
-    /// [`AuthError`](crate::ErrorCode::AuthError), which is terminal before
-    /// the sender's first connection and for a pool borrow; once connected, a
-    /// store-and-forward sender keeps retrying it. If acquiring a replacement
-    /// credential after a 401 fails, the round ends with the token provider's
-    /// error instead, ordinarily a
+    /// only if every configured endpoint answers without a confirmation the
+    /// sender requires: the owner's, or that of a durable ACK requested with
+    /// `request_durable_ack`. A 401 or 403 from any endpoint ends the round
+    /// with an [`AuthError`](crate::ErrorCode::AuthError), which is terminal
+    /// before the sender's first connection and for a pool borrow; once
+    /// connected, a store-and-forward sender keeps retrying it. If acquiring a
+    /// replacement credential after a 401 fails, the round ends with the token
+    /// provider's error instead, ordinarily a
     /// [`SocketError`](crate::ErrorCode::SocketError) (see
     /// [`ConnectionEventKind::CredentialUnavailable`]). Otherwise the round's
     /// error is retryable: a role or transport error from another endpoint,
