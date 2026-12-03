@@ -3931,6 +3931,9 @@ TEST_CASE(
     auto reader = connect_to(srv);
 
     std::atomic<bool> done{false};
+    std::atomic<bool> has_batch{false};
+    std::atomic<bool> polled{false};
+    int batches = 0;
     std::exception_ptr worker_err;
 
     // Worker takes the reader by reference. Both threads read the
@@ -3939,13 +3942,21 @@ TEST_CASE(
     // `Arc<ReaderStats>` field — no overlapping non-atomic accesses,
     // so the C++ object model permits concurrent const + non-const
     // method calls on this specific reader.
-    std::thread worker([&reader, &done, &worker_err]() {
+    std::thread worker([&]() {
         try
         {
             auto cur = reader.execute("select v"_utf8);
-            // Drain every batch + the terminal RESULT_END.
+            // Drain every batch + the terminal RESULT_END. Hold the first
+            // batch until main has polled, so at least one poll runs while
+            // this cursor is live.
             while (cur.next_batch())
             {
+                if (++batches == 1)
+                {
+                    has_batch.store(true, std::memory_order_release);
+                    while (!polled.load(std::memory_order_acquire))
+                        std::this_thread::yield();
+                }
             }
         }
         catch (...)
@@ -3956,6 +3967,12 @@ TEST_CASE(
         }
         done.store(true, std::memory_order_release);
     });
+
+    // Poll only once the worker holds its first batch. Stop waiting if it
+    // ended without one (an error or an empty result), or the test hangs.
+    while (!has_batch.load(std::memory_order_acquire) &&
+           !done.load(std::memory_order_acquire))
+        std::this_thread::yield();
 
     uint64_t last_bytes = 0;
     uint64_t max_observed_bytes = 0;
@@ -3983,6 +4000,7 @@ TEST_CASE(
         (void)d;
         (void)cr;
         ++poll_count;
+        polled.store(true, std::memory_order_release);
     }
     worker.join();
     if (worker_err)
@@ -3998,9 +4016,9 @@ TEST_CASE(
             << final_bytes << " < pre-join max " << max_observed_bytes
             << " — store-Release happens-before is broken or counters "
                "were rewound");
-    // Sanity: the poll loop ran at all. If the worker drained before
-    // main entered the loop, the rest of the assertions don't actually
-    // prove cross-thread concurrency.
+    // The worker read every batch, and main polled while its cursor was
+    // live.
+    CHECK(batches == kBatches);
     CHECK(poll_count > 0);
 }
 
