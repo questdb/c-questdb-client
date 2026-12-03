@@ -1287,16 +1287,19 @@ fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut predicate: F) -> bool {
     predicate()
 }
 
-fn reopen_orphan_before_deadline(conf: &str, deadline: Instant) -> crate::ingress::Sender {
+/// How long a stall mock holds an orphan drainer before it gives up and fails
+/// the test at `join`. Until then only the close's interrupt can free the
+/// drainer's slot: its handshake read waits for `auth_timeout` (the tests set
+/// it above this hold) and its blocked write for the 30s socket timeout. So a
+/// reopen proves the interrupt by succeeding inside the hold, however slow the
+/// host; it needs no tighter deadline.
+const ORPHAN_STALL_HOLD: Duration = Duration::from_secs(20);
+
+fn reopen_orphan_slot(conf: &str) -> crate::ingress::Sender {
+    let deadline = Instant::now() + ORPHAN_STALL_HOLD;
     loop {
         match SenderBuilder::from_conf(conf).unwrap().build() {
-            Ok(sender) => {
-                assert!(
-                    Instant::now() < deadline,
-                    "orphan slot was not reusable within the shutdown deadline"
-                );
-                return sender;
-            }
+            Ok(sender) => return sender,
             Err(err)
                 if err.code() == ErrorCode::SocketError
                     && err
@@ -1305,11 +1308,7 @@ fn reopen_orphan_before_deadline(conf: &str, deadline: Instant) -> crate::ingres
                     && Instant::now() < deadline =>
             {
                 // Bounded close may detach a cancelled worker while it finishes cleanup.
-                thread::sleep(
-                    deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(10)),
-                );
+                thread::sleep(Duration::from_millis(10));
             }
             Err(err) => panic!("orphan slot was not reusable after close: {err}"),
         }
@@ -1877,7 +1876,7 @@ fn spawn_stalled_background_orphan_connect_server() -> (
         assert!(request.ends_with(b"\r\n\r\n"));
         accepted_tx.send(()).unwrap();
         assert_ne!(
-            release_rx.recv_timeout(Duration::from_secs(10)),
+            release_rx.recv_timeout(ORPHAN_STALL_HOLD),
             Err(mpsc::RecvTimeoutError::Timeout),
             "stalled-connect mock expired before explicit release"
         );
@@ -1909,7 +1908,7 @@ fn spawn_stalled_first_background_orphan_connect_server() -> (
         assert!(request.ends_with(b"\r\n\r\n"));
         accepted_tx.send(listener.try_clone().unwrap()).unwrap();
         assert_ne!(
-            release_rx.recv_timeout(Duration::from_secs(10)),
+            release_rx.recv_timeout(ORPHAN_STALL_HOLD),
             Err(mpsc::RecvTimeoutError::Timeout),
             "stalled-connect mock expired before explicit release"
         );
@@ -1956,7 +1955,7 @@ fn spawn_blocked_background_orphan_send_server() -> (
         // Expiry invalidates the blocked-send premise; the test joins this
         // thread to surface it. Disconnection is allowed for panic cleanup.
         assert_ne!(
-            release_rx.recv_timeout(Duration::from_secs(10)),
+            release_rx.recv_timeout(ORPHAN_STALL_HOLD),
             Err(mpsc::RecvTimeoutError::Timeout),
             "blocked-send mock expired before explicit release"
         );
@@ -6590,7 +6589,7 @@ fn qwp_ws_background_orphan_close_interrupts_stalled_connect() {
     let (port, orphan_accepted, release_stalled_orphan, server) =
         spawn_stalled_background_orphan_connect_server();
     let drain_conf = format!(
-        "ws::addr=127.0.0.1:{port};\
+        "ws::addr=127.0.0.1:{port};auth_timeout=60000;\
          sf_dir={};sender_id=primary;drain_orphans=on;\
          max_background_drainers=1;sf_max_segment_bytes=256;sf_max_total_bytes=1024;",
         sf_dir.path().display()
@@ -6617,8 +6616,7 @@ fn qwp_ws_background_orphan_close_interrupts_stalled_connect() {
          sf_dir={};sender_id=orphan;sf_max_segment_bytes=256;sf_max_total_bytes=1024;",
         sf_dir.path().display()
     );
-    let mut recover_sender =
-        reopen_orphan_before_deadline(&recover_conf, started + Duration::from_secs(5));
+    let mut recover_sender = reopen_orphan_slot(&recover_conf);
     recover_sender.close_drain().unwrap();
     let recovered = recover_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(recovered.received_frames.len(), 1);
@@ -6636,7 +6634,7 @@ fn qwp_ws_background_orphan_close_does_not_dial_next_slot() {
     let (port, listener_rx, release_stalled_orphan, server) =
         spawn_stalled_first_background_orphan_connect_server();
     let drain_conf = format!(
-        "ws::addr=127.0.0.1:{port};\
+        "ws::addr=127.0.0.1:{port};auth_timeout=60000;\
          sf_dir={};sender_id=primary;drain_orphans=on;\
          max_background_drainers=1;sf_max_segment_bytes=256;sf_max_total_bytes=1024;",
         sf_dir.path().display()
@@ -6647,9 +6645,9 @@ fn qwp_ws_background_orphan_close_does_not_dial_next_slot() {
         .unwrap();
     let listener = listener_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-    // The mock parks on the stalled orphan for 10s. Without a bound here, a
-    // close that waited for that park to expire would still find no second
-    // dial and pass.
+    // The mock parks on the stalled orphan for `ORPHAN_STALL_HOLD`. Without a
+    // bound here, a close that waited for that park to expire would still find
+    // no second dial and pass.
     let started = Instant::now();
     sender.close_drain().unwrap();
     let elapsed = started.elapsed();
@@ -6659,7 +6657,7 @@ fn qwp_ws_background_orphan_close_does_not_dial_next_slot() {
     );
 
     // The close bound alone cannot tell an interrupted worker from one the
-    // pool detached. Allow cleanup only within the original close deadline.
+    // pool detached; a reopen while the mock still parks it can.
     // Which slot stalled depends on unsorted `read_dir` order, so reopen both.
     for slot in ["orphan-a", "orphan-b"] {
         let reopen_port = spawn_upgrade_only_server();
@@ -6668,9 +6666,7 @@ fn qwp_ws_background_orphan_close_does_not_dial_next_slot() {
              sf_dir={};sender_id={slot};sf_max_segment_bytes=256;sf_max_total_bytes=1024;",
             sf_dir.path().display()
         );
-        let reopened =
-            reopen_orphan_before_deadline(&reopen_conf, started + Duration::from_secs(5));
-        drop(reopened);
+        drop(reopen_orphan_slot(&reopen_conf));
     }
     assert!(slot_has_sfa_file(&sf_dir.path().join("orphan-a")));
     assert!(slot_has_sfa_file(&sf_dir.path().join("orphan-b")));
@@ -6718,8 +6714,7 @@ fn qwp_ws_background_orphan_close_interrupts_blocked_send() {
          sf_dir={};sender_id=orphan;sf_max_segment_bytes=16777216;",
         sf_dir.path().display()
     );
-    let reopened = reopen_orphan_before_deadline(&reopen_conf, started + Duration::from_secs(5));
-    drop(reopened);
+    drop(reopen_orphan_slot(&reopen_conf));
     assert!(slot_has_sfa_file(&sf_dir.path().join("orphan")));
 
     let _ = release_stalled_orphan.send(());
