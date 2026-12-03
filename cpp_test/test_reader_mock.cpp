@@ -3897,12 +3897,12 @@ TEST_CASE("mock: every supported bind variant marshals through the FFI ABI")
 TEST_CASE(
     "mock: reader migrates to worker thread with concurrent stats polling")
 {
-    // Many small RESULT_BATCH frames give the poll loop on main a window
-    // in which to watch `bytes_received` move. Each batch is 4 rows × i32
-    // = 16 value bytes plus framing; the exact size doesn't matter. The
-    // mock writes the frames back to back, so on a busy host the worker
-    // can drain them all before main is first scheduled: the window alone
-    // does not make a poll land mid-query, the gate on `poll_count` does.
+    // Drive a non-trivial wire window: many small RESULT_BATCH frames so
+    // the poll loop on main catches the cursor mid-flight rather than
+    // after it's already drained. Each batch is 4 rows × i32 = 16 value
+    // bytes plus framing — the exact size doesn't matter, only that the
+    // sequence stretches over enough time for the monitor thread to
+    // observe motion in `bytes_received`.
     constexpr int kBatches = 32;
     qm::ColumnSpec col{
         "v",
@@ -3934,10 +3934,9 @@ TEST_CASE(
     auto reader = connect_to(srv);
 
     std::atomic<bool> done{false};
-    // Polls main has completed. After its first batch the worker holds
-    // the cursor open until this moves, so at least one poll lands while
-    // the query is in flight.
-    std::atomic<uint64_t> poll_count{0};
+    std::atomic<bool> has_batch{false};
+    std::atomic<bool> polled{false};
+    int batches = 0;
     std::exception_ptr worker_err;
 
     // Worker takes the reader by reference. Both threads read the
@@ -3946,20 +3945,22 @@ TEST_CASE(
     // `Arc<ReaderStats>` field — no overlapping non-atomic accesses,
     // so the C++ object model permits concurrent const + non-const
     // method calls on this specific reader.
-    std::thread worker([&reader, &done, &poll_count, &worker_err]() {
+    std::thread worker([&]() {
         try
         {
             auto cur = reader.execute("select v"_utf8);
-            bool more = cur.next_batch().has_value();
-            // The query is in flight now. Hold it there until main has
-            // polled once more; main polls until `done`, so this cannot
-            // deadlock.
-            const uint64_t seen = poll_count.load(std::memory_order_acquire);
-            while (poll_count.load(std::memory_order_acquire) == seen)
-                std::this_thread::yield();
-            // Drain the remaining batches + the terminal RESULT_END.
-            while (more)
-                more = cur.next_batch().has_value();
+            // Drain every batch + the terminal RESULT_END. Hold the first
+            // batch until main has polled, so at least one poll runs while
+            // this cursor is live.
+            while (cur.next_batch())
+            {
+                if (++batches == 1)
+                {
+                    has_batch.store(true, std::memory_order_release);
+                    while (!polled.load(std::memory_order_acquire))
+                        std::this_thread::yield();
+                }
+            }
         }
         catch (...)
         {
@@ -3970,8 +3971,15 @@ TEST_CASE(
         done.store(true, std::memory_order_release);
     });
 
+    // Poll only once the worker holds its first batch. Stop waiting if it
+    // ended without one (an error or an empty result), or the test hangs.
+    while (!has_batch.load(std::memory_order_acquire) &&
+           !done.load(std::memory_order_acquire))
+        std::this_thread::yield();
+
     uint64_t last_bytes = 0;
     uint64_t max_observed_bytes = 0;
+    uint64_t poll_count = 0;
     while (!done.load(std::memory_order_acquire))
     {
         // Every getter the FFI exposes — exercise all four paths so a
@@ -3994,7 +4002,8 @@ TEST_CASE(
         (void)r;
         (void)d;
         (void)cr;
-        poll_count.fetch_add(1, std::memory_order_release);
+        ++poll_count;
+        polled.store(true, std::memory_order_release);
     }
     worker.join();
     if (worker_err)
@@ -4010,11 +4019,10 @@ TEST_CASE(
             << final_bytes << " < pre-join max " << max_observed_bytes
             << " — store-Release happens-before is broken or counters "
                "were rewound");
-    // Sanity: a poll landed while the query was in flight. The worker's
-    // gate guarantees it; without the gate, a worker that drained before
-    // main entered the loop would leave the assertions above proving
-    // nothing about cross-thread concurrency.
-    CHECK(poll_count.load() > 0);
+    // The worker read every batch, and main polled while its cursor was
+    // live.
+    CHECK(batches == kBatches);
+    CHECK(poll_count > 0);
 }
 
 TEST_CASE(
