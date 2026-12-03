@@ -1287,15 +1287,19 @@ fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut predicate: F) -> bool {
     predicate()
 }
 
-/// How long a stall mock holds an orphan drainer before it gives up and fails
-/// the test at `join`. Until then only the close's interrupt can free the
-/// drainer's slot: its handshake read waits for `auth_timeout` (the tests set
-/// it above this hold) and its blocked write for the 30s socket timeout. So a
-/// reopen proves the interrupt by succeeding inside the hold, however slow the
-/// host; it needs no tighter deadline.
+/// How long a stall mock holds an orphan drainer. Until the hold ends, only the
+/// close's interrupt can free the drainer's slot: its handshake read waits for
+/// `auth_timeout` (the tests set it above this hold) and its blocked write for
+/// the 30s socket timeout. A test proves the interrupt with two checks: the
+/// reopen shows the slot came free, and `server.join()` shows that happened
+/// inside the hold, because the mock fails if the hold ends before the test
+/// releases it. Neither check needs a tight deadline, however slow the host.
 const ORPHAN_STALL_HOLD: Duration = Duration::from_secs(20);
 
 fn reopen_orphan_slot(conf: &str) -> crate::ingress::Sender {
+    // Only bounds the retries. It starts after the close, later than the hold,
+    // so a reopen can still succeed after the hold ended; the mock's join
+    // catches that.
     let deadline = Instant::now() + ORPHAN_STALL_HOLD;
     loop {
         match SenderBuilder::from_conf(conf).unwrap().build() {
@@ -6657,7 +6661,7 @@ fn qwp_ws_background_orphan_close_does_not_dial_next_slot() {
     );
 
     // The close bound alone cannot tell an interrupted worker from one the
-    // pool detached; a reopen while the mock still parks it can.
+    // pool detached; the reopen together with the mock's join below can.
     // Which slot stalled depends on unsorted `read_dir` order, so reopen both.
     for slot in ["orphan-a", "orphan-b"] {
         let reopen_port = spawn_upgrade_only_server();
