@@ -316,6 +316,52 @@ accepted:
 
 * `auth_timeout_ms` (milliseconds, default 15 seconds)
 
+### Owner of Auto-Created Tables
+
+QWP/WebSocket ingestion creates the tables and columns a sender writes that
+do not exist yet, and QuestDB Enterprise grants the owner permissions on them
+to the principal that created them. `owned_by` names another user, group or
+service account to receive them, the way `OWNED BY` does in SQL. The
+principal may name itself or one of its groups. The built-in admin may name
+any existing user, group or service account except an external user. External
+users authenticated with OIDC cannot hold permissions themselves and must name
+one of their groups for auto-creation:
+
+```no_run
+# use questdb::{Result, ingress::Sender};
+# fn main() -> Result<()> {
+let mut sender = Sender::from_conf(
+    "wss::addr=localhost:9000;token=<OIDC token>;owned_by=fxIngest;"
+)?;
+# Ok(())
+# }
+```
+
+The builder equivalent is
+[`SenderBuilder::owned_by`](crate::ingress::SenderBuilder::owned_by). The
+owner is sent on the WebSocket upgrade of every connection, reconnects and
+orphan drainers included. A server that refuses it fails the connection with
+[`ErrorCode::AuthError`](crate::ErrorCode::AuthError), naming the server's
+reason: QuestDB Open Source refuses every owner, as it cannot set one. If a
+server does not confirm the owner, the client rejects that upgrade with
+[`ErrorCode::ProtocolVersionError`](crate::ErrorCode::ProtocolVersionError)
+rather than write without the owner. A multi-host round fails with that code
+only if every configured endpoint answers without a confirmation the sender
+requires: the owner's, or that of a durable ACK requested with
+`request_durable_ack`. A 401 or 403 from any endpoint ends the round with an
+[`ErrorCode::AuthError`](crate::ErrorCode::AuthError), which is terminal
+before the sender's first connection and for a pool borrow; once connected, a
+store-and-forward sender keeps retrying it. If acquiring a replacement
+credential after a 401 fails, the round ends with the token provider's error
+instead, ordinarily an
+[`ErrorCode::SocketError`](crate::ErrorCode::SocketError) (see
+[`ConnectionEventKind::CredentialUnavailable`](crate::ingress::ConnectionEventKind::CredentialUnavailable)).
+Otherwise the round's error is retryable: a role or transport error from
+another endpoint, or, when a reconnect or pool borrow tried only part of the
+list, an [`ErrorCode::SocketError`](crate::ErrorCode::SocketError) naming the
+last endpoint it tried and the missing confirmation. Other transports reject
+`owned_by`.
+
 ## Encryption on the Wire: TLS
 
 To enable TLS on the QuestDB Enterprise server, refer to the [QuestDB Enterprise

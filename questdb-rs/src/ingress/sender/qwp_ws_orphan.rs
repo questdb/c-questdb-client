@@ -520,10 +520,9 @@ enum OrphanOpenOutcome {
     FailedSentinel,
     Locked,
     RetryLater(String),
-    /// Opening can never succeed in this session -- the token provider is
-    /// closed or misconfigured, or the server rejected the credential (a
-    /// static one at once, a rotating one once its ride-out gave up) -- but the
-    /// slot itself is intact. Retire it for this session and leave it on disk
+    /// The token provider is closed or misconfigured, or the server refused
+    /// the upgrade and the rejection policy gave up. The slot itself is
+    /// intact. Retire it for this session and leave it on disk
     /// for the next one, exactly as a drive-phase
     /// [`OrphanDriveOutcome::Terminal`] does.
     Terminal(String),
@@ -572,7 +571,7 @@ impl OrphanDrainer {
         Self::open_inner(slot_dir, config, Some(stop), Some(traffic_gate), ride_out)
     }
 
-    /// Adopt `slot_dir`. A server's rejection of the credential counts toward
+    /// Adopt `slot_dir`. An HTTP 401 or 403 on the upgrade counts toward
     /// `ride_out`, which the drainer then takes over for its mid-drain
     /// reconnects.
     fn open_inner(
@@ -764,10 +763,8 @@ impl OrphanDrainer {
                     OrphanOpenOutcome::Terminal(err.to_string())
                 };
             }
-            // A static credential is rejected the same way every time; a
-            // rotating one may be accepted once the provider has replaced it
-            // or the server's key set has caught up. Ride it out, then retire
-            // the slot (design/qwp-token-provider-spec.md §8.3).
+            // Only a rotating token provider gets time to recover from a
+            // 401/403 before retirement (design/qwp-token-provider-spec.md §8.3).
             Err(err) if is_upgrade_auth_rejection(&err) => {
                 return match ride_out.on_rejection(&err, Instant::now()) {
                     None => retry_open_later(err.to_string(), stop),
@@ -1818,6 +1815,10 @@ mod tests {
     #[cfg(all(feature = "sync-sender-qwp-ws", any(unix, windows)))]
     fn assert_retired_on_disk(slot_dir: &Path, sf_dir: &Path, reason: &str) {
         let last_error = fs::read_to_string(slot_dir.join(LAST_ERROR_NAME)).unwrap();
+        assert!(
+            last_error.contains("given up for this session"),
+            "{last_error}"
+        );
         assert!(last_error.contains(reason), "{last_error}");
         assert!(
             !has_failed_sentinel(slot_dir),
@@ -1850,7 +1851,6 @@ mod tests {
             "a slot whose static credential was rejected must not be retried"
         );
         assert_eq!(server.rejections(), 1);
-        assert_retired_on_disk(&slot_dir, &sf_dir, "static credential");
         assert_retired_on_disk(&slot_dir, &sf_dir, "HTTP status 403");
     }
 
@@ -1887,7 +1887,6 @@ mod tests {
             started.elapsed() >= Duration::from_millis(300),
             "retired before the rejections persisted for the dwell"
         );
-        assert_retired_on_disk(&slot_dir, &sf_dir, "rotating credential");
         assert_retired_on_disk(&slot_dir, &sf_dir, "HTTP status 401");
     }
 
@@ -1911,11 +1910,10 @@ mod tests {
             pool.close();
             if rotating {
                 assert!(server.rejections() >= OrphanAuthRideOut::MIN_REJECTIONS as usize);
-                assert_retired_on_disk(&slot_dir, &sf_dir, "rotating credential");
             } else {
                 assert_eq!(server.rejections(), 1);
-                assert_retired_on_disk(&slot_dir, &sf_dir, "static credential");
             }
+            assert_retired_on_disk(&slot_dir, &sf_dir, "HTTP status 401");
         }
     }
 

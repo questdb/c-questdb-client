@@ -5402,7 +5402,7 @@ mod tests {
         assert_eq!(driver.drive_once().unwrap(), DriveOutcome::Terminal);
         let err = driver.terminal_error().expect("terminal");
         assert_eq!(err.code(), ErrorCode::AuthError);
-        assert!(err.msg().contains("rotating credential 6 times"), "{err}");
+        assert!(err.msg().contains("refused the upgrade 6 times"), "{err}");
         assert_eq!(driver.send_core.transport.restart_attempts, 6);
         // The frame is not acknowledged; the slot keeps it.
         assert_eq!(
@@ -5424,7 +5424,7 @@ mod tests {
         driver.try_submit(b"payload").unwrap();
         assert_eq!(driver.drive_once().unwrap(), DriveOutcome::Terminal);
         let err = driver.terminal_error().expect("terminal");
-        assert!(err.msg().contains("static credential"), "{err}");
+        assert!(err.msg().contains("HTTP status 403"), "{err}");
         assert_eq!(driver.send_core.transport.restart_attempts, 1);
     }
 

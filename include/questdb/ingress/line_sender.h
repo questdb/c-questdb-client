@@ -1785,6 +1785,48 @@ bool line_sender_opts_token_y(
     line_sender_error** err_out);
 
 /**
+ * Name the owner of the tables and columns the sender auto-creates, the way
+ * `OWNED BY` does in SQL: the server grants them to this user, group or
+ * service account instead of the authenticated principal. The principal may
+ * name itself or one of its groups. The built-in admin may name any existing
+ * user, group or service account except an external user. An external user
+ * authenticated with OIDC cannot own tables or columns and must name one of
+ * its groups for auto-creation. Requires QuestDB Enterprise with access
+ * control.
+ *
+ * The owner is sent on the WebSocket upgrade of every connection, reconnects
+ * and orphan drainers included, and checked there. A server that refuses it
+ * fails the connection with `line_sender_error_auth_error`, whose message
+ * carries the server's reason. If a server does not confirm the owner, the
+ * client rejects that upgrade with `line_sender_error_protocol_version_error`
+ * rather than write without the owner. A multi-host round fails with that code
+ * only if every configured endpoint answers without a confirmation the sender
+ * requires: the owner's, or that of a durable ACK requested with
+ * `request_durable_ack`. A 401 or 403 from any endpoint ends the round with
+ * `line_sender_error_auth_error`, which is terminal before the sender's first
+ * connection and for a pool borrow; once connected, a store-and-forward
+ * sender keeps retrying it (see `questdb_connection_event_auth_failed`). If
+ * acquiring a replacement credential after a 401 fails, the round ends with
+ * the token provider's error instead, ordinarily
+ * `line_sender_error_socket_error` (see
+ * `questdb_connection_event_credential_unavailable`). Otherwise the round's
+ * error is retryable: a role or transport error from another endpoint, or,
+ * when a reconnect or pool borrow tried only part of the list, a
+ * `line_sender_error_socket_error` naming the last endpoint it tried and the
+ * missing confirmation.
+ *
+ * Equivalent to the `owned_by` connect-string key. This setting is only
+ * supported for `line_sender_protocol_ws` and `line_sender_protocol_wss`;
+ * other protocols, and an empty or blank owner, return
+ * `line_sender_error_config_error`.
+ */
+QUESTDB_CLIENT_API
+bool line_sender_opts_owned_by(
+    line_sender_opts* opts,
+    line_sender_utf8 owner,
+    line_sender_error** err_out);
+
+/**
  * Sets the ingestion protocol version.
  *
  * HTTP transport automatically negotiates the protocol version by
@@ -2387,9 +2429,12 @@ int64_t line_sender_now_micros(void);
 #define questdb_connection_event_failed_over 3u
 #define questdb_connection_event_endpoint_attempt_failed 4u
 #define questdb_connection_event_all_endpoints_unreachable 5u
-/** The server rejected the credential the client presented: HTTP 401 or 403
- *  on the WebSocket upgrade. `host` / `port` are set and `cause_code` is
- *  `line_sender_error_auth_error`; one event per connect round. Before a
+/** The server refused the WebSocket upgrade with HTTP 401 or 403. A 403 can
+ *  also mean that the server refused the owner requested with `owned_by`
+ *  (see `line_sender_opts_owned_by()`), even when the credential is valid or
+ *  none is configured: `cause_msg` then carries the server's reason, such as
+ *  `[reason=owned_by refused: ...]`. `host` / `port` are set and `cause_code`
+ *  is `line_sender_error_auth_error`; one event per connect round. Before a
  *  sender's first connection, and for a connect the caller waits for (a pool
  *  borrow), it is terminal. Once connected, a store-and-forward sender keeps
  *  reconnecting with capped backoff and keeps its unacknowledged data,

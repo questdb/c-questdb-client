@@ -1289,7 +1289,9 @@ fn an_orphan_drain_gives_up_a_rejected_static_credential_at_once() {
 
     let last_error = orphan_slot.join(".last_error");
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !std::fs::read_to_string(&last_error).is_ok_and(|text| text.contains("static")) {
+    while !std::fs::read_to_string(&last_error)
+        .is_ok_and(|text| text.contains("given up for this session"))
+    {
         assert!(Instant::now() < deadline, "the orphan slot was not retired");
         if !sender.drive_once().unwrap() {
             thread::sleep(Duration::from_millis(1));

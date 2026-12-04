@@ -1966,7 +1966,7 @@ TEST_CASE(
     qm::Script s = {qm::ActionReject401{}};
     qm::MockServer srv({s});
 
-    const std::string conf = "ws::addr=" + srv.addr() + ";";
+    const std::string conf = "ws::addr=" + srv.addr() + ";owned_by=team_a;";
     line_sender_utf8 c{conf.size(), conf.c_str()};
     questdb_error* err = nullptr;
     qwp_reader* r = qwp_reader_from_conf(c, &err);
@@ -1982,6 +1982,9 @@ TEST_CASE(
         (code == questdb_error_auth_error ||
          code == questdb_error_handshake_error));
     questdb_error_free(err);
+    const auto owners = srv.captured_owned_by();
+    REQUIRE(owners.size() == 1);
+    CHECK_FALSE(owners.front().has_value());
 }
 
 // ---------------------------------------------------------------------------

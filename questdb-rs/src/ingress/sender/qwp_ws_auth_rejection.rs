@@ -22,9 +22,9 @@
  *
  ******************************************************************************/
 
-//! What a QWP/WebSocket connection does when a server rejects the credential
-//! it presented while reconnecting: HTTP 401 or 403 on the upgrade
-//! (design/qwp-token-provider-spec.md §8.3).
+//! How a QWP/WebSocket connection handles HTTP 401 or 403 on the upgrade
+//! (design/qwp-token-provider-spec.md §8.3). A 403 can also refuse `owned_by`
+//! even when the client presented no credential.
 //!
 //! - **Initialization**, before the first connection: terminal, so a wrong
 //!   credential reaches the caller (`reconnect_error_is_terminal`).
@@ -37,8 +37,8 @@
 //! - **An orphan drainer** with a rotating credential rides the rejections
 //!   out, then retires the slot: once [`OrphanAuthRideOut::MIN_REJECTIONS`]
 //!   rejections have persisted for `min(reconnect_max_duration, 5 min)`, or
-//!   after [`OrphanAuthRideOut::MAX_REJECTIONS_PER_EPISODE`]. With a static
-//!   credential it retires the slot at the first rejection.
+//!   after [`OrphanAuthRideOut::MAX_REJECTIONS_PER_EPISODE`]. Without a token
+//!   provider it retires the slot at the first rejection.
 //!
 //! Retiring a slot is this client's counterpart of the Java client's
 //! quarantine. The drainer stops draining the slot for the rest of the session
@@ -49,10 +49,9 @@ use std::time::{Duration, Instant};
 
 use crate::{Error, ErrorCode};
 
-/// Whether `err` is a server's rejection of the credential presented on a
-/// WebSocket upgrade: HTTP 401 or 403, the spec's *auth-rejected* class
-/// (§8.1). A token provider that fails to supply a credential is not one, nor
-/// is a closed provider, although both can carry `AuthError`.
+/// Whether the server refused the WebSocket upgrade with HTTP 401 or 403
+/// (the spec's *auth-rejected* class, §8.1). A provider that is closed or
+/// fails to supply a credential can carry `AuthError` without a server refusal.
 pub(crate) fn is_upgrade_auth_rejection(err: &Error) -> bool {
     err.code() == ErrorCode::AuthError && matches!(err.ws_http_status(), Some(401 | 403))
 }
@@ -93,9 +92,8 @@ impl AuthRejectionPolicy {
                     *last_warning = Some(now);
                     log::warn!(
                         "questdb: QWP/WebSocket reconnect rejected by the server: {err}. \
-                         The sender keeps reconnecting with capped backoff and keeps the \
-                         unacknowledged data until the credential is accepted again; close \
-                         it to stop."
+                         The sender keeps unacknowledged data and retries with capped \
+                         backoff; close it to stop."
                     );
                 }
                 None
@@ -119,7 +117,7 @@ impl AuthRejectionPolicy {
     }
 }
 
-/// An orphan drainer's ride-out of credential rejections, for one slot
+/// An orphan drainer's ride-out of HTTP 401 or 403 responses, for one slot
 /// (design/qwp-token-provider-spec.md §8.3, "Ride out, then quarantine").
 ///
 /// It spans the slot's whole drain: the rejections that keep the drainer from
@@ -131,11 +129,10 @@ impl AuthRejectionPolicy {
 /// - **Persistence.** The rejections must persist for the dwell: a failure of
 ///   another class in between (a transport error, a role reject, a token
 ///   provider that cannot supply a credential) restarts that clock, because
-///   time the drainer spent unable to reach a server is not time the
-///   credential spent rejected. The count is kept, so a credential that
-///   alternates between rejected and unreachable still reaches the cap.
-/// - **Static credentials** are rejected the same way on every attempt, so
-///   the first rejection retires the slot.
+///   time spent unable to reach a server is not time spent receiving refusals.
+///   The count is kept, so alternating refusals and transport failures still
+///   reach the cap.
+/// - **Without a token provider**, the first rejection retires the slot.
 #[derive(Debug, Clone)]
 pub(crate) struct OrphanAuthRideOut {
     /// The slot, for log lines.
@@ -175,7 +172,7 @@ impl OrphanAuthRideOut {
         }
     }
 
-    /// The server rejected the credential with `err`. Returns the error to
+    /// The server refused the upgrade with `err`. Returns the error to
     /// retire the slot with, or `None` to retry after backoff.
     pub(crate) fn on_rejection(&mut self, err: &Error, now: Instant) -> Option<Error> {
         self.rejections = self.rejections.saturating_add(1);
@@ -186,8 +183,8 @@ impl OrphanAuthRideOut {
             && self.rejections < Self::MAX_REJECTIONS_PER_EPISODE
         {
             log::warn!(
-                "questdb: QWP/WebSocket orphan slot {}: the server rejected the rotating \
-                 credential [rejections={}/{}, persisted_ms={}/{}]; retrying with a freshly \
+                "questdb: QWP/WebSocket orphan slot {}: the server refused the upgrade \
+                 [rejections={}/{}, persisted_ms={}/{}]; retrying with a freshly \
                  pulled token after backoff: {err}",
                 self.slot,
                 self.rejections,
@@ -199,17 +196,16 @@ impl OrphanAuthRideOut {
         }
         let msg = if self.rotating {
             format!(
-                "orphan slot given up for this session after the server rejected the \
-                 rotating credential {} times over {} ms; the slot stays on disk for the \
-                 next session: {}",
+                "orphan slot given up for this session after the server refused the upgrade \
+                 {} times over {} ms; the slot stays on disk for the next session: {}",
                 self.rejections,
                 persisted.as_millis(),
                 err.msg()
             )
         } else {
             format!(
-                "orphan slot given up for this session because the server rejected the \
-                 static credential; the slot stays on disk for the next session: {}",
+                "orphan slot given up for this session because the server refused the upgrade; \
+                 the slot stays on disk for the next session: {}",
                 err.msg()
             )
         };
@@ -289,7 +285,7 @@ mod tests {
             .on_rejection(&rejection(403), at(start, 750_000))
             .expect("retired");
         assert_eq!(err.code(), ErrorCode::AuthError);
-        assert!(err.msg().contains("rotating credential 6 times"), "{err}");
+        assert!(err.msg().contains("refused the upgrade 6 times"), "{err}");
         assert!(err.msg().contains("HTTP status 403"), "{err}");
         assert_eq!(err.ws_http_status(), Some(403));
     }
@@ -314,7 +310,7 @@ mod tests {
         let err = ride_out
             .on_rejection(&rejection(401), at(start, 60_000))
             .expect("retired");
-        assert!(err.msg().contains("rotating credential 8 times"), "{err}");
+        assert!(err.msg().contains("refused the upgrade 8 times"), "{err}");
         assert!(err.msg().contains("over 60000 ms"), "{err}");
     }
 
@@ -340,7 +336,8 @@ mod tests {
         let err = ride_out
             .on_rejection(&rejection(401), Instant::now())
             .expect("retired");
-        assert!(err.msg().contains("static credential"), "{err}");
+        assert!(err.msg().contains("refused the upgrade"), "{err}");
+        assert_eq!(err.ws_http_status(), Some(401));
     }
 
     #[test]
