@@ -45,11 +45,11 @@ pub enum ConnectionEventKind {
     /// Every configured endpoint was attempted and none accepted the
     /// connection in this sweep.
     AllEndpointsUnreachable,
-    /// The server rejected the credential the client presented: HTTP 401 or
-    /// 403 on the WebSocket upgrade. `host` and `port` are set, and
-    /// `cause_code` is [`AuthError`](crate::ErrorCode::AuthError). One event
-    /// per connect round, for the round's final outcome: a 401 that the
-    /// client retried with a refreshed token, successfully, reports nothing.
+    /// The server refused the WebSocket upgrade with HTTP 401 or 403. A 403
+    /// can mean the requested `owned_by` was refused. `host` and `port` are
+    /// set and `cause_code` is [`AuthError`](crate::ErrorCode::AuthError).
+    /// One event per connect round, for the round's final outcome: a 401 that
+    /// the client successfully retried with a refreshed token reports nothing.
     ///
     /// What happens next depends on the phase
     /// (design/qwp-token-provider-spec.md §8.3):
