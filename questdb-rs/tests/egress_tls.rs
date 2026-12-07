@@ -135,7 +135,10 @@ fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::aws_lc_rs::default_provider()
 }
 
+// rustls 0.23.48 deprecates the ring provider for lacking post-quantum key
+// exchange; a `ring-crypto` build tests against it on purpose.
 #[cfg(feature = "ring-crypto")]
+#[allow(deprecated)]
 fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
