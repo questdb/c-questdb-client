@@ -90,7 +90,10 @@ mod danger {
                 .supported_schemes()
         }
 
+        // rustls 0.23.48 deprecates the ring provider for lacking post-quantum key
+        // exchange; this reads only its signature schemes.
         #[cfg(feature = "ring-crypto")]
+        #[allow(deprecated)]
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
             rustls::crypto::ring::default_provider()
                 .signature_verification_algorithms
