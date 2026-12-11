@@ -7640,7 +7640,7 @@ mod tests {
 
     /// The C ABI pins `questdb-rs` to aws-lc-rs, the one rustls provider with
     /// ML-KEM. Its TLS connections offer the X25519MLKEM768 hybrid first and
-    /// send a key share for it, so a server that supports it negotiates it
+    /// send a key share for it, so a server that supports it can select it
     /// without a HelloRetryRequest. On ring, the first group is classical.
     #[test]
     fn tls_client_hello_offers_post_quantum_key_exchange_first() {

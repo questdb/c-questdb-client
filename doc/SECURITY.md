@@ -168,10 +168,13 @@ the certificate-verification escape hatch with
 
 The C ABI and the Rust crate's default build run TLS on AWS-LC. They offer
 the X25519MLKEM768 post-quantum hybrid key exchange first, then the classical
-groups: P-384, X25519 and P-256. A TLS 1.3 server that supports the hybrid
-negotiates it; other servers, and TLS 1.2 connections, negotiate a classical
-group. A Rust build with the `ring-crypto` feature offers only the classical
-groups.
+groups: P-384, X25519 and P-256. TLS 1.3 connections also send a key share for
+the hybrid, so a server that supports it can select it without a
+HelloRetryRequest. The offer does not guarantee the hybrid: the server picks
+the group by its own policy, and one that prefers a classical group negotiates
+that group instead. Servers without the hybrid, and TLS 1.2 connections,
+negotiate a classical group. A Rust build with the `ring-crypto` feature
+offers only the classical groups.
 
 `tls_verify=unsafe_off` disables certificate and hostname verification. It is
 available only when the `insecure-skip-verify` feature was compiled in and is
