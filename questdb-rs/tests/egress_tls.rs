@@ -125,11 +125,22 @@ fn root_ca_path() -> PathBuf {
     certs_dir().join("server_rootCA.pem")
 }
 
-/// Build the rustls server config once per process. Like the client's
-/// `ClientConfig::builder()` in `egress::tls`, `ServerConfig::builder()`
-/// uses the provider of the enabled crypto feature (`build.rs` enforces
-/// exactly one), so the mock server handshakes with the same primitives
-/// as the client.
+/// The provider of the enabled crypto feature (`build.rs` enforces exactly
+/// one). The reader's TLS config uses it too, as this process installs no
+/// default provider, so the mock server handshakes with the same
+/// primitives as the client.
+#[cfg(feature = "aws-lc-crypto")]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
+#[cfg(feature = "ring-crypto")]
+#[allow(deprecated)] // rustls deprecates its ring provider for lacking post-quantum key exchange.
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// Build the rustls server config once per process.
 fn tls_server_config() -> Arc<ServerConfig> {
     static CFG: OnceLock<Arc<ServerConfig>> = OnceLock::new();
     CFG.get_or_init(|| {
@@ -141,7 +152,9 @@ fn tls_server_config() -> Arc<ServerConfig> {
                 .expect("parse server.crt");
         let key = PrivateKeyDer::from_pem_file(dir.join("server.key")).expect("load server.key");
 
-        let cfg = ServerConfig::builder()
+        let cfg = ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("crypto provider supports TLS 1.2 and 1.3")
             .with_no_client_auth()
             .with_single_cert(cert_chain, key)
             .expect("build ServerConfig");

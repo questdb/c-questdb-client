@@ -1643,7 +1643,7 @@ mod tests {
                 let key = PrivateKeyDer::from_pem_file(tls_certs_dir().join("server.key"))
                     .expect("load OIDC TLS test private key");
                 Arc::new(
-                    ServerConfig::builder()
+                    crate::tls_crypto::server_config_builder()
                         .with_no_client_auth()
                         .with_single_cert(cert_chain, key)
                         .expect("build OIDC TLS test server config"),

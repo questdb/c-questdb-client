@@ -344,7 +344,7 @@ pub(crate) fn configure_tls(tls: TlsSettings) -> Result<Arc<rustls::ClientConfig
         not(any(feature = "tls-key-log", feature = "insecure-skip-verify")),
         allow(unused_mut)
     )]
-    let mut config = rustls::ClientConfig::builder()
+    let mut config = crate::tls_crypto::client_config_builder()?
         .with_root_certificates(root_store)
         .with_no_client_auth();
 

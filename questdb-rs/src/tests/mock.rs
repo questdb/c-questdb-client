@@ -80,7 +80,7 @@ fn tls_config() -> Arc<ServerConfig> {
         .expect("cannot read certificate file");
     let private_key =
         PrivateKeyDer::from_pem_reader(private_key_file).expect("cannot get private key from file");
-    let config = ServerConfig::builder()
+    let config = crate::tls_crypto::server_config_builder()
         .with_no_client_auth()
         .with_single_cert(certs, private_key)
         .unwrap();
