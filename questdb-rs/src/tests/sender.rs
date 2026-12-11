@@ -1138,12 +1138,12 @@ fn test_tls_with_file_ca(
     Ok(())
 }
 
-/// From rustls 0.23.48, the aws-lc-rs provider lists the X25519MLKEM768
-/// post-quantum hybrid first, and the mock server, on the same provider,
-/// takes the first group in the client's list that it supports. Pins that
-/// the senders, which share this TLS config, prefer post-quantum key
-/// exchange: an older rustls without its `prefer-post-quantum` feature,
-/// which `default-features = false` drops, would list X25519 first.
+/// The senders, which share this TLS config, offer the X25519MLKEM768
+/// post-quantum hybrid first and send a key share for it, so a server that
+/// supports it selects it without a HelloRetryRequest. rustls before 0.23.48,
+/// without its `prefer-post-quantum` feature, lists X25519 first. Checks the
+/// ClientHello, not just the negotiated group: from 0.23.49 the rustls server
+/// ranks post-quantum groups ahead of the client's order.
 #[cfg(all(feature = "sync-sender-tcp", feature = "aws-lc-crypto"))]
 #[test]
 fn test_tls_negotiates_post_quantum_key_exchange() -> TestResult {
@@ -1155,10 +1155,20 @@ fn test_tls_negotiates_post_quantum_key_exchange() -> TestResult {
     let server_jh = server.accept_tls();
     let _sender = lsb.build()?;
     let server: MockServer = server_jh.join().unwrap()?;
+    let offered = server.offered_key_exchange_groups();
     assert_eq!(
-        server.negotiated_key_exchange_group(),
+        offered.first(),
+        Some(&rustls::NamedGroup::X25519MLKEM768),
+        "offered: {offered:?}"
+    );
+    let tls_conn = server.tls_connection().unwrap();
+    assert_eq!(
+        tls_conn
+            .negotiated_key_exchange_group()
+            .map(|group| group.name()),
         Some(rustls::NamedGroup::X25519MLKEM768)
     );
+    assert_eq!(tls_conn.handshake_kind(), Some(rustls::HandshakeKind::Full));
     Ok(())
 }
 

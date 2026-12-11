@@ -43,8 +43,8 @@ use std::thread;
 
 use questdb::ErrorCode;
 use questdb::egress::{Reader, ServerRole};
-use rustls::server::ServerConnection;
-use rustls::{NamedGroup, ServerConfig};
+use rustls::server::Acceptor;
+use rustls::{HandshakeKind, NamedGroup, ServerConfig};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tungstenite::handshake::server::{Request, Response};
@@ -163,17 +163,28 @@ fn tls_server_config() -> Arc<ServerConfig> {
     .clone()
 }
 
+/// The key exchange of one TLS handshake the mock server completed. Read
+/// only by the aws-lc-crypto test.
+#[cfg_attr(feature = "ring-crypto", allow(dead_code))]
+#[derive(Clone, Debug)]
+struct KeyExchange {
+    /// The groups of the ClientHello, in the client's order of preference.
+    offered: Vec<NamedGroup>,
+    negotiated: Option<NamedGroup>,
+    handshake_kind: Option<HandshakeKind>,
+}
+
 /// In-process TLS+WS mock. Each accepted connection (a) finishes the
-/// rustls handshake, (b) runs through `tungstenite::accept_hdr` to
-/// produce a WS, (c) sends SERVER_INFO + replies to one
-/// QUERY_REQUEST with RESULT_END. Mirrors `happy_script` from the
-/// failover suite but with a TLS-wrapped stream all the way down.
+/// rustls handshake, recording its key exchange, (b) runs through
+/// `tungstenite::accept_hdr` to produce a WS, (c) sends SERVER_INFO +
+/// replies to one QUERY_REQUEST with RESULT_END. Mirrors `happy_script`
+/// from the failover suite but with a TLS-wrapped stream all the way down.
 struct TlsMockServer {
     addr: SocketAddr,
     accept_count: Arc<AtomicUsize>,
     // Read only by the aws-lc-crypto test.
     #[cfg_attr(feature = "ring-crypto", allow(dead_code))]
-    kx_groups: Arc<Mutex<Vec<NamedGroup>>>,
+    key_exchanges: Arc<Mutex<Vec<KeyExchange>>>,
     shutdown: Arc<Mutex<bool>>,
     listener_handle: Option<thread::JoinHandle<()>>,
     workers: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
@@ -193,8 +204,8 @@ impl TlsMockServer {
         let cfg = tls_server_config();
         let accept_count = Arc::new(AtomicUsize::new(0));
         let accept_count_clone = Arc::clone(&accept_count);
-        let kx_groups = Arc::new(Mutex::new(Vec::new()));
-        let kx_groups_clone = Arc::clone(&kx_groups);
+        let key_exchanges = Arc::new(Mutex::new(Vec::new()));
+        let key_exchanges_clone = Arc::clone(&key_exchanges);
         let shutdown = Arc::new(Mutex::new(false));
         let shutdown_clone = Arc::clone(&shutdown);
         let workers: Arc<Mutex<Vec<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -211,8 +222,8 @@ impl TlsMockServer {
                 };
                 accept_count_clone.fetch_add(1, Ordering::SeqCst);
                 let cfg = Arc::clone(&cfg);
-                let kx_groups = Arc::clone(&kx_groups_clone);
-                let worker = thread::spawn(move || serve_one(stream, cfg, kx_groups));
+                let key_exchanges = Arc::clone(&key_exchanges_clone);
+                let worker = thread::spawn(move || serve_one(stream, cfg, key_exchanges));
                 workers_clone.lock().unwrap().push(worker);
             }
         });
@@ -220,7 +231,7 @@ impl TlsMockServer {
         TlsMockServer {
             addr,
             accept_count,
-            kx_groups,
+            key_exchanges,
             shutdown,
             listener_handle: Some(handle),
             workers,
@@ -241,10 +252,10 @@ impl TlsMockServer {
         self.accept_count.load(Ordering::SeqCst)
     }
 
-    /// The key exchange group of each TLS handshake completed so far.
+    /// The key exchange of each TLS handshake completed so far.
     #[cfg_attr(feature = "ring-crypto", allow(dead_code))]
-    fn kx_groups(&self) -> Vec<NamedGroup> {
-        self.kx_groups.lock().unwrap().clone()
+    fn key_exchanges(&self) -> Vec<KeyExchange> {
+        self.key_exchanges.lock().unwrap().clone()
     }
 }
 
@@ -264,14 +275,43 @@ impl Drop for TlsMockServer {
 }
 
 #[allow(clippy::result_large_err)]
-fn serve_one(tcp: TcpStream, cfg: Arc<ServerConfig>, kx_groups: Arc<Mutex<Vec<NamedGroup>>>) {
-    // Drive the TLS handshake to completion before handing the stream
-    // to tungstenite. `rustls::StreamOwned` is `Read + Write`, so the
-    // WS upgrade negotiates over the encrypted channel transparently.
-    let conn = match ServerConnection::new(cfg) {
-        Ok(c) => c,
-        Err(_) => return,
+fn serve_one(
+    mut tcp: TcpStream,
+    cfg: Arc<ServerConfig>,
+    key_exchanges: Arc<Mutex<Vec<KeyExchange>>>,
+) {
+    // Read the ClientHello first, to record the key exchange groups the
+    // client offers.
+    let mut acceptor = Acceptor::default();
+    let accepted = loop {
+        match acceptor.read_tls(&mut tcp) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        match acceptor.accept() {
+            Ok(Some(accepted)) => break accepted,
+            Ok(None) => {}
+            Err((_, mut alert)) => {
+                let _ = alert.write_all(&mut tcp);
+                return;
+            }
+        }
     };
+    let offered = accepted
+        .client_hello()
+        .named_groups()
+        .unwrap_or_default()
+        .to_vec();
+    let conn = match accepted.into_connection(cfg) {
+        Ok(c) => c,
+        Err((_, mut alert)) => {
+            let _ = alert.write_all(&mut tcp);
+            return;
+        }
+    };
+    // `rustls::StreamOwned` is `Read + Write`, so the WS upgrade below
+    // completes the TLS handshake and negotiates over the encrypted
+    // channel transparently.
     let stream = rustls::StreamOwned::new(conn, tcp);
 
     let mut ws = match accept_hdr(stream, |_req: &Request, mut resp: Response| {
@@ -284,9 +324,14 @@ fn serve_one(tcp: TcpStream, cfg: Arc<ServerConfig>, kx_groups: Arc<Mutex<Vec<Na
     };
 
     // The WS upgrade ran over the TLS stream, so the handshake is done.
-    if let Some(group) = ws.get_ref().conn.negotiated_key_exchange_group() {
-        kx_groups.lock().unwrap().push(group.name());
-    }
+    let conn = &ws.get_ref().conn;
+    key_exchanges.lock().unwrap().push(KeyExchange {
+        offered,
+        negotiated: conn
+            .negotiated_key_exchange_group()
+            .map(|group| group.name()),
+        handshake_kind: conn.handshake_kind(),
+    });
 
     // SERVER_INFO -> AwaitQueryRequest -> RESULT_END.
     let info = server_info_frame(ServerRole::Standalone, "tls-mock", "tls-cluster");
@@ -349,12 +394,12 @@ fn qwps_handshake_succeeds_with_pem_root() {
     assert_eq!(srv.accepts(), 1, "exactly one TLS connection accepted");
 }
 
-/// From rustls 0.23.48, the aws-lc-rs provider lists the X25519MLKEM768
-/// post-quantum hybrid first, and the mock server, on the same provider,
-/// takes the first group in the client's list that it supports. Pins that
-/// the reader prefers post-quantum key exchange: an older rustls without
-/// its `prefer-post-quantum` feature, which `default-features = false`
-/// drops, would list X25519 first and negotiate that.
+/// The reader offers the X25519MLKEM768 post-quantum hybrid first and sends
+/// a key share for it, so a server that supports it selects it without a
+/// HelloRetryRequest. rustls before 0.23.48, without its
+/// `prefer-post-quantum` feature, lists X25519 first. Checks the
+/// ClientHello, not just the negotiated group: from 0.23.49 the rustls
+/// server ranks post-quantum groups ahead of the client's order.
 #[cfg(feature = "aws-lc-crypto")]
 #[test]
 fn qwps_handshake_negotiates_post_quantum_key_exchange() {
@@ -375,7 +420,17 @@ fn qwps_handshake_negotiates_post_quantum_key_exchange() {
         assert!(batch.is_none(), "RESULT_END terminal returns no batch view");
     }
     drop(reader);
-    assert_eq!(srv.kx_groups(), vec![NamedGroup::X25519MLKEM768]);
+    let key_exchanges = srv.key_exchanges();
+    let [kx] = key_exchanges.as_slice() else {
+        panic!("expected one TLS handshake, got {key_exchanges:?}");
+    };
+    assert_eq!(
+        kx.offered.first(),
+        Some(&NamedGroup::X25519MLKEM768),
+        "{kx:?}"
+    );
+    assert_eq!(kx.negotiated, Some(NamedGroup::X25519MLKEM768), "{kx:?}");
+    assert_eq!(kx.handshake_kind, Some(HandshakeKind::Full), "{kx:?}");
 }
 
 /// Negative path: same server, client uses the default `tls_ca`
