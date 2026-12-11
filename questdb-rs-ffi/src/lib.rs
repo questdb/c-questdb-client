@@ -7575,6 +7575,119 @@ mod tests {
         }
     }
 
+    /// Reads the ClientHello a TLS client sends first, and returns the groups
+    /// of its `supported_groups` and `key_share` extensions, each in the
+    /// client's order of preference.
+    fn read_client_hello_groups(stream: &mut TcpStream) -> (Vec<u16>, Vec<u16>) {
+        fn split<'a>(buf: &mut &'a [u8], len: usize) -> &'a [u8] {
+            let (head, tail) = buf.split_at(len);
+            *buf = tail;
+            head
+        }
+        fn read_u16(buf: &mut &[u8]) -> u16 {
+            let bytes = split(buf, 2);
+            u16::from_be_bytes([bytes[0], bytes[1]])
+        }
+        fn read_u16_list(buf: &mut &[u8]) -> Vec<u16> {
+            let len = read_u16(buf).into();
+            let mut list = split(buf, len);
+            let mut values = Vec::new();
+            while !list.is_empty() {
+                values.push(read_u16(&mut list));
+            }
+            values
+        }
+
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], 0x16, "expected a TLS handshake record");
+        let mut record = vec![0u8; u16::from_be_bytes([header[3], header[4]]).into()];
+        stream.read_exact(&mut record).unwrap();
+        let mut hello = &record[..];
+        assert_eq!(split(&mut hello, 4)[0], 0x01, "expected a ClientHello");
+        split(&mut hello, 2 + 32); // legacy_version, random
+        let len = split(&mut hello, 1)[0].into();
+        split(&mut hello, len); // legacy_session_id
+        let len = read_u16(&mut hello).into();
+        split(&mut hello, len); // cipher_suites
+        let len = split(&mut hello, 1)[0].into();
+        split(&mut hello, len); // legacy_compression_methods
+        let len = read_u16(&mut hello).into();
+        let mut extensions = split(&mut hello, len);
+        let mut groups = Vec::new();
+        let mut key_share_groups = Vec::new();
+        while !extensions.is_empty() {
+            let extension_type = read_u16(&mut extensions);
+            let len = read_u16(&mut extensions).into();
+            let mut data = split(&mut extensions, len);
+            match extension_type {
+                0x000a => groups = read_u16_list(&mut data), // supported_groups
+                0x0033 => {
+                    // key_share: entries of group, key_exchange<1..2^16-1>
+                    let len = read_u16(&mut data).into();
+                    let mut entries = split(&mut data, len);
+                    while !entries.is_empty() {
+                        key_share_groups.push(read_u16(&mut entries));
+                        let len = read_u16(&mut entries).into();
+                        split(&mut entries, len);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (groups, key_share_groups)
+    }
+
+    /// The C ABI pins `questdb-rs` to aws-lc-rs, the one rustls provider with
+    /// ML-KEM. Its TLS connections offer the X25519MLKEM768 hybrid first and
+    /// send a key share for it, so a server that supports it negotiates it
+    /// without a HelloRetryRequest. On ring, the first group is classical.
+    #[test]
+    fn tls_client_hello_offers_post_quantum_key_exchange_first() {
+        const X25519MLKEM768: u16 = 0x11ec;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            // Returning drops the connection, which fails the handshake.
+            read_client_hello_groups(&mut stream)
+        });
+
+        unsafe {
+            let mut err = ptr::null_mut();
+            let opts = line_sender_opts_new(
+                line_sender_protocol::line_sender_protocol_tcps,
+                utf8(b"127.0.0.1"),
+                port,
+            );
+            assert!(!opts.is_null());
+            let sender = line_sender_build(opts, &mut err);
+            line_sender_opts_free(opts);
+            assert!(sender.is_null());
+            assert!(!err.is_null());
+            assert_err_code(
+                line_sender_error_get_code(err),
+                line_sender_error_code::line_sender_error_tls_error,
+            );
+            free_err(&mut err);
+        }
+
+        let (groups, key_share_groups) = server.join().unwrap();
+        assert_eq!(
+            groups.first(),
+            Some(&X25519MLKEM768),
+            "supported_groups: {groups:04x?}"
+        );
+        assert_eq!(
+            key_share_groups.first(),
+            Some(&X25519MLKEM768),
+            "key_share groups: {key_share_groups:04x?}"
+        );
+    }
+
     #[test]
     fn qwpws_wait_refuses_local_durable_level_without_local_opt_in() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

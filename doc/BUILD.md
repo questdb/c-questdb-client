@@ -13,6 +13,10 @@ The library build requires:
 - a C11 compiler and a C++17 compiler; and
 - CMake 3.15 or newer.
 
+Builds for 32-bit x86 Windows also need [NASM](https://www.nasm.us/) on the
+`PATH`, to assemble the AWS-LC cryptography library that TLS runs on. 64-bit
+Windows builds use prebuilt objects instead.
+
 Rust 1.91.0 is the minimum supported Rust version (MSRV) for both
 `questdb-rs` and `questdb-rs-ffi`, including the Arrow and Polars feature set
 used by docs.rs.

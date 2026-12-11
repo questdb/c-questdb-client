@@ -43,8 +43,8 @@ use std::thread;
 
 use questdb::ErrorCode;
 use questdb::egress::{Reader, ServerRole};
-use rustls::ServerConfig;
 use rustls::server::ServerConnection;
+use rustls::{NamedGroup, ServerConfig};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tungstenite::handshake::server::{Request, Response};
@@ -125,33 +125,14 @@ fn root_ca_path() -> PathBuf {
     certs_dir().join("server_rootCA.pem")
 }
 
-/// The crypto provider for the enabled crypto feature. Mirrors the
-/// selection the library makes in `egress::tls`, so the mock server
-/// handshakes with the same primitives as the client. `build.rs`
-/// enforces that exactly one of the two features is on, so these
-/// arms are mutually exclusive and exhaustive.
-#[cfg(feature = "aws-lc-crypto")]
-fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::aws_lc_rs::default_provider()
-}
-
-#[cfg(feature = "ring-crypto")]
-fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
-
-/// Build the rustls server config once per process. The first
-/// `ServerConfig::builder()` on a fresh process needs a default
-/// `CryptoProvider` installed; we install one lazily here so this
-/// file works whether or not other tests have already done so.
+/// Build the rustls server config once per process. Like the client's
+/// `ClientConfig::builder()` in `egress::tls`, `ServerConfig::builder()`
+/// uses the provider of the enabled crypto feature (`build.rs` enforces
+/// exactly one), so the mock server handshakes with the same primitives
+/// as the client.
 fn tls_server_config() -> Arc<ServerConfig> {
     static CFG: OnceLock<Arc<ServerConfig>> = OnceLock::new();
     CFG.get_or_init(|| {
-        // Install the default provider, ignoring "already installed"
-        // because another test or the client side may have got there
-        // first.
-        let _ = default_crypto_provider().install_default();
-
         let dir = certs_dir();
         let cert_chain: Vec<CertificateDer<'static>> =
             CertificateDer::pem_file_iter(dir.join("server.crt"))
@@ -177,6 +158,9 @@ fn tls_server_config() -> Arc<ServerConfig> {
 struct TlsMockServer {
     addr: SocketAddr,
     accept_count: Arc<AtomicUsize>,
+    // Read only by the aws-lc-crypto test.
+    #[cfg_attr(feature = "ring-crypto", allow(dead_code))]
+    kx_groups: Arc<Mutex<Vec<NamedGroup>>>,
     shutdown: Arc<Mutex<bool>>,
     listener_handle: Option<thread::JoinHandle<()>>,
     workers: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
@@ -196,6 +180,8 @@ impl TlsMockServer {
         let cfg = tls_server_config();
         let accept_count = Arc::new(AtomicUsize::new(0));
         let accept_count_clone = Arc::clone(&accept_count);
+        let kx_groups = Arc::new(Mutex::new(Vec::new()));
+        let kx_groups_clone = Arc::clone(&kx_groups);
         let shutdown = Arc::new(Mutex::new(false));
         let shutdown_clone = Arc::clone(&shutdown);
         let workers: Arc<Mutex<Vec<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -212,7 +198,8 @@ impl TlsMockServer {
                 };
                 accept_count_clone.fetch_add(1, Ordering::SeqCst);
                 let cfg = Arc::clone(&cfg);
-                let worker = thread::spawn(move || serve_one(stream, cfg));
+                let kx_groups = Arc::clone(&kx_groups_clone);
+                let worker = thread::spawn(move || serve_one(stream, cfg, kx_groups));
                 workers_clone.lock().unwrap().push(worker);
             }
         });
@@ -220,6 +207,7 @@ impl TlsMockServer {
         TlsMockServer {
             addr,
             accept_count,
+            kx_groups,
             shutdown,
             listener_handle: Some(handle),
             workers,
@@ -239,6 +227,12 @@ impl TlsMockServer {
     fn accepts(&self) -> usize {
         self.accept_count.load(Ordering::SeqCst)
     }
+
+    /// The key exchange group of each TLS handshake completed so far.
+    #[cfg_attr(feature = "ring-crypto", allow(dead_code))]
+    fn kx_groups(&self) -> Vec<NamedGroup> {
+        self.kx_groups.lock().unwrap().clone()
+    }
 }
 
 impl Drop for TlsMockServer {
@@ -257,7 +251,7 @@ impl Drop for TlsMockServer {
 }
 
 #[allow(clippy::result_large_err)]
-fn serve_one(tcp: TcpStream, cfg: Arc<ServerConfig>) {
+fn serve_one(tcp: TcpStream, cfg: Arc<ServerConfig>, kx_groups: Arc<Mutex<Vec<NamedGroup>>>) {
     // Drive the TLS handshake to completion before handing the stream
     // to tungstenite. `rustls::StreamOwned` is `Read + Write`, so the
     // WS upgrade negotiates over the encrypted channel transparently.
@@ -275,6 +269,11 @@ fn serve_one(tcp: TcpStream, cfg: Arc<ServerConfig>) {
         Ok(ws) => ws,
         Err(_) => return,
     };
+
+    // The WS upgrade ran over the TLS stream, so the handshake is done.
+    if let Some(group) = ws.get_ref().conn.negotiated_key_exchange_group() {
+        kx_groups.lock().unwrap().push(group.name());
+    }
 
     // SERVER_INFO -> AwaitQueryRequest -> RESULT_END.
     let info = server_info_frame(ServerRole::Standalone, "tls-mock", "tls-cluster");
@@ -335,6 +334,35 @@ fn qwps_handshake_succeeds_with_pem_root() {
     }
     drop(reader);
     assert_eq!(srv.accepts(), 1, "exactly one TLS connection accepted");
+}
+
+/// From rustls 0.23.48, the aws-lc-rs provider lists the X25519MLKEM768
+/// post-quantum hybrid first, and the mock server, on the same provider,
+/// takes the first group in the client's list that it supports. Pins that
+/// the reader prefers post-quantum key exchange: an older rustls without
+/// its `prefer-post-quantum` feature, which `default-features = false`
+/// drops, would list X25519 first and negotiate that.
+#[cfg(feature = "aws-lc-crypto")]
+#[test]
+fn qwps_handshake_negotiates_post_quantum_key_exchange() {
+    let srv = TlsMockServer::start();
+    let conf = format!(
+        "wss::addr={};tls_ca=pem_file;tls_roots={};failover=off",
+        srv.url(),
+        root_ca_path().display()
+    );
+    let mut reader = Reader::from_conf(&conf).expect("TLS connect");
+    {
+        // RESULT_END follows the server's record of the handshake.
+        let mut cursor = reader
+            .prepare("select 1")
+            .execute()
+            .expect("execute over TLS");
+        let batch = cursor.next_batch().expect("next_batch over TLS");
+        assert!(batch.is_none(), "RESULT_END terminal returns no batch view");
+    }
+    drop(reader);
+    assert_eq!(srv.kx_groups(), vec![NamedGroup::X25519MLKEM768]);
 }
 
 /// Negative path: same server, client uses the default `tls_ca`

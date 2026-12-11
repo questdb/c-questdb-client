@@ -264,6 +264,14 @@ impl MockServer {
         Ok(())
     }
 
+    /// The key exchange group of the handshake that `accept_tls_sync`
+    /// completed.
+    #[cfg(all(feature = "sync-sender-tcp", feature = "aws-lc-crypto"))]
+    pub fn negotiated_key_exchange_group(&self) -> Option<rustls::NamedGroup> {
+        let group = self.tls_conn.as_ref()?.negotiated_key_exchange_group()?;
+        Some(group.name())
+    }
+
     #[cfg(feature = "sync-sender-tcp")]
     pub fn accept_tls(mut self) -> std::thread::JoinHandle<io::Result<Self>> {
         std::thread::spawn(|| {

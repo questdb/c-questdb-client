@@ -248,6 +248,14 @@ stages:
               cargo clippy --all-targets --features almost-all-features,live-server-tests -- -D warnings
             displayName: "questdb-rs: clippy"
           - script: |
+              cd questdb-rs
+              # `almost-all-features` picks aws-lc-crypto; lint the code that
+              # only the mutually exclusive ring-crypto backend compiles.
+              cargo clippy --all-targets --no-default-features \
+                --features ring-crypto,tls-webpki-certs,tls-native-certs,sync-sender,sync-sender-qwp-udp,sync-reader,oidc,insecure-skip-verify \
+                -- -D warnings
+            displayName: "questdb-rs: clippy (ring-crypto)"
+          - script: |
               cd questdb-rs-ffi
               cargo fmt --all -- --check
             displayName: "questdb-rs-ffi: fmt"

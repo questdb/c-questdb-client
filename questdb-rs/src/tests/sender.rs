@@ -1138,6 +1138,30 @@ fn test_tls_with_file_ca(
     Ok(())
 }
 
+/// From rustls 0.23.48, the aws-lc-rs provider lists the X25519MLKEM768
+/// post-quantum hybrid first, and the mock server, on the same provider,
+/// takes the first group in the client's list that it supports. Pins that
+/// the senders, which share this TLS config, prefer post-quantum key
+/// exchange: an older rustls without its `prefer-post-quantum` feature,
+/// which `default-features = false` drops, would list X25519 first.
+#[cfg(all(feature = "sync-sender-tcp", feature = "aws-lc-crypto"))]
+#[test]
+fn test_tls_negotiates_post_quantum_key_exchange() -> TestResult {
+    let mut ca_path = certs_dir();
+    ca_path.push("server_rootCA.pem");
+
+    let server = MockServer::new()?;
+    let lsb = server.lsb_tcps().tls_roots(ca_path)?;
+    let server_jh = server.accept_tls();
+    let _sender = lsb.build()?;
+    let server: MockServer = server_jh.join().unwrap()?;
+    assert_eq!(
+        server.negotiated_key_exchange_group(),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
+    Ok(())
+}
+
 #[cfg(feature = "sync-sender-tcp")]
 #[test]
 fn test_tls_to_plain_server() -> TestResult {

@@ -166,6 +166,13 @@ ships the configured Rust TLS implementation; native distributors can disable
 the certificate-verification escape hatch with
 `-DQUESTDB_ENABLE_INSECURE_SKIP_VERIFY=OFF`.
 
+The C ABI and the Rust crate's default build run TLS on AWS-LC. They offer
+the X25519MLKEM768 post-quantum hybrid key exchange first, then the classical
+groups: P-384, X25519 and P-256. A TLS 1.3 server that supports the hybrid
+negotiates it; other servers, and TLS 1.2 connections, negotiate a classical
+group. A Rust build with the `ring-crypto` feature offers only the classical
+groups.
+
 `tls_verify=unsafe_off` disables certificate and hostname verification. It is
 available only when the `insecure-skip-verify` feature was compiled in and is
 intended for isolated diagnostics, not production. Install the relevant CA

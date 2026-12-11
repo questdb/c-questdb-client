@@ -353,7 +353,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         feature = "ring-crypto"
     ))]
     compile_error!(
-        "You must enable exactly one of the `aws-lc-crypto` or `ring-crypto` features, but both are enabled."
+        "You must enable exactly one of the `aws-lc-crypto` or `ring-crypto` features, but both are enabled. `aws-lc-crypto` is a default feature: to use `ring-crypto`, also set `default-features = false`."
     );
 
     #[cfg(feature = "json-tests")]
