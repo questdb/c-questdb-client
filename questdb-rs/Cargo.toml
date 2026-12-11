@@ -177,7 +177,9 @@ tls-webpki-certs = ["dep:webpki-roots"]
 
 ## Use `aws-lc-rs` as the crypto library (the default). TLS connections offer
 ## the X25519MLKEM768 post-quantum key exchange first, ahead of the classical
-## groups. Builds for 32-bit x86 Windows need NASM on the `PATH`.
+## groups. A process-wide rustls `CryptoProvider` that the application
+## installed takes precedence, with its own groups. Builds for 32-bit x86
+## Windows need NASM on the `PATH`.
 aws-lc-crypto = [
     "dep:aws-lc-rs",
     "rustls/aws-lc-rs",
@@ -185,7 +187,8 @@ aws-lc-crypto = [
 
 ## Use `ring` as the crypto library. TLS connections offer only the classical
 ## key exchange groups: ring has no ML-KEM, and rustls deprecates its ring
-## provider for that reason.
+## provider for that reason. A process-wide rustls `CryptoProvider` that the
+## application installed takes precedence, with its own groups.
 ring-crypto = [
     "dep:ring",
     "rustls/ring",

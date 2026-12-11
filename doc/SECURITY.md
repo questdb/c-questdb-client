@@ -176,6 +176,12 @@ that group instead. Servers without the hybrid, and TLS 1.2 connections,
 negotiate a classical group. A Rust build with the `ring-crypto` feature
 offers only the classical groups.
 
+A Rust application that installs a process-wide rustls `CryptoProvider`
+overrides the crypto feature: TLS then runs on that provider and offers its
+groups. To keep the hybrid, install
+`rustls::crypto::aws_lc_rs::default_provider()`. The library never installs
+a provider itself, and the C ABI offers no way to install one.
+
 `tls_verify=unsafe_off` disables certificate and hostname verification. It is
 available only when the `insecure-skip-verify` feature was compiled in and is
 intended for isolated diagnostics, not production. Install the relevant CA

@@ -229,6 +229,8 @@ The crate provides several optional features to enable additional functionality.
 
 - **almost-all-features**: Convenience feature for development and testing. Enables most features, with the default `aws-lc-crypto` backend.
 
+TLS runs on the process-wide rustls `CryptoProvider` if the application installed one with `CryptoProvider::install_default()`, and on the crypto feature's provider otherwise; this crate never installs one itself. An installed provider decides the key exchange groups: install `rustls::crypto::aws_lc_rs::default_provider()` to keep the X25519MLKEM768 hybrid.
+
 > See the `Cargo.toml` for the full list and details on feature interactions.
 
 ## C, C++ and Python APIs
