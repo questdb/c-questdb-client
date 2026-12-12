@@ -178,7 +178,10 @@ offers only the classical groups.
 
 A Rust application that installs a process-wide rustls `CryptoProvider`
 overrides the crypto feature: TLS then runs on that provider and offers its
-groups. To keep the hybrid, install
+groups. Install it before creating any sender, reader, `QuestDb` pool or
+`OidcDeviceAuth`: an ILP/HTTP sender and `OidcDeviceAuth` keep the provider
+they were created with for every connection they open, so a later install
+does not reach them. To keep the hybrid, install
 `rustls::crypto::aws_lc_rs::default_provider()`. The library never installs
 a provider itself, and the C ABI offers no way to install one.
 
