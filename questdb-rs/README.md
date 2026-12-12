@@ -229,7 +229,9 @@ The crate provides several optional features to enable additional functionality.
 
 - **almost-all-features**: Convenience feature for development and testing. Enables most features, with the default `aws-lc-crypto` backend.
 
-TLS runs on the process-wide rustls `CryptoProvider` if the application installed one with `CryptoProvider::install_default()`, and on the crypto feature's provider otherwise; this crate never installs one itself. An application that installs one must do so before creating any sender, reader, `QuestDb` pool or `OidcDeviceAuth`: an ILP/HTTP sender and `OidcDeviceAuth` keep the provider they were created with for every connection they open, so a later install does not reach them. An installed provider decides the key exchange groups: install `rustls::crypto::aws_lc_rs::default_provider()` to keep the X25519MLKEM768 hybrid.
+TLS runs on the process-wide rustls `CryptoProvider` if the application installed one with `CryptoProvider::install_default()`, and on the crypto feature's provider otherwise; this crate never installs one itself. An installed provider decides the key exchange groups: install `rustls::crypto::aws_lc_rs::default_provider()` to keep the X25519MLKEM768 hybrid.
+
+An application that installs a provider must do so before creating any sender, reader, `QuestDb` pool or `OidcDeviceAuth`, and before any code that leaves rustls to pick the provider from its crate features, such as `rustls::ClientConfig::builder()`; it should check that `install_default()` returned `Ok`. An ILP/HTTP sender and `OidcDeviceAuth` keep the provider they were created with for every connection they open. With no provider installed, `ClientConfig::builder()` installs the provider of the one backend that rustls' features enable, so a later `install_default()` fails. If they enable both `ring` and `aws-lc-rs`, as when another dependency enables rustls' `ring` feature alongside the default `aws-lc-crypto`, it panics instead.
 
 > See the `Cargo.toml` for the full list and details on feature interactions.
 

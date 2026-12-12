@@ -178,12 +178,20 @@ offers only the classical groups.
 
 A Rust application that installs a process-wide rustls `CryptoProvider`
 overrides the crypto feature: TLS then runs on that provider and offers its
-groups. Install it before creating any sender, reader, `QuestDb` pool or
-`OidcDeviceAuth`: an ILP/HTTP sender and `OidcDeviceAuth` keep the provider
-they were created with for every connection they open, so a later install
-does not reach them. To keep the hybrid, install
+groups. To keep the hybrid, install
 `rustls::crypto::aws_lc_rs::default_provider()`. The library never installs
 a provider itself, and the C ABI offers no way to install one.
+
+An application that installs a provider must do so before creating any sender,
+reader, `QuestDb` pool or `OidcDeviceAuth`, and before any code that leaves
+rustls to pick the provider from its crate features, such as
+`rustls::ClientConfig::builder()`; it should check that `install_default()`
+returned `Ok`. An ILP/HTTP sender and `OidcDeviceAuth` keep the provider they
+were created with for every connection they open. With no provider installed,
+`ClientConfig::builder()` installs the provider of the one backend that
+rustls' features enable, so a later `install_default()` fails. If they enable
+both `ring` and `aws-lc-rs`, as when another dependency enables rustls' `ring`
+feature alongside the default `aws-lc-crypto`, it panics instead.
 
 `tls_verify=unsafe_off` disables certificate and hostname verification. It is
 available only when the `insecure-skip-verify` feature was compiled in and is
