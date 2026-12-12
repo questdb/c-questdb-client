@@ -19,7 +19,9 @@ zeroize = { version = "1", features = ["alloc"] }
 path = "../questdb-rs"
 default-features = false
 features = [
-    "ring-crypto",
+    # aws-lc-rs, not ring: only it gives rustls the X25519MLKEM768
+    # post-quantum key exchange, which TLS connections then offer first.
+    "aws-lc-crypto",
     "tls-webpki-certs",
     "tls-native-certs",
     "sync-sender",

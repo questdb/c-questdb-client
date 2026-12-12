@@ -6225,7 +6225,7 @@ mod tests {
             .unwrap();
         let private_key = PrivateKeyDer::from_pem_reader(private_key_file).unwrap();
         std::sync::Arc::new(
-            ServerConfig::builder()
+            crate::tls_crypto::server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(certs, private_key)
                 .unwrap(),

@@ -36,7 +36,10 @@ log = "0.4"
 aws-lc-rs = { version = "1.13", optional = true }
 ring = { version = "0.17.14", optional = true }
 rustls-pki-types = "1.12.0"
-rustls = { version = "0.23.25", default-features = false, features = ["logging", "std", "tls12"] }
+# 0.23.48 is the first version whose aws-lc-rs provider offers the
+# X25519MLKEM768 post-quantum key exchange first without rustls' default
+# `prefer-post-quantum` feature, which `default-features = false` drops.
+rustls = { version = "0.23.48", default-features = false, features = ["logging", "std", "tls12"] }
 rustls-native-certs = { version = "0.8.2", optional = true }
 webpki-roots = { version = "1.0.3", default-features = false, optional = true }
 chrono = { version = "0.4.40", optional = true }
@@ -126,7 +129,7 @@ ureq = { version = "3.1.2, <3.2.0", default-features = false }
 criterion = { version = "0.5", default-features = false }
 
 [features]
-default = ["sync-sender", "sync-reader", "tls-webpki-certs", "ring-crypto"]
+default = ["sync-sender", "sync-reader", "tls-webpki-certs", "aws-lc-crypto"]
 
 ## Reliable, connection-oriented senders: ILP/TCP + ILP/HTTP + QWP/WS.
 ## QWP/UDP is intentionally excluded: it is best-effort (no acks, no auth,
@@ -172,13 +175,20 @@ tls-native-certs = ["dep:rustls-native-certs"]
 ## Allow use of the `webpki-roots` crate to validate TLS certificates.
 tls-webpki-certs = ["dep:webpki-roots"]
 
-## Use `aws-lc-rs` as the cryto library.
+## Use `aws-lc-rs` as the crypto library (the default). TLS connections offer
+## the X25519MLKEM768 post-quantum key exchange first, ahead of the classical
+## groups. A process-wide rustls `CryptoProvider` that the application
+## installed takes precedence, with its own groups. Builds for 32-bit x86
+## Windows need NASM on the `PATH`.
 aws-lc-crypto = [
     "dep:aws-lc-rs",
     "rustls/aws-lc-rs",
 ]
 
-## Use `ring` as the crypto library.
+## Use `ring` as the crypto library. TLS connections offer only the classical
+## key exchange groups: ring has no ML-KEM, and rustls deprecates its ring
+## provider for that reason. A process-wide rustls `CryptoProvider` that the
+## application installed takes precedence, with its own groups.
 ring-crypto = [
     "dep:ring",
     "rustls/ring",
@@ -288,7 +298,8 @@ _polars = ["dep:polars", "dep:polars-arrow"]
 ## Enable all cross-compatible features.
 ## The `aws-lc-crypto` and `ring-crypto` features are mutually exclusive,
 ## thus compiling with `--all-features` will not work.
-## Instead use `--features almost-all-features`.
+## Instead use `--features almost-all-features`, which picks the default
+## `aws-lc-crypto`.
 ## This is useful for quickly running `cargo test` or `cargo clippy`.
 ##
 ## Excludes `arrow` / `polars`: those are opt-in. CI runs them separately
@@ -301,7 +312,7 @@ almost-all-features = [
     "oidc",
     "tls-webpki-certs",
     "tls-native-certs",
-    "ring-crypto",
+    "aws-lc-crypto",
     "insecure-skip-verify",
     "json-tests",
     "chrono-timestamp",

@@ -1138,6 +1138,40 @@ fn test_tls_with_file_ca(
     Ok(())
 }
 
+/// The senders, which share this TLS config, offer the X25519MLKEM768
+/// post-quantum hybrid first and send a key share for it, so a server that
+/// supports it selects it without a HelloRetryRequest. rustls before 0.23.48,
+/// without its `prefer-post-quantum` feature, lists X25519 first. Checks the
+/// ClientHello, not just the negotiated group: from 0.23.49 the rustls server
+/// ranks post-quantum groups ahead of the client's order.
+#[cfg(all(feature = "sync-sender-tcp", feature = "aws-lc-crypto"))]
+#[test]
+fn test_tls_negotiates_post_quantum_key_exchange() -> TestResult {
+    let mut ca_path = certs_dir();
+    ca_path.push("server_rootCA.pem");
+
+    let server = MockServer::new()?;
+    let lsb = server.lsb_tcps().tls_roots(ca_path)?;
+    let server_jh = server.accept_tls();
+    let _sender = lsb.build()?;
+    let server: MockServer = server_jh.join().unwrap()?;
+    let offered = server.offered_key_exchange_groups();
+    assert_eq!(
+        offered.first(),
+        Some(&rustls::NamedGroup::X25519MLKEM768),
+        "offered: {offered:?}"
+    );
+    let tls_conn = server.tls_connection().unwrap();
+    assert_eq!(
+        tls_conn
+            .negotiated_key_exchange_group()
+            .map(|group| group.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
+    assert_eq!(tls_conn.handshake_kind(), Some(rustls::HandshakeKind::Full));
+    Ok(())
+}
+
 #[cfg(feature = "sync-sender-tcp")]
 #[test]
 fn test_tls_to_plain_server() -> TestResult {

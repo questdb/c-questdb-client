@@ -71,6 +71,18 @@ pub use token_provider::{
 #[cfg(feature = "_keystore-roots")]
 mod keystore_roots;
 
+// The rustls crypto provider of every TLS connection: the ingress senders',
+// the OIDC identity-provider calls' and the egress reader's. Gated like the
+// `build.rs` check that enables exactly one crypto feature.
+#[cfg(any(
+    feature = "_sender-tcp",
+    feature = "_sender-http",
+    feature = "_sender-qwp-ws",
+    feature = "_oidc",
+    feature = "sync-reader-qwp-ws"
+))]
+mod tls_crypto;
+
 pub mod ingress;
 
 // Transport-neutral Arrow field-metadata keys, shared by the ingress encoder

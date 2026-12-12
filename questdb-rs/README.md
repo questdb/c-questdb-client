@@ -215,7 +215,7 @@ The crate provides several optional features to enable additional functionality.
 - **sync-reader-qwp-ws**: Enables QWP/WebSocket queries (`Reader` / `Cursor`).
 - **sync-reader-zstd**: Enables zstd decompression of query result batches.
 - **tls-webpki-certs**: Uses a snapshot of the [Common CA Database](https://www.ccadb.org/) as root TLS certificates. Depends on the `webpki-roots` crate.
-- **ring-crypto**: Uses the `ring` crate as the cryptography backend for TLS (default crypto backend).
+- **aws-lc-crypto**: Uses `aws-lc-rs` as the cryptography backend for TLS (default crypto backend). TLS connections offer the X25519MLKEM768 post-quantum key exchange first, then the classical groups. Building for 32-bit x86 Windows needs [NASM](https://www.nasm.us/) on the `PATH`.
 
 ### Optional features
 
@@ -225,9 +225,13 @@ The crate provides several optional features to enable additional functionality.
 - **tls-native-certs**: Uses OS-provided root TLS certificates for secure connections. Depends on the `rustls-native-certs` crate.
 - **insecure-skip-verify**: Allows skipping verification of insecure certificates (not recommended for production).
 - **ndarray**: Enables integration with the `ndarray` crate for working with n-dimensional arrays. Without this feature, you can still send slices or implement custom array types via the `NdArrayView` trait.
-- **aws-lc-crypto**: Uses `aws-lc-rs` as the cryptography backend for TLS. Mutually exclusive with the `ring-crypto` feature.
+- **ring-crypto**: Uses the `ring` crate as the cryptography backend for TLS. TLS connections offer only classical key exchange, as `ring` has no ML-KEM. Mutually exclusive with the `aws-lc-crypto` feature, so set `default-features = false` to use it.
 
-- **almost-all-features**: Convenience feature for development and testing. Enables most features except mutually exclusive crypto backends.
+- **almost-all-features**: Convenience feature for development and testing. Enables most features, with the default `aws-lc-crypto` backend.
+
+TLS runs on the process-wide rustls `CryptoProvider` if the application installed one with `CryptoProvider::install_default()`, and on the crypto feature's provider otherwise; this crate never installs one itself. An installed provider decides the key exchange groups: install `rustls::crypto::aws_lc_rs::default_provider()` to keep the X25519MLKEM768 hybrid.
+
+An application that installs a provider should do so at the start of `main` and check that `install_default()` returned `Ok`: an ILP/HTTP sender and `OidcDeviceAuth` keep the provider they were created with, and with no provider installed, rustls' `ClientConfig::builder()` installs one itself, or panics if rustls' `ring` and `aws-lc-rs` features are both enabled.
 
 > See the `Cargo.toml` for the full list and details on feature interactions.
 

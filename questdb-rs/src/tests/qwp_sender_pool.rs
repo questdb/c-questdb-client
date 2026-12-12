@@ -5198,7 +5198,7 @@ fn spawn_tls_local_durable_ack_on_third_ping() -> (u16, thread::JoinHandle<()>) 
         .unwrap();
     let key = PrivateKeyDer::from_pem_file(certs_dir.join("server.key")).unwrap();
     let config = Arc::new(
-        rustls::ServerConfig::builder()
+        crate::tls_crypto::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .unwrap(),
