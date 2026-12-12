@@ -182,16 +182,11 @@ groups. To keep the hybrid, install
 `rustls::crypto::aws_lc_rs::default_provider()`. The library never installs
 a provider itself, and the C ABI offers no way to install one.
 
-An application that installs a provider must do so before creating any sender,
-reader, `QuestDb` pool or `OidcDeviceAuth`, and before any code that leaves
-rustls to pick the provider from its crate features, such as
-`rustls::ClientConfig::builder()`; it should check that `install_default()`
-returned `Ok`. An ILP/HTTP sender and `OidcDeviceAuth` keep the provider they
-were created with for every connection they open. With no provider installed,
-`ClientConfig::builder()` installs the provider of the one backend that
-rustls' features enable, so a later `install_default()` fails. If they enable
-both `ring` and `aws-lc-rs`, as when another dependency enables rustls' `ring`
-feature alongside the default `aws-lc-crypto`, it panics instead.
+An application that installs a provider should do so at the start of `main`
+and check that `install_default()` returned `Ok`: an ILP/HTTP sender and
+`OidcDeviceAuth` keep the provider they were created with, and with no
+provider installed, rustls' `ClientConfig::builder()` installs one itself, or
+panics if rustls' `ring` and `aws-lc-rs` features are both enabled.
 
 `tls_verify=unsafe_off` disables certificate and hostname verification. It is
 available only when the `insecure-skip-verify` feature was compiled in and is
