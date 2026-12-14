@@ -41,11 +41,10 @@
 //! - [`frame`]: `Opcode`, `FrameHeader::parse`, `encode_client_frame`,
 //!   `FrameError`, and the RFC 6455 frame-header bit constants.
 //! - [`mask`]: `apply_mask` (in-place XOR with phase tracking) plus
-//!   `MaskKeySource`, a per-connection wrapper around the crypto
-//!   provider's `SystemRandom` that draws a fresh 4-byte mask key on
-//!   every outbound frame. RFC 6455 §10.3 forbids per-frame mask-key
-//!   predictability; we satisfy that by sampling directly from the OS
-//!   CSPRNG per frame rather than via a seeded user-space PRNG.
+//!   `MaskKeySource`, which draws a fresh 4-byte mask key from the OS
+//!   CSPRNG on every outbound frame. RFC 6455 §10.3 forbids per-frame
+//!   mask-key predictability; we satisfy that by sampling directly from
+//!   the OS CSPRNG per frame rather than via a seeded user-space PRNG.
 //! - [`handshake`]: `upgrade`, `Headers`, `Handshake`, `HandshakeError`,
 //!   `HttpReject`. The HTTP/1.1 GET + 101 dance, including slow-loris
 //!   defence on the response prefix read.
@@ -62,16 +61,16 @@
 //!   respectively because they encode each transport's specific
 //!   behaviour.
 
-// Both crypto provider feature gates are checked here once, at the
-// shared module level, so neither ingress nor egress has to repeat the
-// check at their own callsite. `MaskKeySource::new` and `.fill` are
-// the only APIs in this module that need the crypto provider; everything
-// else (SHA-1, frame parser, HTTP parser) is implemented inline and
-// works under any feature combination.
+// Checked once here, so neither ingress nor egress repeats it. Nothing in
+// this module needs a crypto backend itself: mask keys come from the OS
+// CSPRNG, and SHA-1 and the frame and HTTP parsers are implemented inline.
+// The QWP WebSocket transports built on it need one for TLS, which
+// `build.rs` also checks; this guard additionally rejects pulling the
+// module in through `_egress` alone, with no transport to use it.
 #[cfg(not(any(feature = "ring-crypto", feature = "aws-lc-crypto")))]
 compile_error!(
-    "questdb::ws requires one of `ring-crypto` or `aws-lc-crypto` for \
-     the WebSocket mask-key entropy source (also needed by rustls for TLS)"
+    "questdb::ws requires one of `ring-crypto` or `aws-lc-crypto`, \
+     which the QWP WebSocket transports run TLS on"
 );
 
 pub(crate) mod crypto;

@@ -87,6 +87,7 @@ def run_cpp_tests():
         'test_line_sender',
         'test_reader_offline',
         'test_reader_mock',
+        'test_reader_static_exit',
         'reader_c_smoke',
         'test_reader',  # live-broker; skips per-test when no broker reachable
         'test_arrow_c',
