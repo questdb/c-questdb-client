@@ -15,7 +15,9 @@ The library build requires:
 
 Builds for 32-bit x86 Windows also need [NASM](https://www.nasm.us/) on the
 `PATH`, to assemble the AWS-LC cryptography library that TLS runs on. 64-bit
-Windows builds use prebuilt objects instead.
+x86 Windows builds fall back to prebuilt objects when NASM is absent. ARM64
+Windows builds need `clang-cl` (the Visual Studio "C++ Clang Compiler for
+Windows" component).
 
 Rust 1.91.0 is the minimum supported Rust version (MSRV) for both
 `questdb-rs` and `questdb-rs-ffi`, including the Arrow and Polars feature set
