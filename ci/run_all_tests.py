@@ -50,7 +50,13 @@ def run_cargo_tests():
     # handles and borrow-with-retry paths, with their tests, compile only
     # under it. `almost-all-features` leaves it out, so add it here; the
     # arrow/polars run below still covers the cut without it.
-    run_cmd('cargo', 'test', '--features=almost-all-features,ffi-support',
+    # `rustls/ring` also compiles in rustls' ring provider next to the
+    # aws-lc-crypto one, as in an application that pulls in ring through
+    # another crate. rustls then cannot pick a provider from its features,
+    # so this run fails if a TLS config stops naming its provider. The
+    # arrow/polars run below keeps the single-provider build.
+    run_cmd('cargo', 'test',
+            '--features=almost-all-features,ffi-support,rustls/ring',
             '--', '--nocapture', cwd='questdb-rs')
     # `ffi-support` also runs the tests of the owned pool and standalone
     # handles the C API uses, which are compiled out without it.
