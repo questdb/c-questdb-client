@@ -90,6 +90,11 @@ namespace questdb
  * instead of recycled, and new operations on them fail. Destruction also
  * joins the C connection-event dispatcher, so callback `user_data` may be
  * released once it returns.
+ *
+ * With `wss::`, destroy the pool before `main` returns rather than keep it in
+ * a namespace-scope object. Destruction gives store-and-forward senders a
+ * bounded window to deliver queued rows, and a TLS reconnect during static
+ * destruction aborts the process. See doc/SECURITY.md.
  */
 class pool
 {

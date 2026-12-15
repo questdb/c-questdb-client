@@ -33,6 +33,15 @@ Applications that cannot host those threads can select manual QWP progress and
 Manual progress changes when connection failures and server rejections become
 observable, so it must be integrated into the application's event loop.
 
+## Process exit
+
+With TLS, flush and close senders, readers and pools before `main` returns.
+The C ABI runs TLS on AWS-LC, which locks its random generator at process exit.
+In a C++ program that links the client statically, that can happen before the
+destructors of namespace-scope objects run, and a TLS handshake after it aborts
+the process. Such a destructor must not flush, close or drain a client that may
+have to open a connection; see [TLS](SECURITY.md#tls).
+
 ## Delivery semantics
 
 | Transport | What a successful flush means | Server feedback |

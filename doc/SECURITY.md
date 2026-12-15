@@ -188,6 +188,18 @@ and check that `install_default()` returned `Ok`: an ILP/HTTP sender and
 provider installed, rustls' `ClientConfig::builder()` installs one itself, or
 panics if rustls' `ring` and `aws-lc-rs` features are both enabled.
 
+AWS-LC clears its random generator at process exit and locks it for good. Every
+TLS handshake draws from that generator: one that runs after the exit hook, on
+the thread that is exiting, aborts the process with SIGABRT. In a C++ program
+that links the client statically, the CMake default, the hook can run before
+the destructors of namespace-scope objects; on macOS it does. Flush and close
+TLS senders, readers and pools before `main` returns, not from such a
+destructor. There, a flush aborts whenever it needs a new connection, for
+example after the server or a proxy closed an idle ILP/HTTP connection, and its
+rows are lost. So does a close that reconnects to deliver unsent rows. Closing
+a client whose connection is still open is safe. A Rust build with the
+`ring-crypto` feature is not affected.
+
 `tls_verify=unsafe_off` disables certificate and hostname verification. It is
 available only when the `insecure-skip-verify` feature was compiled in and is
 intended for isolated diagnostics, not production. Install the relevant CA
