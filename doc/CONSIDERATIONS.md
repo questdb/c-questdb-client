@@ -38,9 +38,11 @@ observable, so it must be integrated into the application's event loop.
 With TLS, flush and close senders, readers and pools before `main` returns.
 The C ABI runs TLS on AWS-LC, which locks its random generator at process exit.
 In a C++ program that links the client statically, that can happen before the
-destructors of namespace-scope objects run, and a TLS handshake after it aborts
-the process. Such a destructor must not flush, close or drain a client that may
-have to open a connection; see [TLS](SECURITY.md#tls).
+destructors of namespace-scope objects run. A TLS handshake after it aborts the
+process, or, on the background thread of a QWP/WebSocket sender that already
+ran a handshake, never finishes: closing that sender then waits 30 seconds and
+its unsent rows are not delivered. Such a destructor must not flush, close or
+drain a client that may have to open a connection; see [TLS](SECURITY.md#tls).
 
 ## Delivery semantics
 

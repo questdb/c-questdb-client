@@ -93,8 +93,10 @@ namespace questdb
  *
  * With `wss::`, destroy the pool before `main` returns rather than keep it in
  * a namespace-scope object. Destruction gives store-and-forward senders a
- * bounded window to deliver queued rows, and a TLS reconnect during static
- * destruction aborts the process. See doc/SECURITY.md.
+ * bounded window to deliver queued rows. During static destruction, a TLS
+ * reconnect in that window either aborts the process or never finishes; each
+ * sender whose reconnect never finishes delays destruction by 30 s, and its
+ * rows are not delivered. See doc/SECURITY.md.
  */
 class pool
 {

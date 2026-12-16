@@ -189,16 +189,22 @@ provider installed, rustls' `ClientConfig::builder()` installs one itself, or
 panics if rustls' `ring` and `aws-lc-rs` features are both enabled.
 
 AWS-LC clears its random generator at process exit and locks it for good. Every
-TLS handshake draws from that generator: one that runs after the exit hook, on
-the thread that is exiting, aborts the process with SIGABRT. In a C++ program
-that links the client statically, the CMake default, the hook can run before
-the destructors of namespace-scope objects; on macOS it does. Flush and close
-TLS senders, readers and pools before `main` returns, not from such a
-destructor. There, a flush aborts whenever it needs a new connection, for
-example after the server or a proxy closed an idle ILP/HTTP connection, and its
-rows are lost. So does a close that reconnects to deliver unsent rows. Closing
-a client whose connection is still open is safe. A Rust build with the
-`ring-crypto` feature is not affected.
+TLS handshake draws from that generator. After the exit hook has run, a
+handshake aborts the process with SIGABRT, except on a thread other than the
+exiting one that drew from the generator before the hook: that thread blocks
+forever instead. In a C++ program that links the client statically, the CMake
+default, the hook can run before the destructors of namespace-scope objects; on
+macOS it does. Flush and close TLS senders, readers and pools before `main`
+returns, not from such a destructor. There, a flush aborts whenever it needs a
+new connection, for example after the server or a proxy closed an idle ILP/HTTP
+connection, and its rows are lost. A QWP/WebSocket sender that delivers in the
+background, the default, reconnects on its own thread. If that thread has not
+yet run a TLS handshake, the reconnect aborts the process. If it has, the
+reconnect never finishes: closing the sender, or the pool that holds it, waits
+30 seconds for the thread and then abandons it, and the process exits normally
+without delivering the sender's unsent rows. Closing a client whose connection
+is still open is safe. A Rust build with the `ring-crypto` feature is not
+affected.
 
 `tls_verify=unsafe_off` disables certificate and hostname verification. It is
 available only when the `insecure-skip-verify` feature was compiled in and is
