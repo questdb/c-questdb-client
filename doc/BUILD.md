@@ -19,6 +19,13 @@ x86 Windows builds fall back to prebuilt objects when NASM is absent. ARM64
 Windows builds need `clang-cl` (the Visual Studio "C++ Clang Compiler for
 Windows" component).
 
+The CMake build compiles the AWS-LC that ships with the `aws-lc-sys` crate,
+even when `OPENSSL_DIR` or pkg-config points at an installed AWS-LC: the
+static library's link interface would not carry that installation. To link an
+installed AWS-LC instead, set `AWS_LC_SYS_USE_SYSTEM` or
+`AWS_LC_SYS_SYSTEM_DIR` before configuring, and link that library into the
+program yourself.
+
 Rust 1.91.0 is the minimum supported Rust version (MSRV) for both
 `questdb-rs` and `questdb-rs-ffi`, including the Arrow and Polars feature set
 used by docs.rs.

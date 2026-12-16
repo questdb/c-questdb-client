@@ -95,6 +95,18 @@ else()
         MANIFEST_PATH questdb-rs-ffi/Cargo.toml
         LOCKED)
 endif()
+# aws-lc-sys links an AWS-LC it finds through OPENSSL_DIR or pkg-config, and
+# that library never reaches the link line of programs that use questdb_client.
+# Build the bundled copy, as py-questdb-client does, unless the caller set
+# aws-lc-sys's own AWS_LC_SYS_USE_SYSTEM or AWS_LC_SYS_SYSTEM_DIR, including
+# their target-suffixed forms.
+execute_process(
+    COMMAND ${CMAKE_COMMAND} -E environment
+    OUTPUT_VARIABLE QUESTDB_CONFIGURE_ENVIRONMENT)
+if(NOT "\n${QUESTDB_CONFIGURE_ENVIRONMENT}" MATCHES
+        "\nAWS_LC_SYS_(USE_SYSTEM|SYSTEM_DIR)")
+    corrosion_set_env_vars(questdb_client AWS_LC_SYS_USE_SYSTEM=0)
+endif()
 target_include_directories(
     questdb_client INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
