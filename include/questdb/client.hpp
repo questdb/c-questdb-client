@@ -90,6 +90,15 @@ namespace questdb
  * instead of recycled, and new operations on them fail. Destruction also
  * joins the C connection-event dispatcher, so callback `user_data` may be
  * released once it returns.
+ *
+ * With `wss::` or OIDC, destroy the pool before `main` returns rather than
+ * keep it in a namespace-scope object. Destruction gives store-and-forward
+ * senders a bounded window to deliver queued rows. During static destruction,
+ * a reconnect in that window that needs a TLS handshake either aborts the
+ * process or never finishes. With OIDC, refreshing an expired token takes one,
+ * to the identity provider, even on `ws::`. Each sender whose reconnect never
+ * finishes delays destruction by 30 s, and its rows are not delivered. See
+ * doc/SECURITY.md.
  */
 class pool
 {

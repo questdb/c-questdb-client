@@ -44,9 +44,9 @@ cmake --build build
 ctest --test-dir build
 ```
 
-`almost-all-features` enables every cross-compatible feature flag at once (it
-deliberately omits the mutually-exclusive `aws-lc-crypto` / `ring-crypto` pair —
-see [`questdb-rs/Cargo.toml`](questdb-rs/Cargo.toml)).
+`almost-all-features` enables every cross-compatible feature flag at once. Of
+the mutually exclusive `aws-lc-crypto` / `ring-crypto` pair it picks the
+default, `aws-lc-crypto` — see [`questdb-rs/Cargo.toml`](questdb-rs/Cargo.toml).
 
 ## Coding standards
 

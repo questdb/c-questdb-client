@@ -95,6 +95,18 @@ else()
         MANIFEST_PATH questdb-rs-ffi/Cargo.toml
         LOCKED)
 endif()
+# aws-lc-sys links an AWS-LC it finds through OPENSSL_DIR or pkg-config, and
+# that library never reaches the link line of programs that use questdb_client.
+# Build the bundled copy, as py-questdb-client does, unless the caller set
+# aws-lc-sys's own AWS_LC_SYS_USE_SYSTEM or AWS_LC_SYS_SYSTEM_DIR, including
+# their target-suffixed forms.
+execute_process(
+    COMMAND ${CMAKE_COMMAND} -E environment
+    OUTPUT_VARIABLE QUESTDB_CONFIGURE_ENVIRONMENT)
+if(NOT "\n${QUESTDB_CONFIGURE_ENVIRONMENT}" MATCHES
+        "\nAWS_LC_SYS_(USE_SYSTEM|SYSTEM_DIR)")
+    corrosion_set_env_vars(questdb_client AWS_LC_SYS_USE_SYSTEM=0)
+endif()
 target_include_directories(
     questdb_client INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -486,6 +498,19 @@ if (QUESTDB_TESTS_AND_EXAMPLES)
         test_reader_mock
         cpp_test/qwp_mock_server.cpp
         cpp_test/test_reader_mock.cpp)
+
+    # A reader still open at exit, closed by static destruction. Passes on
+    # exit status 0; links the static library unless BUILD_SHARED_LIBS=ON.
+    compile_test(
+        test_reader_static_exit
+        cpp_test/qwp_mock_server.cpp
+        cpp_test/test_reader_static_exit.cpp)
+
+    # An OIDC credential loaded and cleared by static destruction. Passes on
+    # exit status 0; links the static library unless BUILD_SHARED_LIBS=ON.
+    compile_test(
+        test_oidc_static_exit
+        cpp_test/test_oidc_static_exit.cpp)
 
     # Apache Arrow C Data Interface tests. QUESTDB_ENABLE_ARROW is
     # auto-enabled when QUESTDB_TESTS_AND_EXAMPLES=ON (see above), so
