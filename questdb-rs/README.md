@@ -229,7 +229,7 @@ The crate provides several optional features to enable additional functionality.
 
 - **almost-all-features**: Convenience feature for development and testing. Enables most features, with the default `aws-lc-crypto` backend.
 
-TLS runs on the process-wide rustls `CryptoProvider` if the application installed one with `CryptoProvider::install_default()`, and on the crypto feature's provider otherwise; this crate never installs one itself. An installed provider decides the key exchange groups: install `rustls::crypto::aws_lc_rs::default_provider()` to keep the X25519MLKEM768 hybrid.
+TLS runs on the process-wide rustls `CryptoProvider` if the application installed one with `CryptoProvider::install_default()`, and on the crypto feature's provider otherwise; this crate never installs one itself. An installed provider decides the key exchange groups: install `rustls::crypto::aws_lc_rs::default_provider()` to keep the X25519MLKEM768 hybrid. When the provider that TLS runs on, an installed one or that of `ring-crypto`, offers no post-quantum group, the crate logs a warning through the `log` crate, once per process.
 
 An application that installs a provider should do so at the start of `main` and check that `install_default()` returned `Ok`: an ILP/HTTP sender and `OidcDeviceAuth` keep the provider they were created with, and with no provider installed, rustls' `ClientConfig::builder()` installs one itself, or panics if rustls' `ring` and `aws-lc-rs` features are both enabled.
 

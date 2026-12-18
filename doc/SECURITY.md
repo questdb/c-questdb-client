@@ -180,7 +180,10 @@ A Rust application that installs a process-wide rustls `CryptoProvider`
 overrides the crypto feature: TLS then runs on that provider and offers its
 groups. To keep the hybrid, install
 `rustls::crypto::aws_lc_rs::default_provider()`. The library never installs
-a provider itself, and the C ABI offers no way to install one.
+a provider itself, and the C ABI offers no way to install one. When the
+provider that TLS runs on, an installed one or that of the `ring-crypto`
+feature, offers no post-quantum group, the Rust crate logs a warning through
+the `log` crate, once per process.
 
 An application that installs a provider should do so at the start of `main`
 and check that `install_default()` returned `Ok`: an ILP/HTTP sender and

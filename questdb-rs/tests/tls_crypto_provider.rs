@@ -23,16 +23,18 @@
  ******************************************************************************/
 
 //! TLS runs on the rustls `CryptoProvider` that the application installed
-//! as the process default, rather than on the crypto feature's provider.
+//! as the process default, rather than on the crypto feature's provider,
+//! and one without a post-quantum key exchange group is warned about once.
 //!
 //! A test binary of its own: the process default can be installed only
 //! once, and it would change the key exchange the other TLS tests pin.
+//! `log::set_logger` is process-wide, too.
 
 #![cfg(all(feature = "sync-sender-tcp", feature = "aws-lc-crypto"))]
 
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -50,8 +52,32 @@ fn certs_dir() -> PathBuf {
     p
 }
 
+/// The warnings that the client logged.
+static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct WarningRecorder;
+
+impl log::Log for WarningRecorder {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn && metadata.target().starts_with("questdb")
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            WARNINGS.lock().unwrap().push(record.args().to_string());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static LOGGER: WarningRecorder = WarningRecorder;
+
 #[test]
 fn tls_runs_on_the_installed_default_crypto_provider() {
+    log::set_logger(&LOGGER).expect("set the logger");
+    log::set_max_level(log::LevelFilter::Warn);
+
     // P-256 only: the feature's provider lists it last, after X25519MLKEM768.
     CryptoProvider {
         kx_groups: vec![aws_lc_rs::kx_group::SECP256R1],
@@ -79,22 +105,52 @@ fn tls_runs_on_the_installed_default_crypto_provider() {
     // The ILP/TCP sender resolves `localhost` to IPv4 only.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
     let port = listener.local_addr().expect("local_addr").port();
+    // One handshake per sender.
     let server = thread::spawn(move || {
-        let (mut tcp, _) = listener.accept().expect("accept");
-        tcp.set_read_timeout(Some(Duration::from_secs(10)))
-            .expect("set read timeout");
-        let mut conn = ServerConnection::new(server_config).expect("ServerConnection");
-        while conn.is_handshaking() {
-            conn.complete_io(&mut tcp).expect("TLS handshake");
+        let mut groups = Vec::new();
+        for _ in 0..2 {
+            let (mut tcp, _) = listener.accept().expect("accept");
+            tcp.set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("set read timeout");
+            let mut conn =
+                ServerConnection::new(Arc::clone(&server_config)).expect("ServerConnection");
+            while conn.is_handshaking() {
+                conn.complete_io(&mut tcp).expect("TLS handshake");
+            }
+            groups.push(
+                conn.negotiated_key_exchange_group()
+                    .map(|group| group.name()),
+            );
         }
-        conn.negotiated_key_exchange_group()
-            .map(|group| group.name())
+        groups
     });
 
-    let _sender = SenderBuilder::new(Protocol::Tcps, "localhost", port)
-        .tls_roots(dir.join("server_rootCA.pem"))
-        .expect("tls_roots")
-        .build()
-        .expect("TLS connect");
-    assert_eq!(server.join().unwrap(), Some(NamedGroup::secp256r1));
+    let _senders: Vec<_> = (0..2)
+        .map(|_| {
+            SenderBuilder::new(Protocol::Tcps, "localhost", port)
+                .tls_roots(dir.join("server_rootCA.pem"))
+                .expect("tls_roots")
+                .build()
+                .expect("TLS connect")
+        })
+        .collect();
+    assert_eq!(
+        server.join().unwrap(),
+        [Some(NamedGroup::secp256r1), Some(NamedGroup::secp256r1)]
+    );
+
+    // The installed provider offers no post-quantum group: one warning for
+    // the process, not one per connection.
+    let warnings = WARNINGS.lock().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    assert!(
+        warnings[0].contains("TLS connections offer no post-quantum key exchange"),
+        "{}",
+        warnings[0]
+    );
+    assert!(
+        warnings[0].contains("install rustls::crypto::aws_lc_rs::default_provider()"),
+        "{}",
+        warnings[0]
+    );
 }
