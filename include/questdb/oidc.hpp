@@ -265,6 +265,14 @@ struct config_view
  * Catch the common base `const questdb::error&` to handle both. See
  * `questdb::oidc::error` for the full cross-surface exception model.
  *
+ * Refreshing an expired token connects to the identity provider over HTTPS,
+ * whether `token()` or an attached sender, reader or pool asks for it, and
+ * whatever transport that client uses to reach QuestDB. In a C++ program that
+ * links the client statically, a TLS handshake during static destruction can
+ * abort the process: do not call `sign_in()` or `token()`, or flush or close
+ * an attached client, from the destructor of a namespace-scope object.
+ * `clear()` opens no connection. See doc/SECURITY.md.
+ *
  * A handle inherited by `fork()` is invalid; rebuild the provider and its
  * transports only after `exec()`, not within the forked child process.
  */

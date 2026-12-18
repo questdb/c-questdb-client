@@ -70,9 +70,11 @@ must remain alive and unchanged across the call.
   and query visibility occur asynchronously.
 - Fallible C++ calls throw `questdb::error`; `.code()` returns the unified
   client error category and `.what()` returns the diagnostic.
-- With TLS, flush and close senders, readers and pools before `main` returns,
-  not from destructors of namespace-scope objects: a TLS handshake during
-  static destruction can abort the process. See
+- With TLS or OIDC, flush and close senders, readers and pools before `main`
+  returns, not from destructors of namespace-scope objects: a TLS handshake
+  during static destruction can abort the process. An OIDC token refresh is a
+  TLS handshake with the identity provider, even on plain `http::` or `ws::`,
+  so do not call `device_auth::token()` there either. See
   [process exit](CONSIDERATIONS.md#process-exit).
 
 See [threading and delivery considerations](CONSIDERATIONS.md) for the complete

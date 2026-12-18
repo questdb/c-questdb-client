@@ -205,9 +205,12 @@ background, the default, reconnects on its own thread. If that thread has not
 yet run a TLS handshake, the reconnect aborts the process. If it has, the
 reconnect never finishes: closing the sender, or the pool that holds it, waits
 30 seconds for the thread and then abandons it, and the process exits normally
-without delivering the sender's unsent rows. Closing a client whose connection
-is still open is safe. A Rust build with the `ring-crypto` feature is not
-affected.
+without delivering the sender's unsent rows. A client that uses OIDC is
+affected even on plain `http::` or `ws::`: refreshing an expired token opens a
+TLS connection to the identity provider, so a flush or reconnect that needs a
+fresh token fails in the same way, as does a `device_auth::token()` call that
+refreshes. Closing a client whose connection is still open is safe. A Rust
+build with the `ring-crypto` feature is not affected.
 
 `tls_verify=unsafe_off` disables certificate and hostname verification. It is
 available only when the `insecure-skip-verify` feature was compiled in and is

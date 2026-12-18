@@ -1879,9 +1879,11 @@ enum class qwpws_ack_level : uint32_t
  * When you use ILP-over-TCP, the `line_sender` object connects on construction.
  * If you want to connect later, wrap it in an std::optional.
  *
- * With TLS, flush and close the sender before `main` returns, not from the
- * destructor of a namespace-scope object: during static destruction, a flush
- * that needs a new TLS connection aborts the process. See doc/SECURITY.md.
+ * With TLS or OIDC, flush and close the sender before `main` returns, not from
+ * the destructor of a namespace-scope object: during static destruction, a
+ * flush that needs a new TLS connection aborts the process. With OIDC, a flush
+ * that refreshes an expired token opens one to the identity provider, even on
+ * plain `http::` or `ws::`. See doc/SECURITY.md.
  */
 class line_sender
 {
