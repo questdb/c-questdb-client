@@ -506,6 +506,12 @@ if (QUESTDB_TESTS_AND_EXAMPLES)
         cpp_test/qwp_mock_server.cpp
         cpp_test/test_reader_static_exit.cpp)
 
+    # An OIDC credential loaded and cleared by static destruction. Passes on
+    # exit status 0; links the static library unless BUILD_SHARED_LIBS=ON.
+    compile_test(
+        test_oidc_static_exit
+        cpp_test/test_oidc_static_exit.cpp)
+
     # Apache Arrow C Data Interface tests. QUESTDB_ENABLE_ARROW is
     # auto-enabled when QUESTDB_TESTS_AND_EXAMPLES=ON (see above), so
     # these always build alongside the rest of the suite.

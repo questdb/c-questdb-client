@@ -2169,20 +2169,16 @@ fn holder_bytes() -> std::io::Result<String> {
     Ok(stamp)
 }
 
-#[cfg(feature = "ring-crypto")]
+// The nonce comes from the OS CSPRNG, not the TLS crypto backend. AWS-LC
+// clears its random generator at process exit and locks it for good, after
+// which a draw from it aborts the process. In a C++ program that links the
+// client statically, that exit hook can run before the program's static
+// destructors, and a clear or token call from one of them (see `HELD_LOCKS`)
+// still takes this lock.
 fn fill_random_lock_nonce(nonce: &mut [u8]) -> std::io::Result<()> {
-    use ring::rand::SecureRandom;
-    ring::rand::SystemRandom::new()
-        .fill(nonce)
-        .map_err(|_| std::io::Error::other("could not generate an OIDC lock owner nonce"))
-}
-
-#[cfg(all(feature = "aws-lc-crypto", not(feature = "ring-crypto")))]
-fn fill_random_lock_nonce(nonce: &mut [u8]) -> std::io::Result<()> {
-    use aws_lc_rs::rand::SecureRandom;
-    aws_lc_rs::rand::SystemRandom::new()
-        .fill(nonce)
-        .map_err(|_| std::io::Error::other("could not generate an OIDC lock owner nonce"))
+    getrandom::fill(nonce).map_err(|e| {
+        std::io::Error::other(format!("could not generate an OIDC lock owner nonce: {e}"))
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -35,9 +35,10 @@ bytes = { version = "1.7", optional = true }
 log = "0.4"
 aws-lc-rs = { version = "1.13", optional = true }
 ring = { version = "0.17.14", optional = true }
-# WebSocket mask keys come from the OS CSPRNG rather than the crypto backend:
-# AWS-LC locks its random generator at process exit, and a connection closed
-# by a C++ static destructor still masks its Close frame after that.
+# WebSocket mask keys and OIDC token-store lock nonces come from the OS CSPRNG
+# rather than the crypto backend: AWS-LC locks its random generator at process
+# exit, and a C++ static destructor can still close a connection, masking its
+# Close frame, or clear an OIDC credential, locking the store, after that.
 getrandom = { version = "0.3", optional = true }
 rustls-pki-types = "1.12.0"
 # 0.23.48 is the first version whose aws-lc-rs provider offers the
@@ -293,7 +294,7 @@ _sender-qwp-ws = ["dep:getrandom"]
 _sync-sender = []
 _egress = ["dep:bytes", "dep:getrandom"]
 _keystore-roots = ["dep:jks", "dep:p12-keystore"]
-_oidc = ["dep:zeroize"]
+_oidc = ["dep:zeroize", "dep:getrandom"]
 # Shared Arrow / Polars dependency bundles, enabled by both directional
 # features. Don't use directly.
 _arrow = ["dep:arrow", "dep:aligned-vec", "dep:bytes"]
