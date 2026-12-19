@@ -833,13 +833,9 @@ struct DispatchTrackingTransport<T> {
 
 /// Fail an I/O call that ureq hands an already-elapsed request deadline.
 ///
-/// ureq checks the global deadline only before each redirect attempt; within
-/// one it recomputes the remaining time per transport call, and a remaining
-/// time of zero reaches the transport as a timeout of exactly zero, which its
-/// TCP transport turns into a one-second socket timeout (`not_zero`). A peer
-/// that kept sending a byte a second therefore held a request open forever
-/// once its deadline had passed. Refusing the call keeps every request -- TLS
-/// or plaintext -- inside the configured timeout.
+/// Check before running a dispatch callback or marking any bytes as sent.
+/// The underlying TCP transport can only reject an expired request after
+/// these side effects have already happened.
 fn refuse_elapsed_deadline(timeout: NextTimeout) -> std::result::Result<(), ureq::Error> {
     match timeout.after {
         TimeoutAfter::Exact(after) if after.is_zero() => Err(ureq::Error::Timeout(timeout.reason)),
@@ -1289,21 +1285,14 @@ impl<In: Transport> Connector<In> for TlsConnector {
 /// The `std::io` view rustls drives a ureq transport through, bounded by one
 /// absolute deadline across every read and write it makes.
 ///
-/// ureq's own `TransportAdapter` hands each underlying I/O call the same
-/// relative `NextTimeout`, and rustls makes many of them per operation: the
-/// whole handshake in [`TlsConnector::connect`], and as many reads as one TLS
-/// record needs inside a single `read`. Each read then got a fresh full
-/// timeout, so an IdP -- or anything between it and the client -- that sent
-/// one byte just inside the timeout held the handshake or response open
-/// without limit: a sign-in, a `token()` refresh still holding the
-/// cross-process token-store lock, or a flush waiting on either. Converting the
-/// timeout to a deadline once per operation, and handing the transport only
-/// the time left before it, keeps the request inside the configured timeout.
+/// ureq 3.6 tracks elapsed time in its own `TransportAdapter`, but its
+/// public `set_timeout` starts the clock anew. The TLS handshake shares
+/// the TCP connect budget, so arm it from the original connection start.
 struct DeadlineAdapter {
     transport: Box<dyn Transport>,
     /// `None`: the operation has no deadline.
     deadline: Option<Instant>,
-    reason: ureq::Timeout,
+    timeout: NextTimeout,
 }
 
 impl DeadlineAdapter {
@@ -1311,7 +1300,7 @@ impl DeadlineAdapter {
         Self {
             transport,
             deadline: None,
-            reason: ureq::Timeout::Global,
+            timeout: NextTimeout::default(),
         }
     }
 
@@ -1321,7 +1310,7 @@ impl DeadlineAdapter {
             TimeoutClock::Exact(start) => start,
             _ => Instant::now(),
         };
-        self.reason = timeout.reason;
+        self.timeout = timeout;
         self.deadline = match timeout.after {
             // An unrepresentable deadline is one that never arrives.
             TimeoutAfter::Exact(after) => start.checked_add(after),
@@ -1342,14 +1331,14 @@ impl DeadlineAdapter {
             Some(deadline) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    return Err(ureq::Error::Timeout(self.reason).into_io());
+                    return Err(ureq::Error::Timeout(self.timeout.reason).into_io());
                 }
                 TimeoutAfter::Exact(left)
             }
         };
         Ok(NextTimeout {
             after,
-            reason: self.reason,
+            ..self.timeout
         })
     }
 }
@@ -1465,7 +1454,7 @@ mod tests {
         static BUDGET: DnsWorkerBudget = DnsWorkerBudget::new(2);
         let timeout = NextTimeout {
             after: TimeoutAfter::Exact(Duration::from_millis(1)),
-            reason: ureq::Timeout::Global,
+            ..NextTimeout::default()
         };
         let mut releases = Vec::new();
         for _ in 0..2 {
@@ -1502,7 +1491,7 @@ mod tests {
                 .resolve(
                     NextTimeout {
                         after: TimeoutAfter::Exact(Duration::from_secs(5)),
-                        reason: ureq::Timeout::Global,
+                        ..NextTimeout::default()
                     },
                     move || Ok(addresses),
                 )
@@ -1526,7 +1515,7 @@ mod tests {
                         let result = BUDGET.resolve(
                             NextTimeout {
                                 after: TimeoutAfter::Exact(Duration::from_millis(10)),
-                                reason: ureq::Timeout::Global,
+                                ..NextTimeout::default()
                             },
                             move || {
                                 let _ = rx.recv_timeout(Duration::from_secs(10));
@@ -1566,7 +1555,7 @@ mod tests {
         let result = BUDGET.resolve(
             NextTimeout {
                 after: TimeoutAfter::Exact(Duration::from_secs(5)),
-                reason: ureq::Timeout::Global,
+                ..NextTimeout::default()
             },
             || Err(std::io::Error::other("test lookup failure")),
         );
@@ -1575,7 +1564,7 @@ mod tests {
         let result = BUDGET.resolve(
             NextTimeout {
                 after: TimeoutAfter::Exact(Duration::ZERO),
-                reason: ureq::Timeout::Global,
+                ..NextTimeout::default()
             },
             || panic!("elapsed deadline must not start a lookup"),
         );
@@ -1588,7 +1577,7 @@ mod tests {
         static BUDGET: DnsWorkerBudget = DnsWorkerBudget::new(1);
         let timeout = NextTimeout {
             after: TimeoutAfter::Exact(Duration::from_secs(5)),
-            reason: ureq::Timeout::Global,
+            ..NextTimeout::default()
         };
         let lookups = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&lookups);
@@ -2070,6 +2059,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tls_handshake_keeps_the_connect_deadline_and_io_limits() {
+        let mut adapter = DeadlineAdapter::new(RecordingTransport::new().boxed());
+        let start = Instant::now() - Duration::from_secs(1);
+        let timeout = NextTimeout {
+            after: TimeoutAfter::Exact(Duration::from_secs(60)),
+            reason: ureq::Timeout::Connect,
+            per_read: Some(TimeoutAfter::Exact(Duration::from_millis(10))),
+            per_write: Some(TimeoutAfter::Exact(Duration::from_millis(20))),
+        };
+        adapter.arm_from(TimeoutClock::Exact(start), timeout);
+        let left = adapter.remaining().unwrap();
+        assert!(left.after <= TimeoutAfter::Exact(Duration::from_secs(59)));
+        assert_eq!(left.reason, timeout.reason);
+        assert_eq!(left.per_read, timeout.per_read);
+        assert_eq!(left.per_write, timeout.per_write);
+    }
+
     #[derive(Debug)]
     struct InterruptedOnceTransport {
         buffers: LazyBuffers,
@@ -2215,7 +2222,7 @@ mod tests {
     fn interrupted_plaintext_response_head_retries_against_one_deadline() {
         let timeout = NextTimeout {
             after: TimeoutAfter::Exact(Duration::from_millis(100)),
-            reason: ureq::Timeout::Global,
+            ..NextTimeout::default()
         };
         let mut transport = DispatchTrackingTransport {
             inner: InterruptedOnceTransport::new(),
@@ -2239,12 +2246,10 @@ mod tests {
 
     #[test]
     fn an_elapsed_request_deadline_is_refused_rather_than_extended() {
-        // ureq passes an elapsed deadline down as a timeout of exactly zero,
-        // which its TCP transport would turn into a fresh one-second socket
-        // timeout -- for a plaintext request, after every byte.
+        // An expired budget must stop dispatch before the inner transport.
         let elapsed = NextTimeout {
             after: TimeoutAfter::Exact(Duration::ZERO),
-            reason: ureq::Timeout::Global,
+            ..NextTimeout::default()
         };
         let mut transport = DispatchTrackingTransport {
             inner: RecordingTransport::new(),
