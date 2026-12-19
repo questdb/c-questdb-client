@@ -201,7 +201,7 @@ impl<In: Transport> Connector<In> for TlsConnector {
                     .map_err(|_e| ureq::Error::Tls("tls client connection error"))?;
                 let stream = StreamOwned {
                     conn,
-                    sock: TransportAdapter::new(transport.boxed()),
+                    sock: TransportAdapter::new(transport.boxed(), details.current_time.clone()),
                 };
                 let buffers = LazyBuffers::new(
                     details.config.input_buffer_size(),
