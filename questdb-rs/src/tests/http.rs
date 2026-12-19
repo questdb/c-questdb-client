@@ -231,10 +231,15 @@ fn test_no_connection(
     assert!(res.is_err());
     let err = res.unwrap_err();
     assert_eq!(err.code(), ErrorCode::SocketError);
-    assert!(
-        err.msg().starts_with(
-            "Could not flush buffer: http://127.0.0.1:1/write: io: Connection refused"
-        )
+    // ureq preserves the final socket error, whose text depends on the OS and locale.
+    #[cfg(windows)]
+    let refused = windows_sys::Win32::Networking::WinSock::WSAECONNREFUSED;
+    #[cfg(not(windows))]
+    let refused = libc::ECONNREFUSED;
+    let cause = io::Error::from_raw_os_error(refused);
+    assert_eq!(
+        err.msg(),
+        format!("Could not flush buffer: http://127.0.0.1:1/write: io: {cause}")
     );
     Ok(())
 }
