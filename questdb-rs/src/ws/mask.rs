@@ -32,18 +32,24 @@
 //! of malicious applications from selecting the bytes that appear on
 //! the wire."
 //!
-//! We draw a fresh 4-byte mask key from the crypto provider's
-//! `SystemRandom` (the same source rustls uses for TLS) on every
-//! outbound frame. A previous design seeded a per-connection xorshift64
-//! once and generated keys from it; xorshift64 is fully reversible
-//! (three consecutive 32-bit outputs are enough to recover state and
-//! predict every subsequent key), which violates the RFC's
+//! We draw a fresh 4-byte mask key from the OS CSPRNG (`getrandom`) on
+//! every outbound frame. A previous design seeded a per-connection
+//! xorshift64 once and generated keys from it; xorshift64 is fully
+//! reversible (three consecutive 32-bit outputs are enough to recover
+//! state and predict every subsequent key), which violates the RFC's
 //! "MUST NOT make it simple … to predict" clause for `ws://` deployments
 //! where the mask key travels in plaintext in every frame header.
-//! Per-frame `SystemRandom::fill` adds ~30 ns of syscall overhead vs
-//! ~3 ns of xorshift — negligible relative to the surrounding WS
-//! framing + TCP write cost, and not on a tight loop (one call per
-//! frame, not per byte).
+//! Per-frame `getrandom` adds ~30 ns of syscall overhead vs ~3 ns of
+//! xorshift — negligible relative to the surrounding WS framing + TCP
+//! write cost, and not on a tight loop (one call per frame, not per
+//! byte).
+//!
+//! The keys deliberately bypass the TLS crypto backend. At process exit
+//! AWS-LC clears its random generator and locks it for good, after which
+//! a draw from it aborts the process, or blocks forever on another
+//! thread. In a C++ program that links the client statically, that exit
+//! hook can run before the program's static destructors, and a reader or
+//! sender they close still masks its WebSocket Close frame.
 
 /// Error returned when the OS entropy source itself fails. Callers
 /// usually surface this as an I/O error — at runtime there's nothing
@@ -60,38 +66,22 @@ impl std::fmt::Display for EntropyUnavailable {
 
 impl std::error::Error for EntropyUnavailable {}
 
-/// Per-connection mask key source. Holds the crypto provider's
-/// `SystemRandom`; draws a fresh key on every outbound frame.
+/// Per-connection mask key source: draws a fresh key from the OS CSPRNG
+/// on every outbound frame.
 #[derive(Debug)]
 pub(crate) struct MaskKeySource {
-    #[cfg(feature = "ring-crypto")]
-    rng: ring::rand::SystemRandom,
-    #[cfg(all(feature = "aws-lc-crypto", not(feature = "ring-crypto")))]
-    rng: aws_lc_rs::rand::SystemRandom,
+    // Private, so the only way in is `new`, which probes the source.
+    _probed: (),
 }
 
 impl MaskKeySource {
     pub(crate) fn new() -> Result<Self, EntropyUnavailable> {
-        let me = Self::new_uninit();
+        let me = Self { _probed: () };
         // Probe the entropy source at construction so a broken CSPRNG
         // is caught before we've committed connection state.
         let mut probe = [0u8; 4];
         me.fill(&mut probe)?;
         Ok(me)
-    }
-
-    #[cfg(feature = "ring-crypto")]
-    fn new_uninit() -> Self {
-        Self {
-            rng: ring::rand::SystemRandom::new(),
-        }
-    }
-
-    #[cfg(all(feature = "aws-lc-crypto", not(feature = "ring-crypto")))]
-    fn new_uninit() -> Self {
-        Self {
-            rng: aws_lc_rs::rand::SystemRandom::new(),
-        }
     }
 
     #[inline]
@@ -102,20 +92,9 @@ impl MaskKeySource {
         Ok(key)
     }
 
-    #[cfg(feature = "ring-crypto")]
     pub(crate) fn fill(&self, buf: &mut [u8]) -> Result<(), EntropyUnavailable> {
-        use ring::rand::SecureRandom;
-        self.rng
-            .fill(buf)
-            .map_err(|e| EntropyUnavailable(format!("system entropy source unavailable: {e:?}")))
-    }
-
-    #[cfg(all(feature = "aws-lc-crypto", not(feature = "ring-crypto")))]
-    pub(crate) fn fill(&self, buf: &mut [u8]) -> Result<(), EntropyUnavailable> {
-        use aws_lc_rs::rand::SecureRandom;
-        self.rng
-            .fill(buf)
-            .map_err(|e| EntropyUnavailable(format!("system entropy source unavailable: {e:?}")))
+        getrandom::fill(buf)
+            .map_err(|e| EntropyUnavailable(format!("system entropy source unavailable: {e}")))
     }
 }
 

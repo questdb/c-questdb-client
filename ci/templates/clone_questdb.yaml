@@ -17,9 +17,14 @@
 # Reading the version (rather than hard-coding the profile) keeps every
 # questdb-building job working whichever way questdb master flips next.
 steps:
+  # retryCountOnTaskFailure reruns a clone that fails because the connection
+  # dropped mid-transfer ("RPC failed; curl 56 Recv failure: Connection reset
+  # by peer"). git deletes the directory of a failed clone, so the rerun can
+  # clone into the same path.
   - script: |
       git clone --depth 1 https://github.com/questdb/questdb.git
     displayName: git clone questdb
+    retryCountOnTaskFailure: 2
   - bash: |
       # No `pipefail`: the version extraction is `sed ... | head -1`, and
       # core/pom.xml carries the property on more than one line, so head can

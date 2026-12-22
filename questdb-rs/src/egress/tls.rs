@@ -47,11 +47,26 @@ use crate::ingress::CertificateAuthority;
 #[cfg(feature = "insecure-skip-verify")]
 mod danger {
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::CryptoProvider;
     use rustls::{DigitallySignedStruct, Error, SignatureScheme};
     use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 
     #[derive(Debug)]
-    pub struct NoCertificateVerification {}
+    pub struct NoCertificateVerification {
+        supported_schemes: Vec<SignatureScheme>,
+    }
+
+    impl NoCertificateVerification {
+        /// Offers the signature schemes of `provider`, the one the client
+        /// config was built with.
+        pub fn new(provider: &CryptoProvider) -> Self {
+            Self {
+                supported_schemes: provider
+                    .signature_verification_algorithms
+                    .supported_schemes(),
+            }
+        }
+    }
 
     impl ServerCertVerifier for NoCertificateVerification {
         fn verify_server_cert(
@@ -83,21 +98,8 @@ mod danger {
             Ok(HandshakeSignatureValid::assertion())
         }
 
-        #[cfg(feature = "aws-lc-crypto")]
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            rustls::crypto::aws_lc_rs::default_provider()
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
-
-        // rustls 0.23.48 deprecates the ring provider for lacking post-quantum key
-        // exchange; this reads only its signature schemes.
-        #[cfg(feature = "ring-crypto")]
-        #[allow(deprecated)]
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms
-                .supported_schemes()
+            self.supported_schemes.clone()
         }
     }
 }
@@ -246,7 +248,7 @@ pub(crate) fn build_client_config(
         not(any(feature = "tls-key-log", feature = "insecure-skip-verify")),
         allow(unused_mut)
     )]
-    let mut client_config = rustls::ClientConfig::builder()
+    let mut client_config = crate::tls_crypto::client_config_builder()?
         .with_root_certificates(root_store)
         .with_no_client_auth();
     #[cfg(feature = "tls-key-log")]
@@ -256,9 +258,10 @@ pub(crate) fn build_client_config(
 
     #[cfg(feature = "insecure-skip-verify")]
     if skip_verify {
+        let verifier = danger::NoCertificateVerification::new(client_config.crypto_provider());
         client_config
             .dangerous()
-            .set_certificate_verifier(Arc::new(danger::NoCertificateVerification {}));
+            .set_certificate_verifier(Arc::new(verifier));
     }
 
     Ok(Some(Arc::new(client_config)))

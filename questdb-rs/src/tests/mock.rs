@@ -28,7 +28,8 @@ use core::time::Duration;
 use mio::event::Event;
 use mio::net::TcpStream;
 use mio::{Events, Interest, Poll, Token};
-use rustls::{ServerConfig, Stream, server::ServerConnection};
+use rustls::server::{Acceptor, ServerConnection};
+use rustls::{NamedGroup, ServerConfig, Stream};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use socket2::{Domain, Protocol as SockProtocol, Socket, Type};
@@ -53,6 +54,14 @@ pub struct MockServer {
     listener: Socket,
     client: Option<TcpStream>,
     tls_conn: Option<ServerConnection>,
+    // The key exchange groups of the ClientHello that `accept_tls_sync`
+    // read, in the client's order of preference. Read only by the
+    // aws-lc-crypto test.
+    #[cfg_attr(
+        not(all(feature = "sync-sender-tcp", feature = "aws-lc-crypto")),
+        allow(dead_code)
+    )]
+    offered_kx_groups: Vec<NamedGroup>,
     pub host: &'static str,
     pub port: u16,
 
@@ -80,11 +89,25 @@ fn tls_config() -> Arc<ServerConfig> {
         .expect("cannot read certificate file");
     let private_key =
         PrivateKeyDer::from_pem_reader(private_key_file).expect("cannot get private key from file");
-    let config = ServerConfig::builder()
+    let config = crate::tls_crypto::server_config_builder()
         .with_no_client_auth()
         .with_single_cert(certs, private_key)
         .unwrap();
     Arc::new(config)
+}
+
+/// Waits up to 200 ms for the client socket to become ready, or fails with
+/// `err` once the TLS handshake that started at `begin` has taken over 2 s.
+fn await_handshake_io(
+    poll: &mut Poll,
+    events: &mut Events,
+    begin: Instant,
+    err: io::Error,
+) -> io::Result<()> {
+    if begin.elapsed() > Duration::from_secs(2) {
+        return Err(err);
+    }
+    poll.poll(events, Some(Duration::from_millis(200)))
 }
 
 #[cfg(feature = "sync-sender-http")]
@@ -211,6 +234,7 @@ impl MockServer {
             listener,
             client: None,
             tls_conn: None,
+            offered_kx_groups: Vec::new(),
             host: "localhost",
             port,
 
@@ -238,30 +262,66 @@ impl MockServer {
 
     pub fn accept_tls_sync(&mut self) -> io::Result<()> {
         self.accept()?;
-        let client = self.client.as_mut().unwrap();
-        let mut tls_conn = ServerConnection::new(tls_config()).unwrap();
-        let mut stream = Stream::new(&mut tls_conn, client);
         let begin = Instant::now();
+        // Read the ClientHello before the handshake starts, to record the key
+        // exchange groups the client offers.
+        let mut acceptor = Acceptor::default();
+        let accepted = loop {
+            let client = self.client.as_mut().unwrap();
+            match acceptor.read_tls(client) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(_) => match acceptor.accept() {
+                    Ok(Some(accepted)) => break accepted,
+                    Ok(None) => (),
+                    Err((err, mut alert)) => {
+                        let _ = alert.write_all(client);
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, err));
+                    }
+                },
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    await_handshake_io(&mut self.poll, &mut self.events, begin, err)?
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        self.offered_kx_groups = accepted
+            .client_hello()
+            .named_groups()
+            .unwrap_or_default()
+            .to_vec();
+        let client = self.client.as_mut().unwrap();
+        let mut tls_conn = match accepted.into_connection(tls_config()) {
+            Ok(tls_conn) => tls_conn,
+            Err((err, mut alert)) => {
+                let _ = alert.write_all(client);
+                return Err(io::Error::new(io::ErrorKind::InvalidData, err));
+            }
+        };
+        let mut stream = Stream::new(&mut tls_conn, client);
         while stream.conn.is_handshaking() {
             match stream.conn.complete_io(&mut stream.sock) {
                 Ok(_) => (),
-                Err(err) => {
-                    if err.kind() == io::ErrorKind::WouldBlock {
-                        let now = Instant::now();
-                        let elapsed = now.duration_since(begin);
-                        if elapsed > Duration::from_secs(2) {
-                            return Err(err);
-                        }
-                        self.poll
-                            .poll(&mut self.events, Some(Duration::from_millis(200)))?;
-                    } else {
-                        return Err(err);
-                    }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    await_handshake_io(&mut self.poll, &mut self.events, begin, err)?
                 }
+                Err(err) => return Err(err),
             }
         }
         self.tls_conn = Some(tls_conn);
         Ok(())
+    }
+
+    /// The key exchange groups of the ClientHello that `accept_tls_sync`
+    /// read, in the client's order of preference.
+    #[cfg(all(feature = "sync-sender-tcp", feature = "aws-lc-crypto"))]
+    pub fn offered_key_exchange_groups(&self) -> &[NamedGroup] {
+        &self.offered_kx_groups
+    }
+
+    /// The connection whose TLS handshake `accept_tls_sync` completed.
+    #[cfg(all(feature = "sync-sender-tcp", feature = "aws-lc-crypto"))]
+    pub fn tls_connection(&self) -> Option<&ServerConnection> {
+        self.tls_conn.as_ref()
     }
 
     #[cfg(feature = "sync-sender-tcp")]

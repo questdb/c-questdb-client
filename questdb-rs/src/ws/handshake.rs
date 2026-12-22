@@ -269,15 +269,12 @@ pub(crate) fn upgrade<S: Read + Write>(
 }
 
 /// Sec-WebSocket-Key is "a randomly selected 16-byte value that has
-/// been base64-encoded" (RFC §4.1). We pull 16 bytes from
-/// SystemRandom in a single fill, then base64-encode for the on-wire
-/// value. The 16-byte raw form is never used after that.
+/// been base64-encoded" (RFC §4.1). We pull 16 bytes from the OS
+/// CSPRNG in a single fill, then base64-encode for the on-wire value.
+/// The 16-byte raw form is never used after that.
 fn generate_client_key() -> Result<String, super::mask::EntropyUnavailable> {
-    // Reuse the SystemRandom plumbing from mask.rs — same crypto
-    // provider feature-gate. Drawing all 16 bytes in one `fill` call
-    // keeps the entropy-source surface in one place (one `cfg` block
-    // per crypto backend in mask.rs covers both the mask key and
-    // Sec-WebSocket-Key paths).
+    // Reuse the entropy source of mask.rs, so the mask keys and the
+    // Sec-WebSocket-Key draw from one place.
     let rng = MaskKeySource::new()?;
     let mut bytes = [0u8; 16];
     rng.fill(&mut bytes)?;
