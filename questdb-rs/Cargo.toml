@@ -243,8 +243,9 @@ sync-reader-qwp-ws = ["_egress", "_keystore-roots"]
 ## `aws-lc-crypto`) — both are in the default set.
 oidc = ["_oidc", "sync-sender-http"]
 
-## Decompression for `FLAG_ZSTD` `RESULT_BATCH` payloads.
-sync-reader-zstd = ["_egress", "dep:zstd"]
+## Decompression for `FLAG_ZSTD` `RESULT_BATCH` payloads. Pulls in the
+## reader that receives them, `sync-reader-qwp-ws`.
+sync-reader-zstd = ["sync-reader-qwp-ws", "dep:zstd"]
 
 ## Apache Arrow integration, split by direction so single-direction builds
 ## stay lean; `arrow` is the convenience umbrella over both. Each direction
