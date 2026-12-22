@@ -213,7 +213,7 @@ The crate provides several optional features to enable additional functionality.
 - **sync-sender-http**: Enables ILP/HTTP support. Depends on the `ureq` crate.
 - **sync-sender-qwp-ws**: Enables unified QWP/WebSocket ingestion through the `QuestDb` pool.
 - **sync-reader-qwp-ws**: Enables QWP/WebSocket queries (`Reader` / `Cursor`).
-- **sync-reader-zstd**: Enables zstd decompression of query result batches.
+- **sync-reader-zstd**: Enables `sync-reader-qwp-ws` with zstd decompression of query result batches.
 - **tls-webpki-certs**: Uses a snapshot of the [Common CA Database](https://www.ccadb.org/) as root TLS certificates. Depends on the `webpki-roots` crate.
 - **aws-lc-crypto**: Uses `aws-lc-rs` as the cryptography backend for TLS (default crypto backend). TLS connections offer the X25519MLKEM768 post-quantum key exchange first, then the classical groups. Building for 32-bit x86 Windows needs [NASM](https://www.nasm.us/) on the `PATH`.
 
