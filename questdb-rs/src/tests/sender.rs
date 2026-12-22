@@ -1242,7 +1242,7 @@ fn test_plain_to_tls_server() -> TestResult {
     Ok(())
 }
 
-#[cfg(feature = "insecure-skip-verify")]
+#[cfg(all(feature = "sync-sender-tcp", feature = "insecure-skip-verify"))]
 #[rstest]
 fn test_tls_insecure_skip_verify(
     #[values(ProtocolVersion::V1, ProtocolVersion::V2, ProtocolVersion::V3)]
