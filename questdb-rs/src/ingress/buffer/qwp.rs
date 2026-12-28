@@ -110,6 +110,10 @@ pub(crate) const QWP_TYPE_IPV4: u8 = 0x18;
 const QWP_LONG256_BYTES: usize = 32;
 pub(crate) const QWP_VERSION_1: u8 = 1;
 pub(crate) const QWP_DECIMAL_MAX_SCALE: u8 = 76;
+/// DECIMAL64 precision: a scale above this cannot be represented.
+const QWP_DECIMAL64_MAX_SCALE: u8 = 18;
+/// DECIMAL128 precision: a scale above this cannot be represented.
+const QWP_DECIMAL128_MAX_SCALE: u8 = 38;
 const QWP_DECIMAL_SCALE_UNSET: u8 = u8::MAX;
 const QWP_DECIMAL_MAG_LIMBS: usize = 4;
 const QWP_DECIMAL_MAG_BYTES: usize = QWP_DECIMAL_MAG_LIMBS * 8;
@@ -1645,6 +1649,7 @@ impl QwpBuffer {
         let name_ns = self.append_name(name.as_ref())?;
         let value_ref = match self.append_value_decimal(value)? {
             Some(decimal_value) => {
+                check_decimal_scale(64, QWP_DECIMAL64_MAX_SCALE, decimal_value.scale)?;
                 let bytes =
                     decimal_value.wire_bytes_with_scale(&self.value_bytes, decimal_value.scale)?;
                 narrow_decimal_le_fits(&bytes, 8).ok_or_else(|| decimal_fit_error(64))?;
@@ -1675,6 +1680,7 @@ impl QwpBuffer {
         let name_ns = self.append_name(name.as_ref())?;
         let value_ref = match self.append_value_decimal(value)? {
             Some(decimal_value) => {
+                check_decimal_scale(128, QWP_DECIMAL128_MAX_SCALE, decimal_value.scale)?;
                 let bytes =
                     decimal_value.wire_bytes_with_scale(&self.value_bytes, decimal_value.scale)?;
                 narrow_decimal_le_fits(&bytes, 16).ok_or_else(|| decimal_fit_error(128))?;
@@ -5023,6 +5029,7 @@ impl QwpWsColumnBuffer {
             return Err(type_mismatch_error_ws(&self.name));
         };
         if let Some(value) = value {
+            check_decimal_scale(64, QWP_DECIMAL64_MAX_SCALE, value.scale)?;
             let bytes = value.wire_bytes_with_scale(value.scale)?;
             narrow_decimal_le_fits(&bytes, 8).ok_or_else(|| decimal_fit_error(64))?;
             if *decimal_scale == QWP_DECIMAL_SCALE_UNSET {
@@ -5055,6 +5062,7 @@ impl QwpWsColumnBuffer {
             return Err(type_mismatch_error_ws(&self.name));
         };
         if let Some(value) = value {
+            check_decimal_scale(128, QWP_DECIMAL128_MAX_SCALE, value.scale)?;
             let bytes = value.wire_bytes_with_scale(value.scale)?;
             narrow_decimal_le_fits(&bytes, 16).ok_or_else(|| decimal_fit_error(128))?;
             if *decimal_scale == QWP_DECIMAL_SCALE_UNSET {
@@ -8464,6 +8472,21 @@ fn decimal_fit_error(width: u32) -> crate::Error {
         InvalidApiCall,
         "decimal value does not fit DECIMAL{width} wire width"
     )
+}
+
+/// Rejects a scale above the precision of `DECIMAL{width}` at the call
+/// site, like [`decimal_fit_error`] rejects a value too wide for it.
+/// Without this, a small value with a large scale (e.g. `1.23E-26` as
+/// DECIMAL64) fits the wire width but pins a scale the type cannot
+/// represent, creating an invalid column on the server.
+fn check_decimal_scale(width: u32, max_scale: u8, scale: u8) -> crate::Result<()> {
+    if scale > max_scale {
+        return Err(error::fmt!(
+            InvalidApiCall,
+            "decimal scale {scale} exceeds DECIMAL{width} precision {max_scale}"
+        ));
+    }
+    Ok(())
 }
 
 fn write_qwp_varint(out: &mut Vec<u8>, mut value: u64) {
@@ -18666,6 +18689,45 @@ mod tests {
         let err = buf
             .column_dec128("v", "170141183460469231731687303715884105728")
             .expect_err("call should fail for value > i128::MAX");
+        assert_eq!(err.code(), crate::ErrorCode::InvalidApiCall);
+        assert!(err.msg().contains("DECIMAL128"), "{}", err.msg());
+    }
+
+    #[test]
+    fn qwp_column_dec64_rejects_scale_above_precision_at_call_site() {
+        // Scale 18 is the DECIMAL64 precision limit and is accepted.
+        let mut buf = QwpBuffer::new(127);
+        buf.table("trades").unwrap();
+        buf.column_dec64("v", "0.000000000000000001").unwrap();
+
+        // Scale 19 exceeds the precision, and the value reported in
+        // questdb/c-questdb-client#243 has scale 28: both must fail
+        // at the call site instead of creating an invalid column.
+        for value in ["0.0000000000000000001", "1.23E-26"] {
+            let mut buf = QwpBuffer::new(127);
+            buf.table("trades").unwrap();
+            let err = buf
+                .column_dec64("v", value)
+                .expect_err("scale above DECIMAL64 precision should fail");
+            assert_eq!(err.code(), crate::ErrorCode::InvalidApiCall);
+            assert!(err.msg().contains("DECIMAL64"), "{}", err.msg());
+        }
+    }
+
+    #[test]
+    fn qwp_column_dec128_rejects_scale_above_precision_at_call_site() {
+        // Scale 38 is the DECIMAL128 precision limit and is accepted.
+        let mut buf = QwpBuffer::new(127);
+        buf.table("trades").unwrap();
+        buf.column_dec128("v", "0.00000000000000000000000000000000000001")
+            .unwrap();
+
+        // Scale 39 exceeds the precision and must fail at the call site.
+        let mut buf = QwpBuffer::new(127);
+        buf.table("trades").unwrap();
+        let err = buf
+            .column_dec128("v", "0.000000000000000000000000000000000000001")
+            .expect_err("scale above DECIMAL128 precision should fail");
         assert_eq!(err.code(), crate::ErrorCode::InvalidApiCall);
         assert!(err.msg().contains("DECIMAL128"), "{}", err.msg());
     }
