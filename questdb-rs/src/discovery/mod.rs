@@ -42,9 +42,14 @@ pub(crate) mod wire;
 pub(crate) mod ws_transport;
 pub(crate) mod x509;
 
+#[cfg(test)]
+mod loopback_tests;
+
 // Seam 1-3 frozen re-exports.
 #[allow(unused_imports)]
 pub(crate) use abort::{AbortWaitOutcome, LookupAbortHandle, WakeRegistration};
+#[allow(unused_imports)]
+pub(crate) use client::CoordinatorDiscoveryClient;
 #[allow(unused_imports)]
 pub(crate) use seam::{
     DialTarget, DialedSocket, DiscoveryClient, WatchHandle, WatchListener, WatchNotification,
