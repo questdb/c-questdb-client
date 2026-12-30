@@ -108,6 +108,10 @@ enum class error_code : int
     symbol_dict_full = ::line_sender_error_symbol_dict_full,
     query_timeout = ::line_sender_error_query_timeout,
     flush_aborted = ::line_sender_error_flush_aborted,
+    discovery_unavailable = ::line_sender_error_discovery_unavailable,
+    discovery_refused = ::line_sender_error_discovery_refused,
+    no_eligible_server = ::line_sender_error_no_eligible_server,
+    managed_handshake_refused = ::line_sender_error_managed_handshake_refused,
 };
 // clang-format on
 

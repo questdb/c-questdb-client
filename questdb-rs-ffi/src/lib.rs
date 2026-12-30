@@ -550,6 +550,22 @@ pub enum line_sender_error_code {
     /// tell by code a flush that stopped part way from a failure of the
     /// connection.
     line_sender_error_flush_aborted = 39,
+
+    /// Coordinator discovery could not reach quorum or obtain a usable
+    /// topology snapshot within the timeout. Transient and retryable.
+    line_sender_error_discovery_unavailable = 40,
+
+    /// The coordinator refused the discovery request or authentication.
+    /// Non-retryable configuration, policy, or authentication refusal.
+    line_sender_error_discovery_refused = 41,
+
+    /// Discovery returned a valid topology snapshot, but no server matched
+    /// the configured target role, readiness, or zone policy.
+    line_sender_error_no_eligible_server = 42,
+
+    /// A QuestDB data-plane server refused a managed handshake, such as for
+    /// a binding mismatch, stale epoch, or policy refusal.
+    line_sender_error_managed_handshake_refused = 43,
 }
 
 /// Neutral spelling of the client-wide error category. The released
@@ -643,6 +659,18 @@ impl From<ErrorCode> for line_sender_error_code {
             ErrorCode::SymbolDictFull => line_sender_error_code::line_sender_error_symbol_dict_full,
             ErrorCode::QueryTimeout => line_sender_error_code::line_sender_error_query_timeout,
             ErrorCode::FlushAborted => line_sender_error_code::line_sender_error_flush_aborted,
+            ErrorCode::DiscoveryUnavailable => {
+                line_sender_error_code::line_sender_error_discovery_unavailable
+            }
+            ErrorCode::DiscoveryRefused => {
+                line_sender_error_code::line_sender_error_discovery_refused
+            }
+            ErrorCode::NoEligibleServer => {
+                line_sender_error_code::line_sender_error_no_eligible_server
+            }
+            ErrorCode::ManagedHandshakeRefused => {
+                line_sender_error_code::line_sender_error_managed_handshake_refused
+            }
             _ => line_sender_error_code::line_sender_error_invalid_api_call,
         }
     }
@@ -6120,6 +6148,22 @@ mod tests {
             (E::SymbolDictFull, line_sender_error_symbol_dict_full, 37),
             (E::QueryTimeout, line_sender_error_query_timeout, 38),
             (E::FlushAborted, line_sender_error_flush_aborted, 39),
+            (
+                E::DiscoveryUnavailable,
+                line_sender_error_discovery_unavailable,
+                40,
+            ),
+            (E::DiscoveryRefused, line_sender_error_discovery_refused, 41),
+            (
+                E::NoEligibleServer,
+                line_sender_error_no_eligible_server,
+                42,
+            ),
+            (
+                E::ManagedHandshakeRefused,
+                line_sender_error_managed_handshake_refused,
+                43,
+            ),
         ]
     }
 

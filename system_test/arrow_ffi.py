@@ -150,6 +150,10 @@ class ClientErrorCode:
     SYMBOL_DICT_FULL = 37
     QUERY_TIMEOUT = 38
     FLUSH_ABORTED = 39
+    DISCOVERY_UNAVAILABLE = 40
+    DISCOVERY_REFUSED = 41
+    NO_ELIGIBLE_SERVER = 42
+    MANAGED_HANDSHAKE_REFUSED = 43
 
 
 def _setsig(name, restype, *argtypes):

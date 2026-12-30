@@ -35,6 +35,9 @@ mod gai;
 #[cfg(any(feature = "_sender-qwp-ws", feature = "_egress"))]
 mod ws;
 
+#[cfg(feature = "_discovery")]
+pub(crate) mod discovery;
+
 // Display-safe rendering of untrusted text, shared by the OIDC prompt and
 // token-provider error redaction.
 #[cfg(any(

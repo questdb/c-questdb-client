@@ -396,6 +396,22 @@ typedef enum line_sender_error_code
      *  tell by code a flush that stopped part way from a failure of the
      *  connection. */
     line_sender_error_flush_aborted = 39,
+
+    /** Coordinator discovery could not reach quorum or obtain a usable
+     *  topology snapshot within the timeout. Transient and retryable. */
+    line_sender_error_discovery_unavailable = 40,
+
+    /** The coordinator refused the discovery request or authentication.
+     *  Non-retryable configuration, policy, or authentication refusal. */
+    line_sender_error_discovery_refused = 41,
+
+    /** Discovery returned a valid topology snapshot, but no server matched
+     *  the configured target role, readiness, or zone policy. */
+    line_sender_error_no_eligible_server = 42,
+
+    /** A QuestDB data-plane server refused a managed handshake, such as for
+     *  a binding mismatch, stale epoch, or policy refusal. */
+    line_sender_error_managed_handshake_refused = 43,
 } line_sender_error_code;
 
 /**
@@ -460,6 +476,12 @@ typedef line_sender_error_code questdb_error_code;
 #define questdb_error_symbol_dict_full line_sender_error_symbol_dict_full
 #define questdb_error_query_timeout line_sender_error_query_timeout
 #define questdb_error_flush_aborted line_sender_error_flush_aborted
+#define questdb_error_discovery_unavailable                                    \
+    line_sender_error_discovery_unavailable
+#define questdb_error_discovery_refused line_sender_error_discovery_refused
+#define questdb_error_no_eligible_server line_sender_error_no_eligible_server
+#define questdb_error_managed_handshake_refused                                \
+    line_sender_error_managed_handshake_refused
 
 /** The protocol used to connect with. */
 typedef enum line_sender_protocol

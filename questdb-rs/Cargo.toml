@@ -23,7 +23,7 @@ libc = "0.2"
 socket2 = { version = "0.6.1", optional = true }
 dns-lookup = "3.0.0"
 base64ct = { version = "1.7", features = ["alloc"] }
-# OIDC-only: scrub cached/persisted token secrets from the heap on drop.
+# Scrub cached/persisted token secrets, credentials, and transient TLS material on drop.
 zeroize = { version = "1", features = ["alloc"], optional = true }
 ryu = { version = "1.0" }
 itoa = "1.0"
@@ -292,9 +292,10 @@ ffi-support = ["sync-sender-qwp-ws"]
 _sender-tcp = []
 _sender-http = []
 _sender-qwp-udp = []
-_sender-qwp-ws = ["dep:getrandom"]
-_sync-sender = []
-_egress = ["dep:bytes", "dep:getrandom"]
+_sender-qwp-ws = ["dep:getrandom", "_discovery"]
+_sync-sender = ["dep:zeroize"]
+_egress = ["dep:bytes", "dep:getrandom", "_discovery"]
+_discovery = ["dep:socket2", "dep:zeroize"]
 _keystore-roots = ["dep:jks", "dep:p12-keystore"]
 _oidc = ["dep:zeroize", "dep:getrandom"]
 # Shared Arrow / Polars dependency bundles, enabled by both directional
