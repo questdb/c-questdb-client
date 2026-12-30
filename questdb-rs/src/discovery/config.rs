@@ -787,20 +787,34 @@ pub(crate) fn needs_trust_boundary_webpki_auth_warning(
 
 /// Logs the once-per-process `trust_boundary_webpki_auth` warning when QuestDB auth is sent
 /// with public webpki CA roots in discovery mode.
+// Consumed by `maybe_warn_trust_boundary_webpki_auth` and unit tests.
+#[allow(dead_code)]
+fn maybe_warn_trust_boundary_webpki_auth_with(
+    data_plane_ca: CertificateAuthority,
+    has_questdb_auth: bool,
+    emit: impl FnOnce() -> bool,
+) -> bool {
+    if needs_trust_boundary_webpki_auth_warning(data_plane_ca, has_questdb_auth) {
+        emit()
+    } else {
+        false
+    }
+}
+
+/// Logs the once-per-process `trust_boundary_webpki_auth` warning when QuestDB auth is sent
+/// with public webpki CA roots in discovery mode.
 // Consumed by ingress validation and downstream egress/pool config wiring.
 #[allow(dead_code)]
 pub(crate) fn maybe_warn_trust_boundary_webpki_auth(
     data_plane_ca: CertificateAuthority,
     has_questdb_auth: bool,
 ) -> bool {
-    if needs_trust_boundary_webpki_auth_warning(data_plane_ca, has_questdb_auth) {
+    maybe_warn_trust_boundary_webpki_auth_with(data_plane_ca, has_questdb_auth, || {
         warn_discovery_throttled(
             DiscoveryWarnEvent::TrustBoundaryWebpkiAuth,
             "QuestDB auth is enabled with public webpki CA roots in discovery mode; configure a dedicated QuestDB CA via tls_roots and pin discovery_authority",
         )
-    } else {
-        false
-    }
+    })
 }
 
 /// Fail-closed error returned on discovery write paths before managed failover is wired.
@@ -1472,13 +1486,34 @@ mod tests {
             ));
         }
 
-        // Verify once-per-process AtomicBool firing.
+        // Verify once-per-process gating using an isolated limiter so parallel tests never race.
         #[cfg(feature = "tls-webpki-certs")]
         {
-            let first =
-                maybe_warn_trust_boundary_webpki_auth(CertificateAuthority::WebpkiRoots, true);
-            let second =
-                maybe_warn_trust_boundary_webpki_auth(CertificateAuthority::WebpkiRoots, true);
+            let limiter = crate::discovery::types::OnceWarnLimiter::new();
+            let non_triggering = maybe_warn_trust_boundary_webpki_auth_with(
+                CertificateAuthority::WebpkiRoots,
+                false,
+                || limiter.should_log(),
+            );
+            assert!(
+                !non_triggering,
+                "non-triggering predicate must not emit or consume the once-per-process warning"
+            );
+            let first = maybe_warn_trust_boundary_webpki_auth_with(
+                CertificateAuthority::WebpkiRoots,
+                true,
+                || limiter.should_log(),
+            );
+            let second = maybe_warn_trust_boundary_webpki_auth_with(
+                CertificateAuthority::WebpkiRoots,
+                true,
+                || limiter.should_log(),
+            );
+            let third = maybe_warn_trust_boundary_webpki_auth_with(
+                CertificateAuthority::WebpkiRoots,
+                true,
+                || limiter.should_log(),
+            );
             assert!(
                 first,
                 "first trust_boundary_webpki_auth warning must fire once per process"
@@ -1487,6 +1522,7 @@ mod tests {
                 !second,
                 "second warning must be suppressed once per process"
             );
+            assert!(!third, "third warning must remain suppressed");
         }
     }
 

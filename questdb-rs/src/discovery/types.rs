@@ -1909,6 +1909,22 @@ impl WarnRateLimiter {
     }
 }
 
+pub(crate) struct OnceWarnLimiter {
+    warned: AtomicBool,
+}
+
+impl OnceWarnLimiter {
+    pub(crate) const fn new() -> Self {
+        Self {
+            warned: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn should_log(&self) -> bool {
+        !self.warned.swap(true, Ordering::AcqRel)
+    }
+}
+
 static COORD_TLS_RELOAD_LIMITER: WarnRateLimiter = WarnRateLimiter::new(TLS_RELOAD_WARN_INTERVAL);
 static DATA_PLANE_ROOTS_RELOAD_LIMITER: WarnRateLimiter =
     WarnRateLimiter::new(TLS_RELOAD_WARN_INTERVAL);
@@ -1919,8 +1935,8 @@ static WATCH_AUTH_REFUSED_LIMITER: WarnRateLimiter =
     WarnRateLimiter::new(OPERATIONAL_WARN_INTERVAL);
 static THREAD_SPAWN_DEGRADED_LIMITER: WarnRateLimiter =
     WarnRateLimiter::new(OPERATIONAL_WARN_INTERVAL);
-static TRUST_BOUNDARY_WEBPKI_WARNED: AtomicBool = AtomicBool::new(false);
-static CLASSICAL_TLS_KEX_WARNED: AtomicBool = AtomicBool::new(false);
+static TRUST_BOUNDARY_WEBPKI_WARNED: OnceWarnLimiter = OnceWarnLimiter::new();
+static CLASSICAL_TLS_KEX_WARNED: OnceWarnLimiter = OnceWarnLimiter::new();
 
 fn sanitize_ascii_log_detail(detail: &str) -> String {
     let mut out = String::with_capacity(detail.len().min(256));
@@ -1952,12 +1968,8 @@ pub(crate) fn warn_discovery_throttled(event: DiscoveryWarnEvent, detail: &str) 
         DiscoveryWarnEvent::QuorumLossFallback => QUORUM_LOSS_FALLBACK_LIMITER.should_log_at(now),
         DiscoveryWarnEvent::WatchAuthRefused => WATCH_AUTH_REFUSED_LIMITER.should_log_at(now),
         DiscoveryWarnEvent::ThreadSpawnDegraded => THREAD_SPAWN_DEGRADED_LIMITER.should_log_at(now),
-        DiscoveryWarnEvent::TrustBoundaryWebpkiAuth => {
-            !TRUST_BOUNDARY_WEBPKI_WARNED.swap(true, Ordering::AcqRel)
-        }
-        DiscoveryWarnEvent::ClassicalTlsKeyExchange => {
-            !CLASSICAL_TLS_KEX_WARNED.swap(true, Ordering::AcqRel)
-        }
+        DiscoveryWarnEvent::TrustBoundaryWebpkiAuth => TRUST_BOUNDARY_WEBPKI_WARNED.should_log(),
+        DiscoveryWarnEvent::ClassicalTlsKeyExchange => CLASSICAL_TLS_KEX_WARNED.should_log(),
     };
     if allow {
         let sanitized = sanitize_ascii_log_detail(detail);
@@ -2880,14 +2892,10 @@ mod tests {
         assert_eq!(sanitized, "ok????end");
         assert!(sanitized.bytes().all(|b| (0x20..=0x7E).contains(&b)));
 
-        // Once-per-process AtomicBool category emits at most once.
-        assert!(warn_discovery_throttled(
-            DiscoveryWarnEvent::ClassicalTlsKeyExchange,
-            "classical groups only"
-        ));
-        assert!(!warn_discovery_throttled(
-            DiscoveryWarnEvent::ClassicalTlsKeyExchange,
-            "classical groups only"
-        ));
+        // Once-per-process limiter emits at most once without touching process-global state.
+        let once = OnceWarnLimiter::new();
+        assert!(once.should_log());
+        assert!(!once.should_log());
+        assert!(!once.should_log());
     }
 }
