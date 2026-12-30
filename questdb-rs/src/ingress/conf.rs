@@ -272,6 +272,13 @@ impl DurableAckTiers {
     /// Parse a `request_durable_ack` value, with the error both the sender
     /// builder and the pool's connect-string check report.
     pub(crate) fn parse_conf(value: &str) -> Result<Self> {
+        Self::parse_conf_redacted(value, false)
+    }
+
+    /// Parse a `request_durable_ack` value, omitting raw input on error when
+    /// `redact` is set (discovery mode) so missing-semicolon secret mergers
+    /// cannot leak into error messages.
+    pub(crate) fn parse_conf_redacted(value: &str, redact: bool) -> Result<Self> {
         let is = |name: &str| value.trim().eq_ignore_ascii_case(name);
         if is("off") {
             Ok(Self::Off)
@@ -283,6 +290,11 @@ impl DurableAckTiers {
             Ok(Self::Replicated)
         } else if is("local,replicated") || is("replicated,local") {
             Ok(Self::LocalAndReplicated)
+        } else if redact {
+            Err(crate::error::fmt!(
+                ConfigError,
+                "invalid request_durable_ack [allowed-values=[on, off, local, replicated, local,replicated]]"
+            ))
         } else {
             Err(crate::error::fmt!(
                 ConfigError,
@@ -568,27 +580,241 @@ impl QwpWsConfig {
     }
 }
 
+/// Owned credential string that zeroizes its buffer on drop and redacts itself
+/// in `Debug` output.
+#[cfg(any(
+    feature = "_sender-tcp",
+    feature = "_sender-http",
+    feature = "_sender-qwp-ws"
+))]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SecretString(String);
+
+#[cfg(any(
+    feature = "_sender-tcp",
+    feature = "_sender-http",
+    feature = "_sender-qwp-ws"
+))]
+impl SecretString {
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    fn zeroize_in_place(&mut self) {
+        use zeroize::Zeroize;
+        self.0.zeroize();
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "_sender-tcp",
+        feature = "_sender-http",
+        feature = "_sender-qwp-ws"
+    )
+))]
+thread_local! {
+    static SECRET_STRING_DROP_SCRUBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(
+    feature = "_sender-tcp",
+    feature = "_sender-http",
+    feature = "_sender-qwp-ws"
+))]
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+#[cfg(any(
+    feature = "_sender-tcp",
+    feature = "_sender-http",
+    feature = "_sender-qwp-ws"
+))]
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+#[cfg(any(
+    feature = "_sender-tcp",
+    feature = "_sender-http",
+    feature = "_sender-qwp-ws"
+))]
+impl Deref for SecretString {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_str()
+    }
+}
+
+#[cfg(any(
+    feature = "_sender-tcp",
+    feature = "_sender-http",
+    feature = "_sender-qwp-ws"
+))]
+impl PartialEq<&str> for SecretString {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+#[cfg(any(
+    feature = "_sender-tcp",
+    feature = "_sender-http",
+    feature = "_sender-qwp-ws"
+))]
+impl PartialEq<str> for SecretString {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+#[cfg(any(
+    feature = "_sender-tcp",
+    feature = "_sender-http",
+    feature = "_sender-qwp-ws"
+))]
+impl PartialEq<String> for SecretString {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
+    }
+}
+
+#[cfg(any(
+    feature = "_sender-tcp",
+    feature = "_sender-http",
+    feature = "_sender-qwp-ws"
+))]
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("\"<redacted>\"")
+    }
+}
+
+#[cfg(any(
+    feature = "_sender-tcp",
+    feature = "_sender-http",
+    feature = "_sender-qwp-ws"
+))]
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        self.zeroize_in_place();
+        #[cfg(test)]
+        SECRET_STRING_DROP_SCRUBS.with(|c| c.set(c.get() + 1));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ZEROIZED_OPTION_STRING_DROP_SCRUBS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Optional credential string that zeroizes its buffer on drop and prints
+/// `"<redacted>"` in `Debug` output. Used inside `SenderBuilder` so sensitive
+/// fields scrub themselves even when non-sensitive builder fields are moved.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ZeroizedOptionString(Option<String>);
+
+impl ZeroizedOptionString {
+    pub(crate) fn none() -> Self {
+        Self(None)
+    }
+
+    pub(crate) fn some(value: String) -> Self {
+        Self(Some(value))
+    }
+
+    pub(crate) fn as_deref(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+
+    #[cfg(feature = "_sender-qwp-ws")]
+    pub(crate) fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+
+    fn zeroize_in_place(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(ref mut s) = self.0 {
+            s.zeroize();
+        }
+    }
+}
+
+impl From<Option<String>> for ZeroizedOptionString {
+    fn from(value: Option<String>) -> Self {
+        Self(value)
+    }
+}
+
+impl std::fmt::Debug for ZeroizedOptionString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(_) => f.write_str("Some(\"<redacted>\")"),
+            None => f.write_str("None"),
+        }
+    }
+}
+
+impl Drop for ZeroizedOptionString {
+    fn drop(&mut self) {
+        self.zeroize_in_place();
+        #[cfg(test)]
+        ZEROIZED_OPTION_STRING_DROP_SCRUBS.with(|c| c.set(c.get() + 1));
+    }
+}
+
 #[cfg(any(feature = "_sender-http", feature = "_sender-qwp-ws"))]
-#[derive(PartialEq, Debug, Clone)]
+#[derive(PartialEq, Clone)]
 pub(crate) struct BasicAuthParams {
-    pub(crate) username: String,
-    pub(crate) password: String,
+    pub(crate) username: SecretString,
+    pub(crate) password: SecretString,
+}
+
+#[cfg(any(feature = "_sender-http", feature = "_sender-qwp-ws"))]
+impl std::fmt::Debug for BasicAuthParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BasicAuthParams")
+            .field("username", &self.username)
+            .field("password", &self.password)
+            .finish()
+    }
 }
 
 #[cfg(any(feature = "_sender-http", feature = "_sender-qwp-ws"))]
 impl BasicAuthParams {
     pub(crate) fn to_header_string(&self) -> String {
         use base64ct::{Base64, Encoding};
-        let pair = format!("{}:{}", self.username, self.password);
-        let encoded = Base64::encode_string(pair.as_bytes());
-        format!("Basic {encoded}")
+        let pair = zeroize::Zeroizing::new(format!(
+            "{}:{}",
+            self.username.as_str(),
+            self.password.as_str()
+        ));
+        let encoded = zeroize::Zeroizing::new(Base64::encode_string(pair.as_bytes()));
+        format!("Basic {}", encoded.as_str())
     }
 }
 
 #[cfg(any(feature = "_sender-http", feature = "_sender-qwp-ws"))]
-#[derive(PartialEq, Debug, Clone)]
+#[derive(PartialEq, Clone)]
 pub(crate) struct TokenAuthParams {
-    pub(crate) token: String,
+    pub(crate) token: SecretString,
+}
+
+#[cfg(any(feature = "_sender-http", feature = "_sender-qwp-ws"))]
+impl std::fmt::Debug for TokenAuthParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenAuthParams")
+            .field("token", &self.token)
+            .finish()
+    }
 }
 
 #[cfg(any(feature = "_sender-http", feature = "_sender-qwp-ws"))]
@@ -600,20 +826,32 @@ impl TokenAuthParams {
                 "Bad auth token: Should not contain new-line char."
             ));
         }
-        Ok(format!("Bearer {}", self.token))
+        Ok(format!("Bearer {}", self.token.as_str()))
     }
 }
 
 #[cfg(feature = "_sender-tcp")]
-#[derive(PartialEq, Debug, Clone)]
+#[derive(PartialEq, Clone)]
 pub(crate) struct EcdsaAuthParams {
-    pub(crate) key_id: String,
-    pub(crate) priv_key: String,
-    pub(crate) pub_key_x: String,
-    pub(crate) pub_key_y: String,
+    pub(crate) key_id: SecretString,
+    pub(crate) priv_key: SecretString,
+    pub(crate) pub_key_x: SecretString,
+    pub(crate) pub_key_y: SecretString,
 }
 
-#[derive(PartialEq, Debug, Clone)]
+#[cfg(feature = "_sender-tcp")]
+impl std::fmt::Debug for EcdsaAuthParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EcdsaAuthParams")
+            .field("key_id", &self.key_id)
+            .field("priv_key", &self.priv_key)
+            .field("pub_key_x", &self.pub_key_x)
+            .field("pub_key_y", &self.pub_key_y)
+            .finish()
+    }
+}
+
+#[derive(PartialEq, Clone)]
 pub(crate) enum AuthParams {
     #[cfg(feature = "_sender-tcp")]
     Ecdsa(EcdsaAuthParams),
@@ -623,4 +861,207 @@ pub(crate) enum AuthParams {
 
     #[cfg(any(feature = "_sender-http", feature = "_sender-qwp-ws"))]
     Token(TokenAuthParams),
+}
+
+impl std::fmt::Debug for AuthParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(not(any(
+            feature = "_sender-tcp",
+            feature = "_sender-http",
+            feature = "_sender-qwp-ws"
+        )))]
+        {
+            let _ = f;
+            match *self {}
+        }
+        #[cfg(any(
+            feature = "_sender-tcp",
+            feature = "_sender-http",
+            feature = "_sender-qwp-ws"
+        ))]
+        match self {
+            #[cfg(feature = "_sender-tcp")]
+            Self::Ecdsa(ecdsa) => f.debug_tuple("Ecdsa").field(ecdsa).finish(),
+            #[cfg(any(feature = "_sender-http", feature = "_sender-qwp-ws"))]
+            Self::Basic(basic) => f.debug_tuple("Basic").field(basic).finish(),
+            #[cfg(any(feature = "_sender-http", feature = "_sender-qwp-ws"))]
+            Self::Token(token) => f.debug_tuple("Token").field(token).finish(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_zeroized_string_scrubbed(s: &mut String, prev_len: usize) {
+        assert!(s.is_empty());
+        assert!(s.capacity() >= prev_len);
+        // SAFETY: `String::zeroize` writes 0u8 across `0..capacity` before setting `len` to 0,
+        // so `spare_capacity_mut()[..prev_len]` is initialized to 0u8 with full-allocation
+        // provenance. We only read those bytes and leave `len == 0`, so `s` remains valid UTF-8.
+        let scrubbed_all_zero = unsafe {
+            s.as_mut_vec().spare_capacity_mut()[..prev_len]
+                .iter()
+                .all(|b| b.assume_init() == 0)
+        };
+        assert!(scrubbed_all_zero);
+    }
+
+    #[test]
+    fn zeroized_option_string_redacts_debug_and_zeroizes_on_drop() {
+        let secret = "super_secret_pw_918273";
+        let mut opt = ZeroizedOptionString::some(secret.to_owned());
+        let dbg = format!("{opt:?}");
+        assert_eq!(dbg, "Some(\"<redacted>\")");
+        assert!(!dbg.contains(secret));
+        assert_eq!(opt.as_deref(), Some(secret));
+
+        // Verify zeroize_in_place scrubs the live heap allocation to NUL bytes and empties it.
+        let prev_len = opt.0.as_ref().unwrap().len();
+        opt.zeroize_in_place();
+        assert_zeroized_string_scrubbed(opt.0.as_mut().unwrap(), prev_len);
+
+        // Verify Drop runs our custom Drop impl for both Some and None variants.
+        let before = ZEROIZED_OPTION_STRING_DROP_SCRUBS.with(|c| c.get());
+        drop(opt);
+        let empty = ZeroizedOptionString::none();
+        assert_eq!(format!("{empty:?}"), "None");
+        assert_eq!(empty.as_deref(), None);
+        drop(empty);
+        let after = ZEROIZED_OPTION_STRING_DROP_SCRUBS.with(|c| c.get());
+        assert_eq!(after - before, 2);
+    }
+
+    #[cfg(any(
+        feature = "_sender-tcp",
+        feature = "_sender-http",
+        feature = "_sender-qwp-ws"
+    ))]
+    #[test]
+    fn secret_string_redacts_debug_and_zeroizes_on_drop() {
+        let raw = "top_secret_credential_555";
+        let mut secret = SecretString::from(raw);
+        assert_eq!(format!("{secret:?}"), "\"<redacted>\"");
+        assert_eq!(secret.as_str(), raw);
+
+        let prev_len = secret.0.len();
+        secret.zeroize_in_place();
+        assert_zeroized_string_scrubbed(&mut secret.0, prev_len);
+
+        let before = SECRET_STRING_DROP_SCRUBS.with(|c| c.get());
+        drop(secret);
+        let after = SECRET_STRING_DROP_SCRUBS.with(|c| c.get());
+        assert_eq!(after - before, 1);
+    }
+
+    #[cfg(any(feature = "_sender-http", feature = "_sender-qwp-ws"))]
+    #[test]
+    fn basic_and_token_auth_params_redact_debug_and_zeroize_on_drop() {
+        let user = "alice_secret_user_111";
+        let pass = "bob_secret_pass_222";
+        let basic = BasicAuthParams {
+            username: SecretString::from(user),
+            password: SecretString::from(pass),
+        };
+        let dbg_basic = format!("{basic:?}");
+        assert_eq!(
+            dbg_basic,
+            "BasicAuthParams { username: \"<redacted>\", password: \"<redacted>\" }"
+        );
+        assert!(!dbg_basic.contains(user));
+        assert!(!dbg_basic.contains(pass));
+
+        let auth_basic = AuthParams::Basic(basic.clone());
+        let dbg_auth_basic = format!("{auth_basic:?}");
+        assert!(dbg_auth_basic.contains("<redacted>"));
+        assert!(!dbg_auth_basic.contains(user));
+        assert!(!dbg_auth_basic.contains(pass));
+        assert_eq!(
+            basic.to_header_string(),
+            "Basic YWxpY2Vfc2VjcmV0X3VzZXJfMTExOmJvYl9zZWNyZXRfcGFzc18yMjI="
+        );
+
+        let before_basic = SECRET_STRING_DROP_SCRUBS.with(|c| c.get());
+        drop(auth_basic);
+        drop(basic);
+        assert_eq!(
+            SECRET_STRING_DROP_SCRUBS.with(|c| c.get()) - before_basic,
+            4
+        );
+
+        let tok = "eyJhbGciOiJSUzI1NiJ9.secret_jwt_payload.sig";
+        let token = TokenAuthParams {
+            token: SecretString::from(tok),
+        };
+        let dbg_token = format!("{token:?}");
+        assert_eq!(dbg_token, "TokenAuthParams { token: \"<redacted>\" }");
+        assert!(!dbg_token.contains(tok));
+        assert!(!dbg_token.contains("secret_jwt_payload"));
+
+        let auth_token = AuthParams::Token(token.clone());
+        let dbg_auth_token = format!("{auth_token:?}");
+        assert!(dbg_auth_token.contains("<redacted>"));
+        assert!(!dbg_auth_token.contains(tok));
+        assert_eq!(token.to_header_string().unwrap(), format!("Bearer {tok}"));
+
+        let before_token = SECRET_STRING_DROP_SCRUBS.with(|c| c.get());
+        drop(auth_token);
+        drop(token);
+        assert_eq!(
+            SECRET_STRING_DROP_SCRUBS.with(|c| c.get()) - before_token,
+            2
+        );
+    }
+
+    #[cfg(feature = "_sender-tcp")]
+    #[test]
+    fn ecdsa_auth_params_redact_debug_and_zeroize_on_drop() {
+        let kid = "ecdsa_kid_secret_1";
+        let priv_k = "ecdsa_priv_secret_2";
+        let pub_x = "ecdsa_pub_x_secret_3";
+        let pub_y = "ecdsa_pub_y_secret_4";
+        let ecdsa = EcdsaAuthParams {
+            key_id: SecretString::from(kid),
+            priv_key: SecretString::from(priv_k),
+            pub_key_x: SecretString::from(pub_x),
+            pub_key_y: SecretString::from(pub_y),
+        };
+        let dbg_ecdsa = format!("{ecdsa:?}");
+        assert_eq!(
+            dbg_ecdsa,
+            "EcdsaAuthParams { key_id: \"<redacted>\", priv_key: \"<redacted>\", pub_key_x: \"<redacted>\", pub_key_y: \"<redacted>\" }"
+        );
+        for secret in [kid, priv_k, pub_x, pub_y] {
+            assert!(!dbg_ecdsa.contains(secret));
+        }
+
+        let auth_ecdsa = AuthParams::Ecdsa(ecdsa);
+        let dbg_auth = format!("{auth_ecdsa:?}");
+        assert!(dbg_auth.contains("<redacted>"));
+        for secret in [kid, priv_k, pub_x, pub_y] {
+            assert!(!dbg_auth.contains(secret));
+        }
+
+        let before_ecdsa = SECRET_STRING_DROP_SCRUBS.with(|c| c.get());
+        drop(auth_ecdsa);
+        assert_eq!(
+            SECRET_STRING_DROP_SCRUBS.with(|c| c.get()) - before_ecdsa,
+            4
+        );
+    }
+
+    #[cfg(feature = "_sender-qwp-ws")]
+    #[test]
+    fn durable_ack_redacted_parse_omits_secret_value() {
+        let secret = "SECRET_TOKEN_XYZ";
+        let err = DurableAckTiers::parse_conf_redacted(&format!("on{secret}"), true).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+        assert!(!err.msg().contains(secret));
+
+        let unredacted =
+            DurableAckTiers::parse_conf_redacted(&format!("on{secret}"), false).unwrap_err();
+        assert_eq!(unredacted.code(), ErrorCode::ConfigError);
+        assert!(unredacted.msg().contains(secret));
+    }
 }
