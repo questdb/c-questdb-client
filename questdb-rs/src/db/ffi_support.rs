@@ -162,3 +162,66 @@ pub fn reader_free_count(db: &QuestDb) -> usize {
 pub fn reader_in_use_count(db: &QuestDb) -> usize {
     db.reader_in_use_count()
 }
+
+/// Opaque abort handle for stopping a standalone discovery reader's lazily
+/// attached coordinator watch from FFI close paths without aliasing an active
+/// cursor's `&mut Reader`.
+#[cfg(feature = "_egress")]
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ReaderWatchStop(Option<crate::discovery::LookupAbortHandle>);
+
+#[cfg(feature = "_egress")]
+impl std::fmt::Debug for ReaderWatchStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReaderWatchStop")
+            .field("armed", &self.0.is_some())
+            .finish()
+    }
+}
+
+#[cfg(feature = "_egress")]
+impl ReaderWatchStop {
+    /// Inert handle used for pooled readers and static standalone readers.
+    pub fn noop() -> Self {
+        Self(None)
+    }
+
+    /// Aborts any running or future lazy watch on the associated standalone
+    /// discovery reader. No-op on [`Self::noop`].
+    pub fn abort(&self) {
+        if let Some(handle) = self.0.as_ref() {
+            handle.abort();
+        }
+    }
+}
+
+/// Extract a [`ReaderWatchStop`] for a standalone [`Reader`](crate::egress::Reader).
+///
+/// Returns [`ReaderWatchStop::noop()`] for static and pooled readers, and a
+/// clone of the pre-allocated root watch stop handle for standalone discovery
+/// readers even before any lazy watch has spawned.
+#[cfg(feature = "_egress")]
+#[doc(hidden)]
+pub fn standalone_reader_watch_stop(reader: &crate::egress::Reader) -> ReaderWatchStop {
+    ReaderWatchStop(reader.standalone_watch_stop())
+}
+
+/// Emit an ASCII-only `log::warn!` diagnostic when FFI closes a reader while a
+/// query or cursor is still active, avoiding raw `stderr` writes.
+#[cfg(feature = "_egress")]
+#[doc(hidden)]
+pub fn warn_reader_closed_with_active_cursor(bytes_in_flight: u64) {
+    log::warn!(
+        "questdb: discovery: qwp_reader_close called with an active query or cursor; \
+         reader leaked (~{bytes_in_flight} bytes in flight) to avoid use-after-free, \
+         any standalone watch aborted and any pool slot released; close the cursor or free \
+         the query before closing the reader"
+    );
+}
+
+#[cfg(feature = "_egress")]
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ReaderWatchStop>();
+};

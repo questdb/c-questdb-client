@@ -59,6 +59,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::discovery::hub::SharedDiscoveryHub;
+use crate::discovery::{CoordinatorDiscoveryClient, DiscoveryClient};
 #[cfg(feature = "_egress")]
 use crate::egress::{Reader, ReaderConfig};
 use crate::ingress::conn_events;
@@ -107,6 +109,9 @@ pub mod ffi_support;
 
 /// Lower bound on the reaper's wake interval.
 const REAPER_MIN_TICK: Duration = Duration::from_secs(5);
+
+/// Maximum wait time for the shared discovery hub watch thread to join on pool close.
+const HUB_CLOSE_JOIN_TIMEOUT: Duration = Duration::from_millis(1_000);
 
 /// Poison-tolerant lock helper. The pool must survive a panic in another
 /// thread's locked region: under `panic=abort` (FFI consumers) poisoning
@@ -161,12 +166,20 @@ impl<S> Drop for InUseSlot<'_, S> {
 #[cfg(feature = "_egress")]
 struct ReaderInUseSlot<'a> {
     inner: &'a DbInner,
+    /// True while this slot is counted in `ReaderPoolState::connecting`.
+    connecting: bool,
+    /// True until ownership of the `in_use` slot is transferred to a live handle.
     armed: bool,
 }
 
 #[cfg(feature = "_egress")]
 impl ReaderInUseSlot<'_> {
     fn commit(mut self) {
+        if self.connecting {
+            let mut state = lock_reader_state(&self.inner.reader_state);
+            state.connecting = state.connecting.saturating_sub(1);
+            self.connecting = false;
+        }
         self.armed = false;
     }
 }
@@ -174,12 +187,22 @@ impl ReaderInUseSlot<'_> {
 #[cfg(feature = "_egress")]
 impl Drop for ReaderInUseSlot<'_> {
     fn drop(&mut self) {
-        if self.armed {
+        if self.armed || self.connecting {
+            let notify = self.armed;
             {
                 let mut state = lock_reader_state(&self.inner.reader_state);
-                state.in_use = state.in_use.saturating_sub(1);
+                if self.connecting {
+                    state.connecting = state.connecting.saturating_sub(1);
+                    self.connecting = false;
+                }
+                if self.armed {
+                    state.in_use = state.in_use.saturating_sub(1);
+                    self.armed = false;
+                }
             }
-            self.inner.reader_cv.notify_all();
+            if notify {
+                self.inner.reader_cv.notify_all();
+            }
         }
     }
 }
@@ -236,6 +259,54 @@ pub struct QuestDb {
     reaper: Option<JoinHandle<()>>,
 }
 
+/// Wrapper that zeroes [`ReaderConfig`] credential fields on drop without
+/// adding `impl Drop` to public [`ReaderConfig`].
+#[cfg(feature = "_egress")]
+struct ZeroizingReaderConfig(ReaderConfig);
+
+#[cfg(feature = "_egress")]
+impl ZeroizingReaderConfig {
+    fn new(cfg: ReaderConfig) -> Self {
+        Self(cfg)
+    }
+
+    fn try_attach_token_provider(
+        &mut self,
+        provider: crate::token_provider::TokenProvider,
+    ) -> Result<()> {
+        if !matches!(self.0.auth, crate::egress::auth::AuthMode::None) {
+            return Err(error::fmt!(
+                ConfigError,
+                "{}",
+                crate::token_provider::PROVIDER_CONFLICTS_WITH_STATIC_AUTH
+            ));
+        }
+        if self.0.token_provider.is_some() {
+            return Err(error::fmt!(
+                ConfigError,
+                "{}",
+                crate::token_provider::PROVIDER_ALREADY_ATTACHED
+            ));
+        }
+        if let Some(err) = provider.attach_error() {
+            return Err(err);
+        }
+        self.0.token_provider = Some(provider);
+        Ok(())
+    }
+
+    fn get(&self) -> &ReaderConfig {
+        &self.0
+    }
+}
+
+#[cfg(feature = "_egress")]
+impl Drop for ZeroizingReaderConfig {
+    fn drop(&mut self) {
+        self.0.zeroize_secrets();
+    }
+}
+
 /// Where a pooled reader's configuration comes from.
 ///
 /// One connect string drives both the ingest and the query side, and the two
@@ -245,13 +316,15 @@ pub struct QuestDb {
 /// token provider be wired into every pooled reader, but making that parse
 /// fatal would refuse a connect string this pool accepted before the parse
 /// moved forward -- breaking an ingest-only deployment on upgrade, over a value
-/// its query side never used.
+/// its query side never used. In discovery mode (`wss::discovery=...`), query
+/// validation is always eager and fail-closed.
 #[cfg(feature = "_egress")]
 enum ReaderConfigSource {
     /// Parsed at connect time, with any rotating token provider already wired
     /// in and inherited by every pooled reader connection.
-    Ready(Box<ReaderConfig>),
-    /// The connect string carries a query-side value `ReaderConfig` rejects.
+    Ready(Box<ZeroizingReaderConfig>),
+    /// The connect string carries a query-side value `ReaderConfig` rejects
+    /// (static `addr=` mode only).
     /// The pool still opens for ingest; the failure is reproduced from the
     /// original string if and when a reader is actually asked for, which is the
     /// same point, and the same error, a caller met before the parse was
@@ -266,6 +339,10 @@ struct DbInner {
     /// provider is inherited by every pooled reader connection.
     #[cfg(feature = "_egress")]
     reader_config: ReaderConfigSource,
+    /// Pool-scoped coordinator discovery hub (`Some` in discovery mode, `None`
+    /// in static `addr=` mode). Owns at most one coordinator watch stream and
+    /// the shared QuestDB data-plane CA roots reloader.
+    discovery_hub: Option<Arc<SharedDiscoveryHub>>,
     /// Resolved, reusable QWP/WebSocket connect ingredients (endpoint list,
     /// TLS, auth, config). Every sender connection — first-borrow open,
     /// auto-grow, and failover re-borrow — opens through this connector so it rotates
@@ -275,13 +352,12 @@ struct DbInner {
     /// Buffer-factory configuration retained directly on the pool root so a
     /// caller can create a QWP/WebSocket Buffer without borrowing a sender.
     buffer_max_name_len: usize,
-    /// One health tracker shared by every connect attempt. A connect failure
-    /// or a mid-stream transport death marks the offending endpoint unhealthy
-    /// so subsequent borrows skip it until it re-probes healthy; role rejects
-    /// rotate to the writable primary. Pool-level (not per-conn) so the pool
-    /// stops handing out connections to a dead peer rather than rediscovering
-    /// it one connection at a time.
-    health: Mutex<QwpWsHostHealthTracker>,
+    /// One health tracker shared by every static connect attempt (`None` in
+    /// discovery mode, where static `QwpWsConnector::endpoints` is empty). A
+    /// connect failure or mid-stream transport death marks the offending
+    /// endpoint unhealthy so subsequent borrows skip it until it re-probes
+    /// healthy; role rejects rotate to the writable primary.
+    health: Option<Mutex<QwpWsHostHealthTracker>>,
     /// Warm minimum the reaper preserves in the store-and-forward
     /// ingestion pool.
     sender_pool_min: usize,
@@ -350,6 +426,11 @@ struct DbInner {
     /// reservation is rolled back. Paired with `reader_state`.
     #[cfg(feature = "_egress")]
     reader_cv: Condvar,
+    /// Test-only condvar notified when a borrower parks on `reader_cv`,
+    /// kept separate from `reader_cv` so concurrent test waiters do not
+    /// wake each other. Paired with `reader_state`.
+    #[cfg(all(test, feature = "_egress"))]
+    reader_waiter_cv: Condvar,
     /// Pool-wide server-rejection event source. Every rejection a
     /// store-and-forward runner records is published through it: to the
     /// user handler on a dedicated dispatcher thread when one was
@@ -480,8 +561,13 @@ struct ReaderPoolState {
     /// Idle readers, oldest at front, newest at back (push on return /
     /// pop on borrow). Same FIFO/LIFO discipline as the sender free list.
     free: Vec<ReaderPoolEntry>,
-    /// Currently-borrowed readers + in-flight grow operations.
+    /// Currently-borrowed readers + in-flight grow operations (`connecting`).
     in_use: usize,
+    /// Subset of `in_use` slots currently running a blocking connect outside the lock.
+    connecting: usize,
+    /// Number of callers currently parked on `reader_cv.wait_timeout` (test sync only).
+    #[cfg(test)]
+    parked_waiters: usize,
 }
 
 #[cfg(feature = "_egress")]
@@ -688,8 +774,9 @@ fn preopen_recovery_sender(
 impl QuestDb {
     /// Open a pool against `conf`.
     ///
-    /// The connect string must use a QWP/WebSocket schema (`ws::` /
-    /// `wss::` / `ws::` / `wss::`). Pool-specific keys are recognised:
+    /// The connect string must use a QWP/WebSocket schema (`ws::` or `wss::`),
+    /// targeting either static `addr=` endpoints or coordinator discovery via
+    /// `wss::discovery=...`. Pool-specific keys are recognised:
     ///
     /// | Key                  | Default | Meaning                                                          |
     /// |----------------------|---------|------------------------------------------------------------------|
@@ -762,6 +849,16 @@ impl QuestDb {
     /// retrying it to their deadline. Those rows must be re-ingested from their
     /// source, not retried in place.
     /// In-memory store-and-forward (no `sf_dir`) has no cross-restart durability.
+    ///
+    /// # Coordinator discovery (`wss::discovery=...`)
+    ///
+    /// Discovery pools route queries through a single shared coordinator watch
+    /// stream across all pooled readers (`target`, `zone`, `zone_policy`,
+    /// `discovery_tls_roots`, etc.). Write ingestion is not yet supported in
+    /// discovery mode: callers must set `sender_pool_min=0` explicitly,
+    /// [`Self::borrow_sender`] and [`Self::borrow_direct_column_sender`] fail
+    /// closed with [`ConfigError`](crate::ErrorCode::ConfigError), and
+    /// query-side configuration validation is eager and fail-closed.
     ///
     /// # Oversize chunks
     ///
@@ -890,6 +987,117 @@ impl QuestDb {
         handlers: ConnectHandlers,
         token_provider: Option<crate::token_provider::TokenProvider>,
     ) -> Result<Self> {
+        Self::connect_impl(conf, handlers, token_provider)
+    }
+
+    fn connect_impl(
+        conf: &str,
+        handlers: ConnectHandlers,
+        token_provider: Option<crate::token_provider::TokenProvider>,
+    ) -> Result<Self> {
+        let parsed = conf::parse(conf)?;
+        // The public ingestion pool is always store-and-forward: in-memory
+        // queues when no `sf_dir`, disk-backed pool-minted slots when set.
+        let sf_disk = parsed.sf_disk;
+        let is_discovery = parsed.is_discovery;
+        let pool_cfg = parsed.pool;
+
+        if is_discovery && pool_cfg.sender_pool_min > 0 {
+            return Err(crate::discovery::config::discovery_write_not_supported_error());
+        }
+
+        let mut builder = SenderBuilder::from_conf(conf)?;
+        // In discovery mode, query-side validation is eager and fail-closed.
+        // In static mode, query-side rejections remain deferred so ingest-only
+        // deployments keep opening unchanged (see `ReaderConfigSource`).
+        #[cfg(feature = "_egress")]
+        let mut reader_config = if is_discovery {
+            Some(ZeroizingReaderConfig::new(ReaderConfig::from_conf(conf)?))
+        } else {
+            match ReaderConfig::from_conf(conf) {
+                Ok(cfg) => Some(ZeroizingReaderConfig::new(cfg)),
+                Err(e) => {
+                    log::warn!(
+                        "Ignoring the query-side configuration for this connection: {e}. \
+                         Ingestion is unaffected, and this is reported again if a reader \
+                         or query is requested."
+                    );
+                    None
+                }
+            }
+        };
+        if let Some(provider) = token_provider {
+            // Preserve one isolated-acquisition identity while sharing this
+            // provider across the pool's sender and reader factories. Reboxing
+            // `provide()` in each factory used to create an independent cell
+            // per attachment and defeated the global worker bound.
+            builder = builder.qwp_ws_token_provider_object(provider.clone())?;
+            #[cfg(feature = "_egress")]
+            if let Some(cfg) = reader_config.as_mut() {
+                cfg.try_attach_token_provider(provider)?;
+            }
+        }
+        // Complete all synchronous discovery and connector validation before
+        // spawning background discovery watch or event dispatcher threads so
+        // invalid configs never dial `:9093` or spawn/join threads on error.
+        #[cfg(feature = "_egress")]
+        let discovery_hub_ingredients = if is_discovery {
+            let Some(cfg) = reader_config.as_ref().map(ZeroizingReaderConfig::get) else {
+                return Err(error::fmt!(
+                    ConfigError,
+                    "missing discovery reader configuration"
+                ));
+            };
+            cfg.validate()?;
+            let disc_cfg = cfg
+                .discovery_config()
+                .ok_or_else(|| error::fmt!(ConfigError, "missing discovery configuration"))?;
+            let roots_reloader = crate::egress::tls::build_discovery_roots_reloader(cfg)?;
+            let client: Arc<dyn DiscoveryClient> =
+                Arc::new(CoordinatorDiscoveryClient::new(disc_cfg.clone())?);
+            Some((client, roots_reloader, disc_cfg.stale_after))
+        } else {
+            None
+        };
+        #[cfg(not(feature = "_egress"))]
+        let discovery_hub_ingredients = if is_discovery {
+            let parsed_disc = builder
+                .resolve_discovery_config()?
+                .ok_or_else(|| error::fmt!(ConfigError, "missing discovery configuration"))?;
+            let password = extract_discovery_roots_password(conf)?;
+            let roots_reloader = Arc::new(crate::discovery::tls::TlsRootsReloader::new(
+                parsed_disc.data_plane_roots,
+                password,
+                parsed_disc.data_plane_ca,
+            )?);
+            let client: Arc<dyn DiscoveryClient> = Arc::new(CoordinatorDiscoveryClient::new(
+                parsed_disc.discovery.clone(),
+            )?);
+            Some((client, roots_reloader, parsed_disc.discovery.stale_after))
+        } else {
+            None
+        };
+        #[cfg(feature = "_egress")]
+        let reader_config = match reader_config {
+            Some(cfg) => ReaderConfigSource::Ready(Box::new(cfg)),
+            None => ReaderConfigSource::Deferred(conf.to_string()),
+        };
+        if pool_cfg.lazy_connect {
+            // Java's lazy_connect injects an async initial connect into the
+            // ingest config once; every pooled sender then inherits it.
+            builder.force_async_initial_connect();
+        }
+        let buffer_max_name_len = builder.configured_max_name_len();
+        let connector = builder.build_qwp_ws_connector()?;
+
+        let discovery_hub = match discovery_hub_ingredients {
+            Some((client, roots_reloader, stale_after)) => Some(SharedDiscoveryHub::new(
+                client,
+                roots_reloader,
+                stale_after,
+            )?),
+            None => None,
+        };
         let conn_events = match handlers.connection_listener {
             Some(listener) => conn_events::ConnectionEventSource::new(
                 listener,
@@ -904,63 +1112,15 @@ impl QuestDb {
             ),
             None => rejection_events::RejectionEventSource::logging_default(),
         };
-        Self::connect_impl(conf, conn_events, rejections, token_provider)
-    }
-
-    fn connect_impl(
-        conf: &str,
-        conn_events: conn_events::ConnectionEventSource,
-        rejections: rejection_events::RejectionEventSource,
-        token_provider: Option<crate::token_provider::TokenProvider>,
-    ) -> Result<Self> {
-        let parsed = conf::parse(conf)?;
-        // The public ingestion pool is always store-and-forward: in-memory
-        // queues when no `sf_dir`, disk-backed pool-minted slots when set.
-        let sf_disk = parsed.sf_disk;
-        let pool_cfg = parsed.pool;
-
-        let mut builder = SenderBuilder::from_conf(conf)?;
-        // Tolerated, not fatal: see `ReaderConfigSource`. The sender parser has
-        // already accepted this string, so a query-side rejection here is a
-        // value the ingest path passes through and never reads.
-        #[cfg(feature = "_egress")]
-        let mut reader_config = match ReaderConfig::from_conf(conf) {
-            Ok(cfg) => Some(cfg),
-            Err(e) => {
-                log::warn!(
-                    "Ignoring the query-side configuration for this connection: {e}. \
-                     Ingestion is unaffected, and this is reported again if a reader \
-                     or query is requested."
-                );
-                None
-            }
+        let health = if is_discovery {
+            None
+        } else {
+            Some(Mutex::new(QwpWsHostHealthTracker::new(
+                connector.endpoint_count(),
+            )))
         };
-        if let Some(provider) = token_provider {
-            // Preserve one isolated-acquisition identity while sharing this
-            // provider across the pool's sender and reader factories. Reboxing
-            // `provide()` in each factory used to create an independent cell
-            // per attachment and defeated the global worker bound.
-            builder = builder.qwp_ws_token_provider_object(provider.clone())?;
-            #[cfg(feature = "_egress")]
-            if let Some(cfg) = reader_config.take() {
-                reader_config = Some(cfg.token_provider_object(provider)?);
-            }
-        }
-        #[cfg(feature = "_egress")]
-        let reader_config = match reader_config {
-            Some(cfg) => ReaderConfigSource::Ready(Box::new(cfg)),
-            None => ReaderConfigSource::Deferred(conf.to_string()),
-        };
-        if pool_cfg.lazy_connect {
-            // Java's lazy_connect injects an async initial connect into the
-            // ingest config once; every pooled sender then inherits it.
-            builder.force_async_initial_connect();
-        }
-        let buffer_max_name_len = builder.configured_max_name_len();
-        let connector = builder.build_qwp_ws_connector()?;
-        let health = QwpWsHostHealthTracker::new(connector.endpoint_count());
         let slot_base_id = connector.sender_id().to_owned();
-        let managed_slot_exclusion = if sf_disk {
+        let managed_slot_exclusion = if sf_disk && !is_discovery {
             Some(managed_slot_exclusion(
                 &slot_base_id,
                 pool_cfg.sender_pool_max,
@@ -968,12 +1128,9 @@ impl QuestDb {
         } else {
             None
         };
-        // Snapshot managed recovery before any sender is built. In-range
-        // entries are retained locally for connect-time pre-open; out-of-range
-        // entries live on DbInner and are reused by prewarm and later growth.
-        // This matches Java SenderPool's cached out-of-range worklist and keeps
-        // the borrow path free of top-level sf_dir scans.
-        let recovery_scan = if sf_disk {
+        // Snapshot managed recovery before any sender is built (skipped in
+        // Feature 001 discovery mode, where write senders are disabled).
+        let recovery_scan = if sf_disk && !is_discovery {
             connector
                 .sf_dir()
                 .map(|sf_dir| {
@@ -995,9 +1152,10 @@ impl QuestDb {
         let inner = Arc::new(DbInner {
             #[cfg(feature = "_egress")]
             reader_config,
+            discovery_hub,
             connector,
             buffer_max_name_len,
-            health: Mutex::new(health),
+            health,
             sender_pool_min: pool_cfg.sender_pool_min,
             sender_pool_max: pool_cfg.sender_pool_max,
             #[cfg(feature = "_egress")]
@@ -1010,7 +1168,7 @@ impl QuestDb {
             managed_slot_exclusion,
             out_of_range_recovery_candidates,
             idle_timeout: pool_cfg.idle_timeout,
-            state: Mutex::new(if sf_disk {
+            state: Mutex::new(if sf_disk && !is_discovery {
                 PoolState::with_disk_slots(pool_cfg.sender_pool_max)
             } else {
                 PoolState {
@@ -1026,6 +1184,8 @@ impl QuestDb {
             direct_cv: Condvar::new(),
             #[cfg(feature = "_egress")]
             reader_cv: Condvar::new(),
+            #[cfg(all(test, feature = "_egress"))]
+            reader_waiter_cv: Condvar::new(),
             rejections: Arc::new(rejections),
             shutdown: AtomicBool::new(false),
             conn_events: Arc::new(conn_events),
@@ -1034,6 +1194,9 @@ impl QuestDb {
         let reaper = match pool_cfg.pool_reap {
             PoolReap::Auto => Some(spawn_reaper(Arc::clone(&inner)).map_err(|err| {
                 inner.shutdown.store(true, Ordering::SeqCst);
+                if let Some(hub) = inner.discovery_hub.as_ref() {
+                    hub.close(HUB_CLOSE_JOIN_TIMEOUT);
+                }
                 crate::Error::new(
                     crate::ErrorCode::SocketError,
                     format!("Failed to spawn pool reaper thread: {err}"),
@@ -1044,20 +1207,16 @@ impl QuestDb {
 
         let db = Self { inner, reaper };
         // Prewarm BEFORE recovery pre-open, matching the Java client's order.
-        // Prewarm adopts each dirty in-range slot through its deterministic
-        // managed id and enrolls the snapshotted out-of-range candidates, so
-        // its foreground connect genuinely probes the server; recovery must
-        // not run first or its background-connecting (forced-async) senders
-        // would sit in the free list and satisfy the warm minimum without any
-        // connect, silently voiding the eager fail-fast contract whenever a
-        // previous run left queued data behind. On error the drop of `db`
-        // closes whatever was opened.
+        // On error the drop of `db` closes whatever was opened and tears down
+        // any shared discovery hub cleanly.
         if !pool_cfg.lazy_connect {
             prewarm_min_connections(&db)?;
         }
         // Recovery pre-open then re-adopts any dirty slots prewarm did not
-        // claim; their initial connect and replay run in the background.
-        preopen_recovery_senders(&db.inner, &in_range_recovery_candidates);
+        // claim (skipped in Feature 001 discovery mode).
+        if !is_discovery {
+            preopen_recovery_senders(&db.inner, &in_range_recovery_candidates);
+        }
         Ok(db)
     }
 
@@ -1243,6 +1402,9 @@ impl QuestDb {
     }
 
     fn pick_replacement_sender(&self) -> Result<PooledSender<DirectSenderCore>> {
+        if self.inner.connector.is_discovery() {
+            return Err(crate::discovery::config::discovery_write_not_supported_error());
+        }
         if self.inner.shutdown.load(Ordering::SeqCst) {
             return Err(error::fmt!(
                 InvalidApiCall,
@@ -1275,8 +1437,12 @@ impl QuestDb {
     ///
     /// Closes free-list entries that have been idle longer than
     /// `idle_timeout_ms`, never shrinking the sender pools below
-    /// `sender_pool_min` or the reader pool below `query_pool_min`. Returns
-    /// the number of connections closed.
+    /// `sender_pool_min` or (in static `addr=` mode) the reader pool below
+    /// `query_pool_min`. In coordinator discovery mode (`wss::discovery=...`),
+    /// parked readers whose connected server is draining, invalid, or on a
+    /// Raft-forked hub are evicted immediately even below `query_pool_min` and
+    /// before `idle_timeout_ms` elapses (without thrashing parked readers on a
+    /// sole non-ready server). Returns the number of connections closed.
     ///
     /// Under the default `pool_reap=auto`, a background thread invokes this
     /// logic periodically and this call is harmless. Under
@@ -1481,6 +1647,17 @@ impl QuestDb {
     #[cfg(feature = "_egress")]
     fn pick_reader(&self) -> crate::error::Result<Reader> {
         use crate::{Error, ErrorCode};
+        if self.inner.shutdown.load(Ordering::SeqCst) {
+            return Err(Error::new(
+                ErrorCode::InvalidApiCall,
+                "QuestDb pool is closed; cannot borrow reader",
+            ));
+        }
+        if let Some(hub) = self.inner.discovery_hub.as_ref()
+            && let Some(fork) = hub.latched_fork()
+        {
+            return Err(fork);
+        }
         let slot = {
             let mut state = lock_reader_state(&self.inner.reader_state);
             let mut acquire_deadline = None;
@@ -1494,6 +1671,18 @@ impl QuestDb {
                 if let Some(entry) = state.free.pop() {
                     state.in_use += 1;
                     drop(state);
+                    let popped_slot = ReaderInUseSlot {
+                        inner: &self.inner,
+                        connecting: false,
+                        armed: true,
+                    };
+                    if let Some(hub) = self.inner.discovery_hub.as_ref()
+                        && let Some(fork) = hub.latched_fork()
+                    {
+                        drop(entry.reader);
+                        return Err(fork);
+                    }
+                    popped_slot.commit();
                     return Ok(entry.reader);
                 }
                 if state.total() < self.inner.query_pool_max {
@@ -1502,38 +1691,74 @@ impl QuestDb {
                 if let Some(wait_for) =
                     remaining_wait(&mut acquire_deadline, self.inner.acquire_timeout)
                 {
+                    #[cfg(test)]
+                    {
+                        state.parked_waiters += 1;
+                        self.inner.reader_waiter_cv.notify_all();
+                    }
                     let (next_state, _) = match self.inner.reader_cv.wait_timeout(state, wait_for) {
                         Ok((guard, result)) => (guard, result),
                         Err(poisoned) => poisoned.into_inner(),
                     };
                     state = next_state;
+                    #[cfg(test)]
+                    {
+                        state.parked_waiters = state.parked_waiters.saturating_sub(1);
+                    }
                     continue;
+                }
+                let in_use = state.in_use;
+                let connecting = state.connecting;
+                drop(state);
+                if let Some(hub) = self.inner.discovery_hub.as_ref()
+                    && let Some(fork) = hub.latched_fork()
+                {
+                    return Err(fork);
                 }
                 return Err(Error::new(
                     ErrorCode::InvalidApiCall,
                     format!(
-                        "Reader pool exhausted: {} readers are currently borrowed at \
-                         the `query_pool_max` cap of {} after waiting \
+                        "Reader pool exhausted: {} readers are currently in use \
+                         ({} connecting) at the `query_pool_max` cap of {} after waiting \
                          acquire_timeout_ms={}. Release a reader, or raise \
                          `query_pool_max` / `acquire_timeout_ms`.",
-                        state.in_use,
+                        in_use,
+                        connecting,
                         self.inner.query_pool_max,
                         self.inner.acquire_timeout.as_millis()
                     ),
                 ));
             }
             state.in_use += 1;
+            state.connecting += 1;
             ReaderInUseSlot {
                 inner: &self.inner,
+                connecting: true,
                 armed: true,
             }
         };
-        let reader = match &self.inner.reader_config {
-            ReaderConfigSource::Ready(cfg) => Reader::from_config(cfg)?,
+        let reader = match (&self.inner.reader_config, &self.inner.discovery_hub) {
+            (ReaderConfigSource::Ready(cfg), Some(hub)) => {
+                Reader::from_config_with_hub(cfg.get(), Arc::clone(hub))?
+            }
+            (ReaderConfigSource::Ready(cfg), None) => Reader::from_config(cfg.get())?,
             // Reproduce the parse failure the pool tolerated at connect time,
             // at the point a caller actually needs the query side.
-            ReaderConfigSource::Deferred(conf) => Reader::from_conf(conf)?,
+            (ReaderConfigSource::Deferred(conf), _) => Reader::from_conf(conf)?,
         };
+        if self.inner.shutdown.load(Ordering::SeqCst) {
+            drop(reader);
+            return Err(Error::new(
+                ErrorCode::InvalidApiCall,
+                "QuestDb pool is closed; cannot borrow reader",
+            ));
+        }
+        if let Some(hub) = self.inner.discovery_hub.as_ref()
+            && let Some(fork) = hub.latched_fork()
+        {
+            drop(reader);
+            return Err(fork);
+        }
         slot.commit();
         Ok(reader)
     }
@@ -1600,6 +1825,14 @@ impl Drop for QuestDb {
         // Returning from pool close is therefore a callback/user_data fence.
         self.inner.conn_events.close();
         self.inner.rejections.close();
+        // Stage 1 discovery teardown: atomically mark hub shut down, abort
+        // in-flight lookups and subscriber dials in < 50 ms, notify fan-out
+        // subscribers outside hub locks, and join the single watch stream
+        // within <= 1,000 ms. Stage 2 lets outliving handles finish already-open
+        // sockets while any later lookup or watch returns Cancelled.
+        if let Some(hub) = self.inner.discovery_hub.as_ref() {
+            hub.close(HUB_CLOSE_JOIN_TIMEOUT);
+        }
     }
 }
 
@@ -2488,7 +2721,13 @@ impl OwnedDirectColumnSender {
     /// not just what a config string encodes), owning its own connection
     /// with no pool. The builder is only borrowed.
     pub fn from_builder(builder: &SenderBuilder) -> Result<Self> {
+        if builder.is_discovery() {
+            return Err(crate::discovery::config::discovery_write_not_supported_error());
+        }
         let connector = builder.build_qwp_ws_connector()?;
+        if connector.is_discovery() {
+            return Err(crate::discovery::config::discovery_write_not_supported_error());
+        }
         let health = Mutex::new(QwpWsHostHealthTracker::new(connector.endpoint_count()));
         let raw = connector.connect_round_pooled(&health, None)?;
         let conn = ColumnConn::from_round_stream(raw)?;
@@ -2733,14 +2972,21 @@ impl ReaderPoolHandle {
     /// so it leaks — but the pool's borrow accounting must still drop
     /// the slot or a `query_pool_max` slot is permanently burned.
     pub fn release_leaked_slot(&self) {
-        let mut state = lock_reader_state(&self.inner.reader_state);
-        state.in_use = state.in_use.saturating_sub(1);
+        {
+            let mut state = lock_reader_state(&self.inner.reader_state);
+            state.in_use = state.in_use.saturating_sub(1);
+        }
+        self.inner.reader_cv.notify_all();
     }
 }
 
 #[cfg(feature = "_egress")]
 fn return_reader_to_pool(inner: &Arc<DbInner>, reader: Reader, must_close: bool) {
-    let must_close = must_close || reader.transport_torn_down();
+    let hub_forked = inner
+        .discovery_hub
+        .as_ref()
+        .is_some_and(|hub| hub.latched_fork().is_some());
+    let must_close = must_close || reader.transport_torn_down() || hub_forked;
     let mut state = lock_reader_state(&inner.reader_state);
     state.in_use = state.in_use.saturating_sub(1);
     if !must_close && !inner.shutdown.load(Ordering::SeqCst) {
@@ -2881,6 +3127,9 @@ fn pick_sender_inner<S: PoolableSender>(
 }
 
 fn pick_sfa_sender(inner: &Arc<DbInner>) -> Result<PooledSender<PooledSenderCore>> {
+    if inner.connector.is_discovery() {
+        return Err(crate::discovery::config::discovery_write_not_supported_error());
+    }
     let mut picked = pick_sender_inner(inner, &inner.state, &inner.cv, true, |slot_index| {
         connect_sfa_pool(inner, slot_index)
     })?;
@@ -2889,6 +3138,9 @@ fn pick_sfa_sender(inner: &Arc<DbInner>) -> Result<PooledSender<PooledSenderCore
 }
 
 fn pick_direct_sender(inner: &Arc<DbInner>) -> Result<PooledSender<DirectSenderCore>> {
+    if inner.connector.is_discovery() {
+        return Err(crate::discovery::config::discovery_write_not_supported_error());
+    }
     pick_sender_inner(
         inner,
         &inner.direct_state,
@@ -3085,9 +3337,12 @@ fn sleep_until_deadline(sleep_for: Duration, deadline: Option<Instant>) {
 /// `inner.health` (via [`record_sender_transport_failure`]) are not stalled
 /// behind one slow / black-holed connect.
 fn connect_conn_pool(inner: &Arc<DbInner>) -> Result<ColumnConn> {
+    let Some(health) = inner.health.as_ref() else {
+        return Err(crate::discovery::config::discovery_write_not_supported_error());
+    };
     let raw: RawQwpWsRoundStream = inner
         .connector
-        .connect_round_pooled(&inner.health, Some(inner.conn_events.as_ref()))?;
+        .connect_round_pooled(health, Some(inner.conn_events.as_ref()))?;
     ColumnConn::from_round_stream(raw)
 }
 
@@ -3296,14 +3551,26 @@ fn finish_replaced_sender(inner: &Arc<DbInner>, sender: DirectSenderCore) {
 fn record_sender_transport_failure(inner: &Arc<DbInner>, sender: &DirectSenderCore) {
     if sender.transport_dead() {
         let idx = sender.endpoint_idx();
-        lock_health(&inner.health)
-            .record_mid_stream_failure(idx, Some(ReconnectReason::RetryableFailure));
+        if let Some(health) = inner.health.as_ref() {
+            lock_health(health)
+                .record_mid_stream_failure(idx, Some(ReconnectReason::RetryableFailure));
+        }
         if let Some(endpoint) = inner.connector.endpoint(idx) {
             inner
                 .conn_events
                 .disconnected(&endpoint.host, &endpoint.port);
         }
     }
+}
+
+#[cfg(not(feature = "_egress"))]
+fn extract_discovery_roots_password(conf: &str) -> Result<Option<zeroize::Zeroizing<String>>> {
+    let parsed = questdb_confstr::parse_conf_str(conf)
+        .map_err(|e| crate::discovery::config::redact_conf_parse_error(true, e))?;
+    Ok(parsed
+        .params()
+        .get("tls_roots_password")
+        .map(|pwd| zeroize::Zeroizing::new(pwd.clone())))
 }
 
 fn spawn_reaper(inner: Arc<DbInner>) -> std::io::Result<JoinHandle<()>> {
@@ -3479,12 +3746,28 @@ fn reap_idle_direct_senders(inner: &DbInner) -> usize {
 
 #[cfg(feature = "_egress")]
 fn reap_idle_readers(inner: &DbInner) -> usize {
-    // `query_pool_min` readers are pre-opened at connect by default
-    // (none under lazy_connect, where the pool fills on first borrow);
-    // either way `query_pool_min` is the reaper's floor here.
+    // In discovery mode, evict parked readers whose connected server is
+    // draining or invalid (or whose hub has latched a Raft fork) regardless of
+    // `idle_timeout` and `query_pool_min`, while never thrashing a sole
+    // non-ready server (`is_draining_or_invalid_for_reap` reuses the exact
+    // lazy validity predicate).
     let to_drop: Vec<Reader> = {
         let mut state = lock_reader_state(&inner.reader_state);
         let mut to_drop = Vec::new();
+        if inner.discovery_hub.is_some() {
+            let mut i = 0;
+            while i < state.free.len() {
+                if state.free[i].reader.is_draining_or_invalid_for_reap() {
+                    let entry = state.free.remove(i);
+                    to_drop.push(entry.reader);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        // `query_pool_min` readers are pre-opened at connect by default
+        // (none under lazy_connect, where the pool fills on first borrow);
+        // either way `query_pool_min` is the reaper's floor here.
         let now = Instant::now();
         let mut i = 0;
         while i < state.free.len() {
@@ -3641,5 +3924,248 @@ mod tests {
                 .check_ack_level(level)
                 .unwrap_or_else(|e| panic!("{tiers:?} refuses its own default: {}", e.msg()));
         }
+    }
+
+    fn test_ca_path() -> std::path::PathBuf {
+        let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        p.pop();
+        p.push("tls_certs");
+        p.push("server_rootCA.pem");
+        p
+    }
+
+    fn unused_loopback_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn discovery_pool_rejects_default_sender_pool_min_and_guards_writes() {
+        let ca = test_ca_path();
+        let port = unused_loopback_port();
+        // Omitted sender_pool_min defaults to 1 and fails closed in Feature 001.
+        let err = crate::QuestDb::connect(&format!(
+            "wss::discovery=127.0.0.1:{port};tls_roots={};",
+            ca.display()
+        ))
+        .unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::ConfigError);
+        assert!(err.msg().contains("sender_pool_min=0"), "{}", err.msg());
+
+        // Explicit sender_pool_min=0 with lazy_connect=true opens with health=None
+        // and rejects write borrows with ConfigError.
+        let db = crate::QuestDb::connect(&format!(
+            "wss::discovery=127.0.0.1:{port};tls_roots={};sender_pool_min=0;lazy_connect=true;pool_reap=manual;",
+            ca.display()
+        ))
+        .expect("discovery pool with sender_pool_min=0 and lazy_connect=true");
+        assert!(db.inner.health.is_none());
+        assert!(db.inner.discovery_hub.is_some());
+
+        let err = db.borrow_sender().unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::ConfigError);
+        let err = db.borrow_direct_column_sender().unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::ConfigError);
+        db.close();
+    }
+
+    #[test]
+    fn discovery_pool_validates_connector_before_spawning_watch_or_dispatchers() {
+        let ca = test_ca_path();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let handlers = super::ConnectHandlers {
+            connection_listener: Some(std::sync::Arc::new(|_| {})),
+            error_handler: Some(crate::ingress::QwpWsErrorHandler::new(|_| {})),
+            ..super::ConnectHandlers::default()
+        };
+        let conf = format!(
+            "wss::discovery=127.0.0.1:{port};tls_roots={};sender_pool_min=0;lazy_connect=true;\
+             init_buf_size=2048;max_buf_size=1024;",
+            ca.display()
+        );
+        let t0 = std::time::Instant::now();
+        let err = crate::QuestDb::connect_with_handlers(&conf, handlers).unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::ConfigError);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(150),
+            "invalid config should fail synchronously without waiting on hub watch drop"
+        );
+        assert!(
+            matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "invalid config must not dial the discovery coordinator"
+        );
+    }
+
+    #[test]
+    fn discovery_pool_bypasses_sf_dir_recovery_and_slot_exclusion() {
+        let ca = test_ca_path();
+        let temp = TempDir::new().unwrap();
+        dirty_slot(temp.path(), "default-ingest-0");
+        dirty_slot(temp.path(), "default-ingest-1");
+        dirty_slot(temp.path(), "default-ingest-2");
+
+        let port = unused_loopback_port();
+        let db = crate::QuestDb::connect(&format!(
+            "wss::discovery=127.0.0.1:{port};tls_roots={};sf_dir={};\
+             sender_pool_min=0;sender_pool_max=2;lazy_connect=true;pool_reap=manual;",
+            ca.display(),
+            temp.path().display(),
+        ))
+        .expect("discovery pool with sf_dir and sender_pool_min=0");
+
+        assert!(db.inner.managed_slot_exclusion.is_none());
+        assert!(db.inner.out_of_range_recovery_candidates.is_empty());
+        {
+            let mut state = super::lock_state(&db.inner.state);
+            assert!(state.free.is_empty());
+            assert!(
+                !state.reserve_slot_index(0),
+                "disk slot reservations must remain disabled in discovery mode"
+            );
+        }
+        db.close();
+    }
+
+    #[cfg(feature = "_egress")]
+    #[test]
+    fn zeroizing_reader_config_retains_config_for_drop_zeroization_on_attach_error() {
+        struct DummyProvider;
+        impl crate::token_provider::BearerTokenProvider for DummyProvider {
+            fn token(&self) -> crate::Result<String> {
+                Ok("fresh-tok".to_string())
+            }
+        }
+
+        let ca = test_ca_path();
+        let port = unused_loopback_port();
+        let conf = format!(
+            "wss::discovery=127.0.0.1:{port};tls_roots={};discovery_tls_roots={};\
+             tls_roots_password=TOPSECRET;auth=Bearer STATIC_TOK;sender_pool_min=0;",
+            ca.display(),
+            ca.display()
+        );
+        let mut zcfg = super::ZeroizingReaderConfig::new(
+            crate::egress::ReaderConfig::from_conf(&conf).expect("parse reader config"),
+        );
+        let provider = crate::token_provider::TokenProvider::new(DummyProvider);
+        let err = zcfg.try_attach_token_provider(provider).unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::ConfigError);
+        assert!(
+            err.msg()
+                .contains(crate::token_provider::PROVIDER_CONFLICTS_WITH_STATIC_AUTH),
+            "{}",
+            err.msg()
+        );
+        // The underlying ReaderConfig remained owned in place so Drop runs `zeroize_secrets()`.
+        assert_eq!(zcfg.get().tls_roots_password.as_deref(), Some("TOPSECRET"));
+        drop(zcfg);
+    }
+
+    #[cfg(feature = "_egress")]
+    #[test]
+    fn discovery_pool_validates_query_side_config_eagerly() {
+        let ca = test_ca_path();
+        let port = unused_loopback_port();
+        for bad in [
+            "compression=none",
+            "max_version=2",
+            "connect_timeout=0",
+            "zone_policy=strict",
+        ] {
+            let conf = format!(
+                "wss::discovery=127.0.0.1:{port};tls_roots={};sender_pool_min=0;lazy_connect=true;{bad};",
+                ca.display()
+            );
+            let err = crate::QuestDb::connect(&conf).unwrap_err();
+            assert_eq!(err.code(), crate::ErrorCode::ConfigError, "{bad}");
+        }
+    }
+
+    #[cfg(feature = "ffi-support")]
+    #[test]
+    fn owned_direct_column_sender_rejects_discovery_config() {
+        let ca = test_ca_path();
+        let port = unused_loopback_port();
+        let conf = format!(
+            "wss::discovery=127.0.0.1:{port};tls_roots={};",
+            ca.display()
+        );
+        let err = match super::OwnedDirectColumnSender::from_conf(&conf) {
+            Ok(_) => panic!("discovery direct sender from_conf must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), crate::ErrorCode::ConfigError);
+
+        let builder = crate::ingress::SenderBuilder::from_conf(&conf).expect("builder");
+        let err = match super::OwnedDirectColumnSender::from_builder(&builder) {
+            Ok(_) => panic!("discovery direct sender from_builder must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), crate::ErrorCode::ConfigError);
+    }
+
+    #[cfg(all(feature = "_egress", feature = "ffi-support"))]
+    #[test]
+    fn release_leaked_slot_wakes_blocked_reader_borrower() {
+        let ca = test_ca_path();
+        let port = unused_loopback_port();
+        let db = std::sync::Arc::new(
+            crate::QuestDb::connect(&format!(
+                "wss::discovery=127.0.0.1:{port};tls_roots={};sender_pool_min=0;\
+                 query_pool_max=1;acquire_timeout_ms=5000;lazy_connect=true;pool_reap=manual;",
+                ca.display()
+            ))
+            .expect("discovery pool"),
+        );
+        let handle = db.reader_pool_handle();
+
+        // Simulate 1 borrowed reader holding the sole slot at cap.
+        {
+            let mut st = super::lock_reader_state(&db.inner.reader_state);
+            st.in_use = 1;
+        }
+
+        let db_waiter = std::sync::Arc::clone(&db);
+        let waiter = std::thread::spawn(move || {
+            // Will park on reader_cv until release_leaked_slot() notifies,
+            // then observe shutdown (InvalidApiCall) in well under 5 s.
+            let t0 = std::time::Instant::now();
+            let err = db_waiter.borrow_reader().unwrap_err();
+            (err.code(), t0.elapsed())
+        });
+
+        // Wait deterministically until the borrower is parked on `reader_cv.wait_timeout`.
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut st = super::lock_reader_state(&db.inner.reader_state);
+            while st.parked_waiters == 0 {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "borrower did not park on reader_cv within 3 s"
+                );
+                let (next, _) = db
+                    .inner
+                    .reader_waiter_cv
+                    .wait_timeout(st, rem)
+                    .unwrap_or_else(|p| p.into_inner());
+                st = next;
+            }
+        }
+        // Mark shutdown before releasing so waiter exits deterministically without dialing.
+        db.inner
+            .shutdown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        handle.release_leaked_slot();
+
+        let (code, elapsed) = waiter.join().unwrap();
+        assert_eq!(code, crate::ErrorCode::InvalidApiCall);
+        assert!(
+            elapsed < std::time::Duration::from_millis(2_000),
+            "release_leaked_slot did not wake blocked borrower promptly: {elapsed:?}"
+        );
     }
 }

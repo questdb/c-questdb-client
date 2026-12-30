@@ -102,6 +102,8 @@ pub(crate) struct ParsedConf {
     /// `sf_dir` was set: store-and-forward senders use disk-backed,
     /// pool-minted slot directories. When false they use in-memory queues.
     pub(crate) sf_disk: bool,
+    /// `discovery=...` mode was detected and passed structural pre-checks.
+    pub(crate) is_discovery: bool,
 }
 
 /// Validate and extract pool-specific knobs from a QuestDb pool connect
@@ -109,10 +111,13 @@ pub(crate) struct ParsedConf {
 ///
 /// The conf string itself is **not** rewritten — the underlying
 /// `SenderBuilder` silently ignores the pool keys, so a single parse over the
-/// original conf is enough. This function only sanity-checks the schema,
-/// validates store-and-forward opt-in, and returns the [`PoolConfig`] the
-/// pool machinery needs.
+/// original conf is enough. This function pre-detects coordinator discovery
+/// (enforcing secret/path redaction and Feature 001 writer guards), checks the
+/// schema, validates store-and-forward opt-in, and returns the [`PoolConfig`]
+/// the pool machinery needs.
 pub(crate) fn parse(conf: &str) -> Result<ParsedConf> {
+    let is_discovery = crate::discovery::config::precheck_discovery_conf_str(conf)?;
+
     let Some((service, params)) = conf.split_once("::") else {
         return Err(error::fmt!(
             ConfigError,
@@ -134,7 +139,7 @@ pub(crate) fn parse(conf: &str) -> Result<ParsedConf> {
     let mut query_pool_min_specified = false;
     let mut initial_connect_retry: Option<String> = None;
 
-    walk_params(params, |key, value| {
+    walk_params(params, is_discovery, |key, value| {
         // `sf_dir` selects disk-backed store-and-forward slots;
         // all other `sf_*` / `sender_id` keys are passthrough to the
         // `SenderBuilder`, tuning the in-memory or disk queue — the same as the
@@ -146,9 +151,24 @@ pub(crate) fn parse(conf: &str) -> Result<ParsedConf> {
             "request_durable_ack" => {
                 // Syntactic check; the SenderBuilder parses the same value
                 // again for ColumnConn.
-                crate::ingress::DurableAckTiers::parse_conf(value)?;
+                if let Err(err) = crate::ingress::DurableAckTiers::parse_conf(value) {
+                    if is_discovery {
+                        return Err(error::fmt!(
+                            ConfigError,
+                            "Invalid value for \"request_durable_ack\" \
+                             (expected 'off', 'on', 'local', 'replicated', or 'local,replicated')"
+                        ));
+                    }
+                    return Err(err);
+                }
             }
             "qwp_ws_progress" if value != "background" => {
+                if is_discovery {
+                    return Err(error::fmt!(
+                        ConfigError,
+                        "The QuestDb pool requires \"qwp_ws_progress=background\""
+                    ));
+                }
                 return Err(error::fmt!(
                     ConfigError,
                     "The QuestDb pool requires \"qwp_ws_progress=background\" (got {:?})",
@@ -156,10 +176,10 @@ pub(crate) fn parse(conf: &str) -> Result<ParsedConf> {
                 ));
             }
             "sender_pool_min" => {
-                pool.sender_pool_min = parse_pool_usize(key, value)?;
+                pool.sender_pool_min = parse_pool_usize(key, value, is_discovery)?;
             }
             "sender_pool_max" => {
-                let value = parse_pool_usize(key, value)?;
+                let value = parse_pool_usize(key, value, is_discovery)?;
                 if value == 0 {
                     return Err(error::fmt!(
                         ConfigError,
@@ -169,11 +189,11 @@ pub(crate) fn parse(conf: &str) -> Result<ParsedConf> {
                 pool.sender_pool_max = value;
             }
             "query_pool_min" => {
-                pool.query_pool_min = parse_pool_usize(key, value)?;
+                pool.query_pool_min = parse_pool_usize(key, value, is_discovery)?;
                 query_pool_min_specified = true;
             }
             "query_pool_max" => {
-                let value = parse_pool_usize(key, value)?;
+                let value = parse_pool_usize(key, value, is_discovery)?;
                 if value == 0 {
                     return Err(error::fmt!(
                         ConfigError,
@@ -183,16 +203,23 @@ pub(crate) fn parse(conf: &str) -> Result<ParsedConf> {
                 pool.query_pool_max = value;
             }
             "acquire_timeout_ms" => {
-                pool.acquire_timeout = parse_pool_timeout_ms("acquire_timeout_ms", value)?;
+                pool.acquire_timeout =
+                    parse_pool_timeout_ms("acquire_timeout_ms", value, is_discovery)?;
             }
             "idle_timeout_ms" => {
-                pool.idle_timeout = parse_pool_timeout_ms("idle_timeout_ms", value)?;
+                pool.idle_timeout = parse_pool_timeout_ms("idle_timeout_ms", value, is_discovery)?;
             }
             "pool_reap" => {
                 pool.pool_reap = match value {
                     "auto" => PoolReap::Auto,
                     "manual" => PoolReap::Manual,
                     other => {
+                        if is_discovery {
+                            return Err(error::fmt!(
+                                ConfigError,
+                                "Invalid value for \"pool_reap\" (expected 'auto' or 'manual')"
+                            ));
+                        }
                         return Err(error::fmt!(
                             ConfigError,
                             "Invalid value for \"pool_reap\" (expected 'auto' or 'manual'): {:?}",
@@ -209,6 +236,12 @@ pub(crate) fn parse(conf: &str) -> Result<ParsedConf> {
                     "on" | "true" => true,
                     "off" | "false" => false,
                     other => {
+                        if is_discovery {
+                            return Err(error::fmt!(
+                                ConfigError,
+                                "Invalid value for \"lazy_connect\" (expected 'true' or 'false')"
+                            ));
+                        }
                         return Err(error::fmt!(
                             ConfigError,
                             "Invalid value for \"lazy_connect\" (expected \
@@ -233,6 +266,9 @@ pub(crate) fn parse(conf: &str) -> Result<ParsedConf> {
                 ));
             }
             other if other.starts_with("pool_") => {
+                if is_discovery {
+                    return Err(error::fmt!(ConfigError, "Unknown pool config key"));
+                }
                 return Err(error::fmt!(
                     ConfigError,
                     "Unknown pool config key {:?}",
@@ -300,10 +336,14 @@ pub(crate) fn parse(conf: &str) -> Result<ParsedConf> {
             pool.query_pool_max
         ));
     }
+    if is_discovery && pool.sender_pool_min > 0 {
+        return Err(crate::discovery::config::discovery_write_not_supported_error());
+    }
 
     Ok(ParsedConf {
         pool,
         sf_disk: sf_dir_specified,
+        is_discovery,
     })
 }
 
@@ -311,14 +351,22 @@ fn is_qwp_ws_schema(service: &str) -> bool {
     service.eq_ignore_ascii_case("ws") || service.eq_ignore_ascii_case("wss")
 }
 
-fn parse_pool_timeout_ms(key: &str, value: &str) -> Result<Duration> {
+fn parse_pool_timeout_ms(key: &str, value: &str, redact: bool) -> Result<Duration> {
     let millis: u64 = value.parse().map_err(|_| {
-        error::fmt!(
-            ConfigError,
-            "Invalid value for {:?} (expected an unsigned integer): {:?}",
-            key,
-            value
-        )
+        if redact {
+            error::fmt!(
+                ConfigError,
+                "Invalid value for {:?} (expected an unsigned integer)",
+                key
+            )
+        } else {
+            error::fmt!(
+                ConfigError,
+                "Invalid value for {:?} (expected an unsigned integer): {:?}",
+                key,
+                value
+            )
+        }
     })?;
     if millis > MAX_POOL_TIMEOUT_MS {
         return Err(error::fmt!(
@@ -332,14 +380,22 @@ fn parse_pool_timeout_ms(key: &str, value: &str) -> Result<Duration> {
     Ok(Duration::from_millis(millis))
 }
 
-fn parse_pool_usize(key: &str, value: &str) -> Result<usize> {
+fn parse_pool_usize(key: &str, value: &str, redact: bool) -> Result<usize> {
     let parsed: usize = value.parse().map_err(|_| {
-        error::fmt!(
-            ConfigError,
-            "Invalid value for {:?} (expected an unsigned integer): {:?}",
-            key,
-            value
-        )
+        if redact {
+            error::fmt!(
+                ConfigError,
+                "Invalid value for {:?} (expected an unsigned integer)",
+                key
+            )
+        } else {
+            error::fmt!(
+                ConfigError,
+                "Invalid value for {:?} (expected an unsigned integer): {:?}",
+                key,
+                value
+            )
+        }
     })?;
     if parsed > MAX_POOL_SIZE {
         return Err(error::fmt!(
@@ -358,13 +414,19 @@ fn parse_pool_usize(key: &str, value: &str) -> Result<usize> {
 ///
 /// Mirrors the value-parsing rules of [`crate::ingress::scan_qwp_ws_addr_params`]:
 /// a doubled `;;` is treated as a literal semicolon inside a value.
-fn walk_params<F>(params: &str, mut visit: F) -> Result<()>
+fn walk_params<F>(params: &str, is_discovery: bool, mut visit: F) -> Result<()>
 where
     F: FnMut(&str, &str) -> Result<()>,
 {
     let mut pos = 0usize;
     while pos < params.len() {
         let Some(eq_rel) = params[pos..].find('=') else {
+            if is_discovery {
+                return Err(error::fmt!(
+                    ConfigError,
+                    "invalid discovery connect string syntax: parameter missing '=' (details redacted)"
+                ));
+            }
             return Err(error::fmt!(
                 ConfigError,
                 "Invalid QuestDb pool config: parameter without '=' at position {}",
@@ -374,11 +436,12 @@ where
         let key = &params[pos..pos + eq_rel];
         pos = pos + eq_rel + 1;
 
-        let mut value = String::new();
+        let mut value = zeroize::Zeroizing::new(String::new());
         while pos < params.len() {
             let rest = &params[pos..];
-            let mut chars = rest.char_indices();
-            let (_, ch) = chars.next().expect("pos is within params");
+            let Some((_, ch)) = rest.char_indices().next() else {
+                break;
+            };
             if ch == ';' {
                 let next_pos = pos + ch.len_utf8();
                 if params[next_pos..].starts_with(';') {
@@ -591,6 +654,74 @@ mod tests {
         // `;;` inside a value should be parsed as a literal `;`, not as a
         // record separator. Our walker mirrors `scan_qwp_ws_addr_params` so a
         // value containing `;;` does not bleed into the next key.
-        let _ = parse_ok("ws::addr=localhost:9000;password=a;;b;sender_pool_min=2;");
+        let p = parse_ok("ws::addr=localhost:9000;password=a;;b;sender_pool_min=2;");
+        assert!(!p.is_discovery);
+    }
+
+    #[test]
+    fn static_password_containing_discovery_is_not_misclassified() {
+        let p = parse_ok("ws::addr=localhost:9000;password=discovery=foo;");
+        assert!(!p.is_discovery);
+        assert_eq!(p.pool.sender_pool_min, DEFAULT_POOL_MIN);
+    }
+
+    #[test]
+    fn discovery_preserves_sender_pool_min_default_and_guards_writes() {
+        assert_eq!(PoolConfig::default().sender_pool_min, 1);
+
+        // Omitted sender_pool_min defaults to 1 and fails closed in Feature 001.
+        let err = parse_err("wss::discovery=coord1:9093;");
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+        assert!(err.msg().contains("sender_pool_min=0"), "{}", err.msg());
+
+        // Explicit sender_pool_min > 0 fails closed.
+        let err = parse_err("wss::discovery=coord1:9093;sender_pool_min=2;");
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+
+        // lazy_connect=true without explicit sender_pool_min=0 still defaults sender_pool_min=1.
+        let err = parse_err("wss::discovery=coord1:9093;lazy_connect=true;");
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+
+        // Explicit sender_pool_min=0 succeeds and retains query_pool_min=1 default.
+        let p = parse_ok("wss::discovery=coord1:9093;sender_pool_min=0;");
+        assert!(p.is_discovery);
+        assert_eq!(p.pool.sender_pool_min, 0);
+        assert_eq!(p.pool.query_pool_min, DEFAULT_POOL_MIN);
+        assert_eq!(p.pool.query_pool_max, DEFAULT_POOL_MAX);
+
+        // Plaintext ws::discovery=... fails closed.
+        let err = parse_err("ws::discovery=coord1:9093;sender_pool_min=0;");
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+    }
+
+    #[test]
+    fn discovery_pool_errors_redact_merged_secrets() {
+        let secret = "SUPER_SECRET_TOKEN_XYZ_98765";
+        let cases = [
+            format!(
+                "wss::discovery=coord1:9093;sender_pool_min=0;sender_pool_max=4token={secret};"
+            ),
+            format!(
+                "wss::discovery=coord1:9093;sender_pool_min=0;request_durable_ack=badtoken={secret};"
+            ),
+            format!(
+                "wss::discovery=coord1:9093;sender_pool_min=0;qwp_ws_progress=manualtoken={secret};"
+            ),
+            format!("wss::discovery=coord1:9093;sender_pool_min=0;pool_reap=badtoken={secret};"),
+            format!("wss::discovery=coord1:9093;sender_pool_min=0;lazy_connect=badtoken={secret};"),
+            format!(
+                "wss::discovery=coord1:9093;sender_pool_min=0;acquire_timeout_ms=50token={secret};"
+            ),
+            format!("wss::discovery=coord1:9093;sender_pool_min=0;pool_unknown_{secret}=1;"),
+        ];
+        for conf in cases {
+            let err = parse_err(&conf);
+            assert_eq!(err.code(), ErrorCode::ConfigError, "{conf}");
+            assert!(
+                !err.msg().contains(secret),
+                "secret leaked in error message: {}",
+                err.msg()
+            );
+        }
     }
 }
