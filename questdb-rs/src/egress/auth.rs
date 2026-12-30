@@ -28,6 +28,7 @@
 //! verbatim escape hatch — and rejects any combination as a config error.
 
 use base64ct::{Base64, Encoding};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Result, fmt};
 
@@ -37,7 +38,12 @@ use crate::error::{Result, fmt};
 /// server (which shares its user store with the Postgres wire protocol)
 /// validates from there. Modes are mutually exclusive — see
 /// [`AuthMode::from_parts`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` redacts credential fields as `"<redacted>"`. Call
+/// [`AuthMode::zeroize_secrets`] to scrub credential buffers before dropping
+/// (this type intentionally does not implement `Drop` to preserve questdb-rs
+/// 7.x destructuring compatibility).
+#[derive(Clone, PartialEq, Eq)]
 pub enum AuthMode {
     /// No `Authorization` header sent.
     None,
@@ -53,7 +59,45 @@ pub enum AuthMode {
     Verbatim { value: String },
 }
 
+impl std::fmt::Debug for AuthMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuthMode::None => f.write_str("None"),
+            AuthMode::Basic { .. } => f
+                .debug_struct("Basic")
+                .field("username", &"<redacted>")
+                .field("password", &"<redacted>")
+                .finish(),
+            AuthMode::Bearer { .. } => f
+                .debug_struct("Bearer")
+                .field("token", &"<redacted>")
+                .finish(),
+            AuthMode::Verbatim { .. } => f
+                .debug_struct("Verbatim")
+                .field("value", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
 impl AuthMode {
+    /// Scrub credential buffers in place using `zeroize`.
+    pub fn zeroize_secrets(&mut self) {
+        match self {
+            AuthMode::None => {}
+            AuthMode::Basic { username, password } => {
+                username.zeroize();
+                password.zeroize();
+            }
+            AuthMode::Bearer { token } => {
+                token.zeroize();
+            }
+            AuthMode::Verbatim { value } => {
+                value.zeroize();
+            }
+        }
+    }
+
     /// Build from connect-string fragments. At most one may be set.
     pub fn from_parts(
         username: Option<&str>,
@@ -143,9 +187,9 @@ impl AuthMode {
         match self {
             AuthMode::None => None,
             AuthMode::Basic { username, password } => {
-                let pair = format!("{}:{}", username, password);
-                let encoded = Base64::encode_string(pair.as_bytes());
-                Some(format!("Basic {}", encoded))
+                let pair = Zeroizing::new(format!("{}:{}", username, password));
+                let encoded = Zeroizing::new(Base64::encode_string(pair.as_bytes()));
+                Some(format!("Basic {}", encoded.as_str()))
             }
             AuthMode::Bearer { token } => Some(format!("Bearer {}", token)),
             AuthMode::Verbatim { value } => Some(value.clone()),
@@ -285,5 +329,83 @@ mod tests {
     fn basic_high_bytes_accepted() {
         let m = AuthMode::from_parts(Some("üser"), Some("päss"), None, None).unwrap();
         assert!(matches!(m, AuthMode::Basic { .. }));
+    }
+
+    fn assert_zeroized_string_scrubbed(s: &mut String, prev_len: usize) {
+        assert!(s.is_empty());
+        assert!(s.capacity() >= prev_len);
+        // SAFETY: `String::zeroize` writes 0u8 across `0..capacity` before setting `len` to 0,
+        // so `spare_capacity_mut()[..prev_len]` is initialized to 0u8 with full-allocation
+        // provenance. We only read those bytes and leave `len == 0`.
+        let scrubbed_all_zero = unsafe {
+            s.as_mut_vec().spare_capacity_mut()[..prev_len]
+                .iter()
+                .all(|b| b.assume_init() == 0)
+        };
+        assert!(scrubbed_all_zero);
+    }
+
+    #[test]
+    fn debug_redacts_all_secret_variants() {
+        let basic = AuthMode::from_parts(Some("secret_user"), Some("secret_pw"), None, None)
+            .expect("basic");
+        let dbg_basic = format!("{basic:?}");
+        assert!(!dbg_basic.contains("secret_user"), "got: {dbg_basic}");
+        assert!(!dbg_basic.contains("secret_pw"), "got: {dbg_basic}");
+        assert!(dbg_basic.contains("<redacted>"), "got: {dbg_basic}");
+
+        let bearer =
+            AuthMode::from_parts(None, None, Some("secret_jwt_tok"), None).expect("bearer");
+        let dbg_bearer = format!("{bearer:?}");
+        assert!(!dbg_bearer.contains("secret_jwt_tok"), "got: {dbg_bearer}");
+        assert!(dbg_bearer.contains("<redacted>"), "got: {dbg_bearer}");
+
+        let verbatim =
+            AuthMode::from_parts(None, None, None, Some("Custom secret_hdr")).expect("verbatim");
+        let dbg_verbatim = format!("{verbatim:?}");
+        assert!(!dbg_verbatim.contains("secret_hdr"), "got: {dbg_verbatim}");
+        assert!(dbg_verbatim.contains("<redacted>"), "got: {dbg_verbatim}");
+
+        assert_eq!(format!("{:?}", AuthMode::None), "None");
+    }
+
+    #[test]
+    fn zeroize_secrets_scrubs_backing_memory() {
+        let mut basic =
+            AuthMode::from_parts(Some("alice_user"), Some("super_secret_pw"), None, None)
+                .expect("basic");
+        let user_len = "alice_user".len();
+        let pw_len = "super_secret_pw".len();
+        basic.zeroize_secrets();
+        if let AuthMode::Basic {
+            mut username,
+            mut password,
+        } = basic
+        {
+            assert_zeroized_string_scrubbed(&mut username, user_len);
+            assert_zeroized_string_scrubbed(&mut password, pw_len);
+        } else {
+            panic!("expected Basic");
+        }
+
+        let mut bearer =
+            AuthMode::from_parts(None, None, Some("tok_secret_12345"), None).expect("bearer");
+        let tok_len = "tok_secret_12345".len();
+        bearer.zeroize_secrets();
+        if let AuthMode::Bearer { mut token } = bearer {
+            assert_zeroized_string_scrubbed(&mut token, tok_len);
+        } else {
+            panic!("expected Bearer");
+        }
+
+        let mut verbatim =
+            AuthMode::from_parts(None, None, None, Some("ApiKey xyz_secret")).expect("verbatim");
+        let verb_len = "ApiKey xyz_secret".len();
+        verbatim.zeroize_secrets();
+        if let AuthMode::Verbatim { mut value } = verbatim {
+            assert_zeroized_string_scrubbed(&mut value, verb_len);
+        } else {
+            panic!("expected Verbatim");
+        }
     }
 }

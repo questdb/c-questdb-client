@@ -33,14 +33,16 @@
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use rustls::RootCertStore;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
+use zeroize::Zeroizing;
 
-use crate::egress::config::ReaderConfig;
-#[cfg(feature = "insecure-skip-verify")]
-use crate::egress::config::TlsVerify;
+use crate::discovery::LookupAbortHandle;
+use crate::discovery::tls::{TlsPeerName, TlsRootsReloader};
+use crate::egress::config::{ReaderConfig, TlsVerify};
 use crate::error::{Result, fmt};
 use crate::ingress::CertificateAuthority;
 
@@ -172,7 +174,7 @@ pub(crate) fn build_client_config(
     let mut root_store = RootCertStore::empty();
 
     #[cfg(feature = "insecure-skip-verify")]
-    let skip_verify = matches!(config.tls_verify, TlsVerify::UnsafeOff);
+    let skip_verify = !config.is_discovery() && matches!(config.tls_verify, TlsVerify::UnsafeOff);
     #[cfg(not(feature = "insecure-skip-verify"))]
     let skip_verify = false;
 
@@ -267,6 +269,50 @@ pub(crate) fn build_client_config(
     Ok(Some(Arc::new(client_config)))
 }
 
+/// Build a standalone data-plane [`TlsRootsReloader`] for a discovery [`ReaderConfig`].
+///
+/// Unconditionally disables TLS client authentication and certificate-verification
+/// skipping, and scrubs the copied keystore password via `Zeroizing`.
+pub(crate) fn build_discovery_roots_reloader(
+    config: &ReaderConfig,
+) -> Result<Arc<TlsRootsReloader>> {
+    if !config.is_discovery() || !config.tls {
+        return Err(fmt!(
+            ConfigError,
+            "coordinator discovery data-plane TLS requires discovery mode with TLS enabled"
+        ));
+    }
+    if matches!(config.tls_verify, TlsVerify::UnsafeOff) {
+        return Err(fmt!(
+            ConfigError,
+            "'tls_verify=unsafe_off' is forbidden in discovery mode; TLS certificate verification is mandatory"
+        ));
+    }
+    let password = config
+        .tls_roots_password
+        .as_ref()
+        .map(|pwd| Zeroizing::new(pwd.clone()));
+    let reloader = TlsRootsReloader::new(config.tls_roots.clone(), password, config.tls_ca)?;
+    Ok(Arc::new(reloader))
+}
+
+/// Build a `rustls::ClientConnection` for a discovered QuestDB data-plane server
+/// using a pool-shared or standalone [`TlsRootsReloader`] and explicit [`TlsPeerName`]
+/// SAN override.
+///
+/// TLS client authentication is unconditionally disabled on `TlsRootsReloader`, and
+/// insecure certificate-verification skipping is impossible.
+pub(crate) fn create_discovery_tls_connection(
+    reloader: &TlsRootsReloader,
+    peer_name: &TlsPeerName,
+    deadline: Instant,
+    abort: &LookupAbortHandle,
+) -> Result<rustls::ClientConnection> {
+    let client_config = reloader.client_config(deadline, abort)?;
+    rustls::ClientConnection::new(client_config, peer_name.server_name())
+        .map_err(|e| fmt!(TlsError, "rustls handshake setup failed: {}", e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +369,61 @@ mod tests {
         let err = build_client_config(&cfg).unwrap_err();
         assert_eq!(err.code(), ErrorCode::TlsError);
         assert!(err.msg().contains("Could not open"), "got: {}", err.msg());
+    }
+
+    fn tls_fixture_path(name: &str) -> std::path::PathBuf {
+        let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        p.pop();
+        p.push("tls_certs");
+        p.push(name);
+        p
+    }
+
+    #[test]
+    fn discovery_roots_reloader_enforces_invariants_and_creates_san_override_connection() {
+        // Static config is rejected.
+        let static_cfg = ReaderConfig::from_conf("wss::addr=localhost:9000;").unwrap();
+        let err = build_discovery_roots_reloader(&static_cfg).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+
+        // Mutated tls_verify=UnsafeOff is rejected even when insecure-skip-verify is compiled in.
+        let ca_path = tls_fixture_path("server_rootCA.pem");
+        let mut disc_cfg = ReaderConfig::from_conf(format!(
+            "wss::discovery=coord1:9093;tls_roots={};",
+            ca_path.display()
+        ))
+        .expect("discovery config");
+        disc_cfg.tls_verify = TlsVerify::UnsafeOff;
+        let err = build_discovery_roots_reloader(&disc_cfg).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+
+        // Missing root file fails closed with data-plane TlsError and redacts the raw path.
+        let missing = "/secret-tenant-dir/missing-ca-file.pem";
+        let missing_cfg =
+            ReaderConfig::from_conf(format!("wss::discovery=coord1:9093;tls_roots={missing};"))
+                .expect("discovery config with missing file");
+        let err = build_discovery_roots_reloader(&missing_cfg).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::TlsError);
+        assert!(!err.is_coordinator_tls_error());
+        assert!(!err.msg().contains("secret-tenant-dir"), "{}", err.msg());
+        assert!(!err.msg().contains("missing-ca-file.pem"), "{}", err.msg());
+
+        // Valid PEM root builds reloader and accepts DNS and IP TlsPeerName overrides.
+        let valid_cfg = ReaderConfig::from_conf(format!(
+            "wss::discovery=coord1:9093;tls_roots={};",
+            ca_path.display()
+        ))
+        .expect("valid discovery config");
+        let reloader = build_discovery_roots_reloader(&valid_cfg).expect("build reloader");
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let abort = LookupAbortHandle::new();
+
+        let dns_peer = TlsPeerName::parse("localhost").expect("dns peer");
+        let _conn_dns =
+            create_discovery_tls_connection(&reloader, &dns_peer, deadline, &abort).expect("dns");
+
+        let ip_peer = TlsPeerName::parse("[::1]").expect("ip peer");
+        let _conn_ip =
+            create_discovery_tls_connection(&reloader, &ip_peer, deadline, &abort).expect("ip");
     }
 }

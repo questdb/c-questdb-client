@@ -28,30 +28,44 @@
 //!
 //! ```text
 //! ws::addr=host:port;key=value;key=value;...
-//! wss::addr=host:port;...    # TLS
+//! wss::addr=host:port;...       # static TLS
+//! wss::discovery=coord:9093;... # coordinator discovery (TLS required)
 //! ```
 //!
 //! Recognised keys (defaults shown in parentheses):
 //!
 //! | Key                | Notes                                                    |
 //! |--------------------|----------------------------------------------------------|
-//! | `addr`             | required; `host:port` or `host`                          |
-//! | `path`             | endpoint path (`/read/v1`)                               |
+//! | `addr`             | required in static mode; `host:port` or `host` (mutually exclusive with `discovery`) |
+//! | `discovery`        | required in discovery mode (`wss::`); coordinator `host:port` seed(s) |
+//! | `discovery_cluster`| optional cluster scope pin for coordinator discovery     |
+//! | `discovery_authority`| optional authority UUID pin for coordinator discovery  |
+//! | `discovery_tls_roots`| optional CA bundle/truststore for coordinator TLS (`:9093`) |
+//! | `discovery_tls_cert`| optional client certificate path for coordinator mTLS   |
+//! | `discovery_tls_key`| optional client private key path for coordinator mTLS    |
+//! | `discovery_identity`| optional coordinator identity header (`X-QuestDB-Identity`) |
+//! | `discovery_stale_after_ms`| coordinator watch staleness threshold in ms (`30000`) |
+//! | `path`             | static endpoint path (`/read/v1`); forbidden in discovery mode |
 //! | `max_version`      | QWP version to advertise (`1`)                           |
 //! | `compression`      | `raw` / `zstd` / `auto` — `zstd`/`auto` require the `sync-reader-zstd` feature (`raw`) |
 //! | `compression_level`| `zstd` level advertised in `X-QWP-Accept-Encoding` as `zstd;level=N`; `[1,22]`, default `1` (server clamps to `[1,9]`); ignored when `compression=raw` |
 //! | `max_batch_rows`   | sent only when non-zero (`0` = server default)           |
 //! | `client_id`        | optional; sent only when set                             |
 //! | `target`           | `any`/`primary`/`replica` (default `any`)                |
+//! | `zone`             | optional client zone identifier (e.g. `eu-west-1a`)      |
+//! | `zone_policy`      | `prefer` (default) or `strict` (`strict` requires `wss::discovery=...` and non-empty `zone`) |
+//! | `connect_timeout`  | TCP connect budget in ms in static mode (`0` = OS default); full monotonic connect-walk budget in discovery mode (`15000`, must be `> 0`) |
+//! | `auth_timeout_ms`  | per-host WS upgrade response read timeout in ms (`15000`)|
 //! | `failover`         | `true`/`false` — mid-query reconnect on transport failure (`true`) |
 //! | `failover_max_attempts`        | total Execute attempts, including the initial attempt (`8`, must be `>= 1`); ignored when `failover=off` |
 //! | `failover_backoff_initial_ms`  | first post-failure sleep (`50`; `0` disables sleeps); ignored when `failover=off` |
 //! | `failover_backoff_max_ms`      | max backoff between attempts (`1000`); ignored when `failover=off` |
+//! | `failover_max_duration_ms`     | wall-clock failover budget per `Execute()` in ms (`30000`; `0` = unbounded); ignored when `failover=off` |
 //! | `username`         | basic auth                                               |
 //! | `password`         | basic auth                                               |
 //! | `token`            | OIDC access token or QuestDB REST token — sent as `Bearer <token>` |
 //! | `auth`             | verbatim Authorization value                             |
-//! | `tls_verify`       | `on`/`unsafe_off` (`on`)                                 |
+//! | `tls_verify`       | `on`/`unsafe_off` (`on`; `unsafe_off` is forbidden in discovery mode) |
 //! | `tls_ca`           | `webpki_roots` / `os_roots` / `webpki_and_os_roots` / `pem_file` (depends on enabled features) |
 //! | `tls_roots`        | path to a PEM bundle, JKS keystore, or PKCS#12 keystore (also implies `tls_ca=pem_file`) |
 //! | `tls_roots_password` | password unlocking the `tls_roots` keystore (JKS / PKCS#12) |
@@ -67,9 +81,21 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use zeroize::Zeroize;
+
+use crate::discovery::config::{
+    RawDiscoveryParams, build_discovery_config, normalize_discovery_zone,
+    parse_discovery_positive_duration_ms, parse_tls_ca_value, parse_zone_policy,
+    precheck_discovery_conf_str, redact_conf_parse_error, validate_tls_path_redacted,
+};
+pub use crate::discovery::types::ZonePolicy;
+use crate::discovery::{DiscoveryConfig, ScopePins, validate_outbound_http_header};
 use crate::egress::auth::AuthMode;
 use crate::error::{Result, fmt};
 use crate::ingress::CertificateAuthority;
+
+/// Default connect walk timeout in milliseconds for coordinator discovery mode.
+pub(crate) const DEFAULT_DISCOVERY_CONNECT_TIMEOUT_MS: u64 = 15_000;
 
 /// Default endpoint path (mirrors the Java client).
 pub const DEFAULT_PATH: &str = "/read/v1";
@@ -410,7 +436,12 @@ pub enum TlsVerify {
 /// `addrs` is `pub(crate)` to keep external code from mutating the
 /// address list once a `Reader` is built around an `Arc<ReaderConfig>`
 /// snapshot; read-only access is via [`Self::addrs`].
-#[derive(Debug, Clone)]
+///
+/// `Debug` redacts credential fields and discovery TLS paths as `"<redacted>"`.
+/// Call [`Self::zeroize_secrets`] to scrub credentials before dropping (this
+/// type intentionally does not implement `Drop` to preserve questdb-rs 7.x
+/// destructuring compatibility).
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct ReaderConfig {
     /// Endpoints to walk on connect, in order. The Reader tries each
@@ -483,16 +514,22 @@ pub struct ReaderConfig {
     /// programmatic-only (not a connect-string key) so it tracks the
     /// Java reference's `withServerInfoTimeout` surface.
     pub server_info_timeout_ms: u64,
-    /// Per-endpoint TCP connect (dial) budget, in milliseconds. `0`
-    /// (the default) means "no client-imposed connect timeout": the dial
-    /// uses the OS default, which can hang for tens of seconds against a
-    /// black-holed host that silently drops SYNs. When `> 0`, each dial is
-    /// a `TcpStream::connect_timeout` bounded by this value (per resolved
-    /// address); exceeding it surfaces [`crate::ErrorCode::ConnectTimeout`] and,
-    /// under failover, advances to the next endpoint. Connect-string key:
-    /// `connect_timeout`. Does NOT bound name resolution, the TLS
-    /// handshake, the WS upgrade (see `auth_timeout_ms`), or the
-    /// `SERVER_INFO` read (see `server_info_timeout_ms`).
+    /// Connect budget in milliseconds. Connect-string key: `connect_timeout`.
+    ///
+    /// - **Static `addr=` mode:** per-endpoint TCP connect (dial) budget. `0`
+    ///   (the default) means no client-imposed connect timeout (OS default).
+    ///   When `> 0`, each dial is a `TcpStream::connect_timeout` bounded by
+    ///   this value (per resolved address); exceeding it surfaces
+    ///   [`crate::ErrorCode::ConnectTimeout`] and, under failover, advances to
+    ///   the next endpoint. Does NOT bound name resolution, the TLS handshake,
+    ///   the WS upgrade (see `auth_timeout_ms`), or the `SERVER_INFO` read
+    ///   (see `server_info_timeout_ms`).
+    /// - **Coordinator discovery mode (`wss::discovery=...`):** defaults to
+    ///   `15_000` ms (`0` is rejected) and bounds the entire monotonic connect
+    ///   walk end to end, including coordinator lookup/refresh, DNS
+    ///   resolution, TCP connect, TLS handshake, WS upgrade (clamped by
+    ///   `auth_timeout_ms`), and the `SERVER_INFO` read (clamped by
+    ///   `server_info_timeout_ms`).
     pub connect_timeout_ms: u64,
     /// Default per-query timeout in milliseconds, applied to every query
     /// this reader runs unless the query overrides it with
@@ -516,6 +553,12 @@ pub struct ReaderConfig {
     /// collapses tiers to `Same` regardless of this value — writers
     /// follow the master across zones. Failover.md §1.1 / §2.
     pub zone: Option<String>,
+    /// Zone selection policy for coordinator discovery (`Prefer` or `Strict`).
+    ///
+    /// `Prefer` is accepted on static `addr=` configs as a no-op. `Strict`
+    /// requires coordinator discovery (`wss::discovery=...`) and a non-empty
+    /// `zone`.
+    pub zone_policy: ZonePolicy,
     pub auth: AuthMode,
     /// A rotating Bearer-token source pulled once per initial/reconnect endpoint
     /// walk (e.g. from `oidc::OidcDeviceAuth`). Mutually exclusive with
@@ -535,6 +578,67 @@ pub struct ReaderConfig {
     /// reference's `KeyStore.getInstance(...).load(stream, pwd)`
     /// flow.
     pub tls_roots_password: Option<String>,
+    /// Validated coordinator discovery configuration when constructed from
+    /// `wss::discovery=...`. `None` in static `addr=` mode.
+    pub(crate) discovery: Option<DiscoveryConfig>,
+    /// Original coordinator `host:port` entries for [`Self::discovery_addrs`].
+    /// Empty in static `addr=` mode.
+    pub(crate) discovery_addrs: Vec<String>,
+    /// Explicit `discovery_tls_roots` path from the connect string (distinct
+    /// from any fallback to `tls_roots`), retained so [`Self::validate`] can
+    /// reject programmatic `tls_roots_password` mutations lacking both explicit
+    /// root paths.
+    pub(crate) discovery_tls_roots_explicit: Option<PathBuf>,
+    /// True when `from_conf` populated `tls_roots` by falling back to
+    /// `discovery_tls_roots` because `tls_roots` was omitted.
+    pub(crate) discovery_tls_roots_fallback_used: bool,
+}
+
+impl std::fmt::Debug for ReaderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("ReaderConfig");
+        s.field("addrs", &self.addrs)
+            .field("tls", &self.tls)
+            .field("path", &self.path)
+            .field("max_version", &self.max_version)
+            .field("compression", &self.compression)
+            .field("compression_level", &self.compression_level)
+            .field("max_batch_rows", &self.max_batch_rows)
+            .field("client_id", &self.client_id)
+            .field("target", &self.target)
+            .field("failover", &self.failover)
+            .field("failover_max_attempts", &self.failover_max_attempts)
+            .field(
+                "failover_backoff_initial_ms",
+                &self.failover_backoff_initial_ms,
+            )
+            .field("failover_backoff_max_ms", &self.failover_backoff_max_ms)
+            .field("failover_max_duration_ms", &self.failover_max_duration_ms)
+            .field("auth_timeout_ms", &self.auth_timeout_ms)
+            .field("server_info_timeout_ms", &self.server_info_timeout_ms)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("query_timeout_ms", &self.query_timeout_ms)
+            .field("zone", &self.zone)
+            .field("zone_policy", &self.zone_policy)
+            .field("auth", &self.auth)
+            .field(
+                "token_provider",
+                &self.token_provider.as_ref().map(|_| "<token_provider>"),
+            )
+            .field("tls_verify", &self.tls_verify)
+            .field("tls_ca", &self.tls_ca);
+        if self.is_discovery() {
+            s.field("tls_roots", &self.tls_roots.as_ref().map(|_| "<redacted>"));
+        } else {
+            s.field("tls_roots", &self.tls_roots);
+        }
+        s.field(
+            "tls_roots_password",
+            &self.tls_roots_password.as_ref().map(|_| "<redacted>"),
+        )
+        .field("discovery", &self.discovery)
+        .finish()
+    }
 }
 
 /// Connect-string keys that the Rust ingress sender
@@ -620,164 +724,184 @@ impl ReaderConfig {
     pub fn from_conf<T: AsRef<str>>(conf: T) -> Result<Self> {
         let conf_str = conf.as_ref();
 
-        // Pre-scan the raw conf to collect every `addr=...` param. This
-        // accepts both the comma-separated form (`addr=h1,h2,...`) and the
+        // Pre-detect coordinator discovery BEFORE `questdb_confstr` or key parsing
+        // so discovery mode redacts raw values/paths on every `ConfigError` while
+        // keeping static `addr=` behavior and length limits completely unchanged.
+        let is_discovery = precheck_discovery_conf_str(conf_str)?;
+
+        // Pre-scan the raw conf to collect every `addr=...` param in static mode.
+        // This accepts both the comma-separated form (`addr=h1,h2,...`) and the
         // repeated-key form (`addr=h1;addr=h2;...`), matching the ingress
         // multi-host parser. The sanitized conf string has duplicate
         // `addr=` params removed so the standard `questdb_confstr` parser
         // doesn't see them twice.
-        // The scan helper is shared with ingress and already returns the
-        // crate-wide `Error` type. Add reader-specific context here. The only
-        // failure mode is a malformed conf, which the helper actually signals as
-        // `Ok(None)` rather than `Err`, so the remap is defensive.
-        let addr_scan = crate::ingress::scan_qwp_ws_addr_params(conf_str)
-            .map_err(|e| fmt!(ConfigError, "{}", e.msg()))?;
+        let addr_scan = if is_discovery {
+            None
+        } else {
+            crate::ingress::scan_qwp_ws_addr_params(conf_str)
+                .map_err(|e| fmt!(ConfigError, "{}", e.msg()))?
+        };
         let conf_to_parse = addr_scan
             .as_ref()
             .map(|s| s.sanitized_conf.as_str())
             .unwrap_or(conf_str);
 
         let conf = questdb_confstr::parse_conf_str(conf_to_parse)
-            .map_err(|e| fmt!(ConfigError, "Config parse error: {}", e))?;
+            .map_err(|e| redact_conf_parse_error(is_discovery, e))?;
         let scheme = conf.service();
-        let tls = match scheme {
-            "ws" => false,
-            "wss" => true,
-            other => {
+        let tls = if is_discovery {
+            if !scheme.eq_ignore_ascii_case("wss") {
                 return Err(fmt!(
                     ConfigError,
-                    "Unknown scheme \"{}\" — expected \"ws\" or \"wss\"",
-                    other
+                    "coordinator discovery requires the 'wss' scheme"
                 ));
+            }
+            true
+        } else {
+            match scheme {
+                "ws" => false,
+                "wss" => true,
+                other => {
+                    return Err(fmt!(
+                        ConfigError,
+                        "Unknown scheme \"{}\" — expected \"ws\" or \"wss\"",
+                        other
+                    ));
+                }
             }
         };
         let params = conf.params();
 
-        // Required: addr (single `host[:port]`, comma-separated list, or
-        // repeated-key form). `addr_scan.is_some()` is guaranteed because
-        // the scheme passed the ws/wss check above, but fall back to a
-        // single `params.get("addr")` lookup defensively.
-        let addr_values: Vec<&str> = match &addr_scan {
-            Some(s) if !s.addr_values.is_empty() => {
-                s.addr_values.iter().map(String::as_str).collect()
-            }
-            _ => {
-                let addr = params.get("addr").ok_or_else(|| {
-                    fmt!(ConfigError, "Missing \"addr\" parameter in config string")
-                })?;
-                vec![addr.as_str()]
-            }
-        };
-
-        let default_port = if tls {
-            DEFAULT_TLS_PORT
+        let addrs: Vec<Endpoint> = if is_discovery {
+            Vec::new()
         } else {
-            DEFAULT_PLAIN_PORT
-        };
-        let mut addrs: Vec<Endpoint> = Vec::new();
-        let mut i: usize = 0;
-        for addr in addr_values {
-            for entry in addr.split(',').map(str::trim) {
-                if entry.is_empty() {
-                    return Err(fmt!(ConfigError, "Empty entry {} in \"addr\" list", i));
+            // Required: addr (single `host[:port]`, comma-separated list, or
+            // repeated-key form). `addr_scan.is_some()` is guaranteed because
+            // the scheme passed the ws/wss check above, but fall back to a
+            // single `params.get("addr")` lookup defensively.
+            let addr_values: Vec<&str> = match &addr_scan {
+                Some(s) if !s.addr_values.is_empty() => {
+                    s.addr_values.iter().map(String::as_str).collect()
                 }
-                // IPv6 literals must be bracketed per RFC 3986 §3.2.2 to
-                // disambiguate the authority's port colon from the address's
-                // own colons. Strip the brackets here so the canonical stored
-                // form is bare; `Endpoint::Display` re-introduces them when
-                // formatting any host that contains `:`. Without this the
-                // brackets get re-applied on top of the stored ones,
-                // producing `ws://[[::1]]:9000/...` and a URL parse error.
-                let (host, port_str) = if let Some(rest) = entry.strip_prefix('[') {
-                    let close = rest.find(']').ok_or_else(|| {
+                _ => {
+                    let addr = params.get("addr").ok_or_else(|| {
+                        fmt!(ConfigError, "Missing \"addr\" parameter in config string")
+                    })?;
+                    vec![addr.as_str()]
+                }
+            };
+
+            let default_port = if tls {
+                DEFAULT_TLS_PORT
+            } else {
+                DEFAULT_PLAIN_PORT
+            };
+            let mut addrs: Vec<Endpoint> = Vec::new();
+            let mut i: usize = 0;
+            for addr in addr_values {
+                for entry in addr.split(',').map(str::trim) {
+                    if entry.is_empty() {
+                        return Err(fmt!(ConfigError, "Empty entry {} in \"addr\" list", i));
+                    }
+                    // IPv6 literals must be bracketed per RFC 3986 §3.2.2 to
+                    // disambiguate the authority's port colon from the address's
+                    // own colons. Strip the brackets here so the canonical stored
+                    // form is bare; `Endpoint::Display` re-introduces them when
+                    // formatting any host that contains `:`. Without this the
+                    // brackets get re-applied on top of the stored ones,
+                    // producing `ws://[[::1]]:9000/...` and a URL parse error.
+                    let (host, port_str) = if let Some(rest) = entry.strip_prefix('[') {
+                        let close = rest.find(']').ok_or_else(|| {
+                            fmt!(
+                                ConfigError,
+                                "Bracketed addr entry {} missing closing ']': {:?}",
+                                i,
+                                entry
+                            )
+                        })?;
+                        let host = rest[..close].to_string();
+                        let after = &rest[close + 1..];
+                        let port_str = if after.is_empty() {
+                            default_port.to_string()
+                        } else if let Some(p) = after.strip_prefix(':') {
+                            p.to_string()
+                        } else {
+                            return Err(fmt!(
+                                ConfigError,
+                                "Unexpected characters after ']' in addr entry {}: {:?}",
+                                i,
+                                entry
+                            ));
+                        };
+                        (host, port_str)
+                    } else {
+                        // Reject unbracketed multi-colon entries. `rsplit_once(':')`
+                        // would otherwise treat `::1` as host=`::`, port=`1` and
+                        // `2001:db8::1` as host=`2001:db8:`, port=`1` — surprising
+                        // misparses for users who omit the required brackets on an
+                        // IPv6 literal.
+                        if entry.bytes().filter(|&b| b == b':').count() > 1 {
+                            return Err(fmt!(
+                                ConfigError,
+                                "addr entry {} contains multiple ':' — IPv6 literals \
+                             must be bracketed (e.g. [::1]:9000): {:?}",
+                                i,
+                                entry
+                            ));
+                        }
+                        match entry.rsplit_once(':') {
+                            Some((h, p)) => (h.to_string(), p.to_string()),
+                            None => (entry.to_string(), default_port.to_string()),
+                        }
+                    };
+                    if host.is_empty() {
+                        return Err(fmt!(
+                            ConfigError,
+                            "Empty host in \"addr\" entry {}: {:?}",
+                            i,
+                            entry
+                        ));
+                    }
+                    let port: u16 = port_str.parse().map_err(|_| {
                         fmt!(
                             ConfigError,
-                            "Bracketed addr entry {} missing closing ']': {:?}",
+                            "Invalid port in \"addr\" entry {}: {:?}",
                             i,
                             entry
                         )
                     })?;
-                    let host = rest[..close].to_string();
-                    let after = &rest[close + 1..];
-                    let port_str = if after.is_empty() {
-                        default_port.to_string()
-                    } else if let Some(p) = after.strip_prefix(':') {
-                        p.to_string()
-                    } else {
+                    // Port 0 is the "ephemeral pick" sentinel for *listeners*;
+                    // for an outbound connect target it's meaningless. The
+                    // kernel rejects it as `EADDRNOTAVAIL` / `ECONNREFUSED`,
+                    // which the egress code would surface as a `SocketError`
+                    // — but with a confusing message ("connection refused")
+                    // that hides the actual misconfiguration. Reject at parse
+                    // so the diagnostic names the real cause.
+                    if port == 0 {
                         return Err(fmt!(
                             ConfigError,
-                            "Unexpected characters after ']' in addr entry {}: {:?}",
-                            i,
-                            entry
-                        ));
-                    };
-                    (host, port_str)
-                } else {
-                    // Reject unbracketed multi-colon entries. `rsplit_once(':')`
-                    // would otherwise treat `::1` as host=`::`, port=`1` and
-                    // `2001:db8::1` as host=`2001:db8:`, port=`1` — surprising
-                    // misparses for users who omit the required brackets on an
-                    // IPv6 literal.
-                    if entry.bytes().filter(|&b| b == b':').count() > 1 {
-                        return Err(fmt!(
-                            ConfigError,
-                            "addr entry {} contains multiple ':' — IPv6 literals \
-                         must be bracketed (e.g. [::1]:9000): {:?}",
+                            "Port 0 is not a valid connect target in \"addr\" entry {}: {:?}",
                             i,
                             entry
                         ));
                     }
-                    match entry.rsplit_once(':') {
-                        Some((h, p)) => (h.to_string(), p.to_string()),
-                        None => (entry.to_string(), default_port.to_string()),
-                    }
-                };
-                if host.is_empty() {
-                    return Err(fmt!(
-                        ConfigError,
-                        "Empty host in \"addr\" entry {}: {:?}",
-                        i,
-                        entry
-                    ));
+                    addrs.push(Endpoint { host, port });
+                    i += 1;
                 }
-                let port: u16 = port_str.parse().map_err(|_| {
-                    fmt!(
-                        ConfigError,
-                        "Invalid port in \"addr\" entry {}: {:?}",
-                        i,
-                        entry
-                    )
-                })?;
-                // Port 0 is the "ephemeral pick" sentinel for *listeners*;
-                // for an outbound connect target it's meaningless. The
-                // kernel rejects it as `EADDRNOTAVAIL` / `ECONNREFUSED`,
-                // which the egress code would surface as a `SocketError`
-                // — but with a confusing message ("connection refused")
-                // that hides the actual misconfiguration. Reject at parse
-                // so the diagnostic names the real cause.
-                if port == 0 {
-                    return Err(fmt!(
-                        ConfigError,
-                        "Port 0 is not a valid connect target in \"addr\" entry {}: {:?}",
-                        i,
-                        entry
-                    ));
-                }
-                addrs.push(Endpoint { host, port });
-                i += 1;
             }
-        }
-        if addrs.is_empty() {
-            return Err(fmt!(ConfigError, "\"addr\" parameter is empty"));
-        }
-        if addrs.len() > MAX_ADDRS {
-            return Err(fmt!(
-                ConfigError,
-                "\"addr\" list length {} exceeds the hard cap of {}",
-                addrs.len(),
-                MAX_ADDRS
-            ));
-        }
+            if addrs.is_empty() {
+                return Err(fmt!(ConfigError, "\"addr\" parameter is empty"));
+            }
+            if addrs.len() > MAX_ADDRS {
+                return Err(fmt!(
+                    ConfigError,
+                    "\"addr\" list length {} exceeds the hard cap of {}",
+                    addrs.len(),
+                    MAX_ADDRS
+                ));
+            }
+            addrs
+        };
 
         // Optional / typed
         let mut path: String = DEFAULT_PATH.to_string();
@@ -794,19 +918,27 @@ impl ReaderConfig {
         let mut failover_max_duration_ms: u64 = DEFAULT_FAILOVER_MAX_DURATION_MS;
         let mut auth_timeout_ms: u64 = DEFAULT_AUTH_TIMEOUT_MS;
         let server_info_timeout_ms: u64 = DEFAULT_SERVER_INFO_TIMEOUT_MS;
-        let mut connect_timeout_ms: u64 = 0;
+        let mut connect_timeout_ms: u64 = if is_discovery {
+            DEFAULT_DISCOVERY_CONNECT_TIMEOUT_MS
+        } else {
+            0
+        };
         let mut query_timeout_ms: u64 = DEFAULT_QUERY_TIMEOUT_MS;
         let mut zone: Option<String> = None;
+        let mut zone_policy = ZonePolicy::Prefer;
+        let mut discovery_zone_raw: Option<&str> = None;
+        let mut discovery_zone_policy_raw: Option<&str> = None;
         let mut tls_verify = TlsVerify::On;
         let mut tls_ca = default_tls_ca();
         let mut tls_ca_explicit = false;
+        let mut explicit_tls_ca: Option<CertificateAuthority> = None;
         let mut tls_roots: Option<PathBuf> = None;
-        let mut tls_roots_password: Option<String> = None;
+        let mut tls_roots_password: Option<&str> = None;
 
-        let mut username: Option<String> = None;
-        let mut password: Option<String> = None;
-        let mut token: Option<String> = None;
-        let mut auth_verbatim: Option<String> = None;
+        let mut username: Option<&str> = None;
+        let mut password: Option<&str> = None;
+        let mut token: Option<&str> = None;
+        let mut auth_verbatim: Option<&str> = None;
 
         for (key, val) in params.iter() {
             let key = key.as_str();
@@ -817,7 +949,16 @@ impl ReaderConfig {
                 return Err(err);
             }
             match key {
-                "addr" => {} // already consumed
+                "addr" => {} // already consumed (or rejected in precheck for discovery)
+                "discovery"
+                | "discovery_cluster"
+                | "discovery_authority"
+                | "discovery_tls_roots"
+                | "discovery_tls_cert"
+                | "discovery_tls_key"
+                | "discovery_identity"
+                | "discovery_stale_after_ms"
+                    if is_discovery => {} // validated together by `build_discovery_config` below
                 "path" => {
                     if !val.starts_with('/') {
                         return Err(fmt!(
@@ -829,7 +970,7 @@ impl ReaderConfig {
                     path = val.to_string();
                 }
                 "max_version" => {
-                    let v: u8 = parse_value("max_version", val)?;
+                    let v: u8 = parse_value_redacted("max_version", val, is_discovery)?;
                     if !(1..=HIGHEST_KNOWN_VERSION).contains(&v) {
                         return Err(fmt!(
                             ConfigError,
@@ -845,6 +986,12 @@ impl ReaderConfig {
                         "raw" => Compression::Raw,
                         "zstd" => Compression::Zstd,
                         "auto" => Compression::Auto,
+                        _ if is_discovery => {
+                            return Err(fmt!(
+                                ConfigError,
+                                "invalid value for 'compression' (expected raw, zstd, or auto)"
+                            ));
+                        }
                         other => {
                             return Err(fmt!(
                                 ConfigError,
@@ -855,7 +1002,7 @@ impl ReaderConfig {
                     };
                 }
                 "compression_level" => {
-                    let v: u8 = parse_value("compression_level", val)?;
+                    let v: u8 = parse_value_redacted("compression_level", val, is_discovery)?;
                     if !(MIN_COMPRESSION_LEVEL..=MAX_COMPRESSION_LEVEL).contains(&v) {
                         return Err(fmt!(
                             ConfigError,
@@ -868,10 +1015,14 @@ impl ReaderConfig {
                     compression_level = v;
                 }
                 "max_batch_rows" => {
-                    max_batch_rows = parse_value("max_batch_rows", val)?;
+                    max_batch_rows = parse_value_redacted("max_batch_rows", val, is_discovery)?;
                 }
                 "client_id" => {
-                    reject_crlf("client_id", val)?;
+                    if is_discovery {
+                        validate_outbound_http_header("X-QWP-Client-Id", val)?;
+                    } else {
+                        reject_crlf("client_id", val)?;
+                    }
                     client_id = Some(val.to_string());
                 }
                 "target" => {
@@ -879,6 +1030,12 @@ impl ReaderConfig {
                         "any" => Target::Any,
                         "primary" => Target::Primary,
                         "replica" => Target::Replica,
+                        _ if is_discovery => {
+                            return Err(fmt!(
+                                ConfigError,
+                                "invalid value for 'target' (expected any, primary, or replica)"
+                            ));
+                        }
                         other => {
                             return Err(fmt!(
                                 ConfigError,
@@ -888,14 +1045,20 @@ impl ReaderConfig {
                         }
                     };
                 }
-                "username" => username = Some(val.to_string()),
-                "password" => password = Some(val.to_string()),
-                "token" => token = Some(val.to_string()),
-                "auth" => auth_verbatim = Some(val.to_string()),
+                "username" => username = Some(val),
+                "password" => password = Some(val),
+                "token" => token = Some(val),
+                "auth" => auth_verbatim = Some(val),
                 "tls_verify" => {
                     tls_verify = match val {
                         "on" => TlsVerify::On,
                         "unsafe_off" => TlsVerify::UnsafeOff,
+                        _ if is_discovery => {
+                            return Err(fmt!(
+                                ConfigError,
+                                "invalid value for 'tls_verify' (expected 'on' or 'unsafe_off')"
+                            ));
+                        }
                         other => {
                             return Err(fmt!(
                                 ConfigError,
@@ -906,60 +1069,102 @@ impl ReaderConfig {
                     };
                 }
                 "tls_ca" => {
-                    tls_ca = parse_tls_ca(val)?;
+                    tls_ca = parse_tls_ca_value(val, is_discovery)?;
                     tls_ca_explicit = true;
+                    explicit_tls_ca = Some(tls_ca);
                 }
                 "tls_roots" => {
-                    let path = PathBuf::from_str(val).map_err(|e| {
-                        fmt!(
-                            ConfigError,
-                            "Invalid path for \"tls_roots\" ({:?}): {}",
-                            val,
-                            e
-                        )
-                    })?;
-                    tls_roots = Some(path);
+                    if is_discovery {
+                        let path = PathBuf::from(val);
+                        validate_tls_path_redacted(&path, "tls_roots")?;
+                        tls_roots = Some(path);
+                    } else {
+                        let path = PathBuf::from_str(val).map_err(|e| {
+                            fmt!(
+                                ConfigError,
+                                "Invalid path for \"tls_roots\" ({:?}): {}",
+                                val,
+                                e
+                            )
+                        })?;
+                        tls_roots = Some(path);
+                    }
                 }
                 "tls_roots_password" => {
-                    tls_roots_password = Some(val.to_string());
+                    tls_roots_password = Some(val);
                 }
 
                 "failover" => {
-                    failover = parse_bool("failover", val)?;
+                    failover = parse_bool_redacted("failover", val, is_discovery)?;
                 }
                 "failover_max_attempts" => {
-                    failover_max_attempts = parse_value("failover_max_attempts", val)?;
+                    failover_max_attempts =
+                        parse_value_redacted("failover_max_attempts", val, is_discovery)?;
                 }
                 "failover_backoff_initial_ms" => {
-                    failover_backoff_initial_ms = parse_value("failover_backoff_initial_ms", val)?;
+                    failover_backoff_initial_ms =
+                        parse_value_redacted("failover_backoff_initial_ms", val, is_discovery)?;
                 }
                 "failover_backoff_max_ms" => {
-                    failover_backoff_max_ms = parse_value("failover_backoff_max_ms", val)?;
+                    failover_backoff_max_ms =
+                        parse_value_redacted("failover_backoff_max_ms", val, is_discovery)?;
                 }
                 "failover_max_duration_ms" => {
-                    failover_max_duration_ms = parse_value("failover_max_duration_ms", val)?;
+                    failover_max_duration_ms =
+                        parse_value_redacted("failover_max_duration_ms", val, is_discovery)?;
                 }
                 "auth_timeout_ms" => {
-                    auth_timeout_ms = parse_value("auth_timeout_ms", val)?;
+                    if is_discovery {
+                        let d = parse_discovery_positive_duration_ms("auth_timeout_ms", val, None)?;
+                        auth_timeout_ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+                    } else {
+                        auth_timeout_ms = parse_value("auth_timeout_ms", val)?;
+                    }
                 }
                 "connect_timeout" => {
-                    connect_timeout_ms = parse_value("connect_timeout", val)?;
+                    if is_discovery {
+                        let d = parse_discovery_positive_duration_ms("connect_timeout", val, None)?;
+                        connect_timeout_ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+                    } else {
+                        connect_timeout_ms = parse_value("connect_timeout", val)?;
+                    }
+                }
+                "auth_timeout" if is_discovery => {
+                    let _ = parse_discovery_positive_duration_ms("auth_timeout", val, None)?;
+                }
+                "request_timeout" if is_discovery => {
+                    let _ = parse_discovery_positive_duration_ms("request_timeout", val, None)?;
                 }
                 "query_timeout_ms" => {
-                    query_timeout_ms = parse_value("query_timeout_ms", val)?;
+                    query_timeout_ms = parse_value_redacted("query_timeout_ms", val, is_discovery)?;
                 }
                 "zone" => {
-                    // Empty / whitespace-only is treated as unset
-                    // (zone-blind). Reject CR/LF — these are headers /
-                    // log values and embedding control bytes risks
-                    // injection downstream.
-                    reject_crlf("zone", val)?;
-                    let trimmed = val.trim();
-                    zone = if trimmed.is_empty() {
-                        None
+                    if is_discovery {
+                        discovery_zone_raw = Some(val);
                     } else {
-                        Some(trimmed.to_string())
-                    };
+                        // Empty / whitespace-only is treated as unset
+                        // (zone-blind). Reject CR/LF — these are headers /
+                        // log values and embedding control bytes risks
+                        // injection downstream.
+                        reject_crlf("zone", val)?;
+                        let trimmed = val.trim();
+                        zone = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_string())
+                        };
+                    }
+                }
+                "zone_policy" => {
+                    zone_policy = parse_zone_policy(val, is_discovery)?;
+                    if is_discovery {
+                        discovery_zone_policy_raw = Some(val);
+                    } else if zone_policy == ZonePolicy::Strict {
+                        return Err(fmt!(
+                            ConfigError,
+                            "'zone_policy=strict' requires 'wss::discovery=...' and cannot be used with static 'addr=...'"
+                        ));
+                    }
                 }
 
                 // Per-category server-error policy knobs reserved by the
@@ -988,6 +1193,9 @@ impl ReaderConfig {
                 // below, so the typo-detection safety net is intact.
                 other if INGRESS_ONLY_CONFIG_KEYS.contains(&other) => {}
 
+                _ if is_discovery => {
+                    return Err(fmt!(ConfigError, "Unknown discovery config key"));
+                }
                 other => {
                     return Err(fmt!(ConfigError, "Unknown config key \"{}\"", other));
                 }
@@ -1012,55 +1220,101 @@ impl ReaderConfig {
             }
         }
 
-        // The `tls_verify=unsafe_off` feature-gate check is enforced by
-        // `validate()` (called below) so a post-parse mutation of
-        // `cfg.tls_verify = TlsVerify::UnsafeOff` is also rejected —
-        // without that, the runtime would silently downgrade to the
-        // default verifier and the caller's explicit "off" intent would
-        // be lost.
+        let (
+            discovery,
+            discovery_addrs,
+            discovery_tls_roots_explicit,
+            discovery_tls_roots_fallback_used,
+        ) = if is_discovery {
+            let raw_discovery_tls_roots = params.get("discovery_tls_roots").map(PathBuf::from);
+            let raw_discovery_tls_cert = params.get("discovery_tls_cert").map(PathBuf::from);
+            let raw_discovery_tls_key = params.get("discovery_tls_key").map(PathBuf::from);
+            let tls_roots_was_explicit = tls_roots.is_some();
 
-        // tls_* knobs only make sense with TLS scheme.
-        if !tls && (tls_roots.is_some() || tls_ca_explicit || tls_roots_password.is_some()) {
-            return Err(fmt!(
-                ConfigError,
-                "TLS-related keys require the \"wss\" scheme"
-            ));
-        }
+            let raw = RawDiscoveryParams {
+                discovery: params.get("discovery").map(String::as_str),
+                cluster: params.get("discovery_cluster").map(String::as_str),
+                authority: params.get("discovery_authority").map(String::as_str),
+                tls_roots: tls_roots.as_deref(),
+                tls_roots_password_set: tls_roots_password.is_some(),
+                discovery_tls_roots: raw_discovery_tls_roots.as_deref(),
+                discovery_tls_cert: raw_discovery_tls_cert.as_deref(),
+                discovery_tls_key: raw_discovery_tls_key.as_deref(),
+                discovery_identity: params.get("discovery_identity").map(String::as_str),
+                explicit_tls_ca,
+                stale_after_ms: params.get("discovery_stale_after_ms").map(String::as_str),
+                zone: discovery_zone_raw,
+                zone_policy: discovery_zone_policy_raw,
+                tls_verify_off: matches!(tls_verify, TlsVerify::UnsafeOff),
+                path_set: params.contains_key("path"),
+                addr_set: params.contains_key("addr"),
+                scope_pins: ScopePins::default(),
+            };
+            let parsed = build_discovery_config(&raw)?;
+            let fallback_used = !tls_roots_was_explicit && parsed.data_plane_roots.is_some();
+            tls_roots = parsed.data_plane_roots;
+            tls_ca = parsed.data_plane_ca;
+            zone = parsed.discovery.zone.clone();
+            zone_policy = parsed.discovery.zone_policy;
+            let coord_addrs = parsed
+                .discovery
+                .coordinators
+                .iter()
+                .map(|c| c.raw_addr.clone())
+                .collect();
+            (
+                Some(parsed.discovery),
+                coord_addrs,
+                raw_discovery_tls_roots,
+                fallback_used,
+            )
+        } else {
+            // The `tls_verify=unsafe_off` feature-gate check is enforced by
+            // `validate()` (called below) so a post-parse mutation of
+            // `cfg.tls_verify = TlsVerify::UnsafeOff` is also rejected —
+            // without that, the runtime would silently downgrade to the
+            // default verifier and the caller's explicit "off" intent would
+            // be lost.
 
-        // `tls_roots_password` only makes sense paired with `tls_roots`
-        // (the password unlocks the file named there). Java enforces
-        // the same pairing — see `QwpQueryClient.java`'s
-        // "tls_roots and tls_roots_password must be provided together"
-        // check.
-        if tls_roots_password.is_some() && tls_roots.is_none() {
-            return Err(fmt!(
-                ConfigError,
-                "\"tls_roots_password\" requires \"tls_roots\" \
-                 (the password unlocks the keystore at that path)"
-            ));
-        }
-
-        // `tls_roots=<path>` implies `tls_ca=pem_file` unless the caller
-        // also explicitly set a different `tls_ca` (in which case we error
-        // because the combination is contradictory).
-        if tls_roots.is_some() {
-            if tls_ca_explicit && tls_ca != CertificateAuthority::PemFile {
+            // tls_* knobs only make sense with TLS scheme.
+            if !tls && (tls_roots.is_some() || tls_ca_explicit || tls_roots_password.is_some()) {
                 return Err(fmt!(
                     ConfigError,
-                    "\"tls_roots\" requires \"tls_ca=pem_file\" (or omit \"tls_ca\")"
+                    "TLS-related keys require the \"wss\" scheme"
                 ));
             }
-            tls_ca = CertificateAuthority::PemFile;
-        }
 
-        let auth = AuthMode::from_parts(
-            username.as_deref(),
-            password.as_deref(),
-            token.as_deref(),
-            auth_verbatim.as_deref(),
-        )?;
+            // `tls_roots_password` only makes sense paired with `tls_roots`
+            // (the password unlocks the file named there). Java enforces
+            // the same pairing — see `QwpQueryClient.java`'s
+            // "tls_roots and tls_roots_password must be provided together"
+            // check.
+            if tls_roots_password.is_some() && tls_roots.is_none() {
+                return Err(fmt!(
+                    ConfigError,
+                    "\"tls_roots_password\" requires \"tls_roots\" \
+                     (the password unlocks the keystore at that path)"
+                ));
+            }
 
-        let cfg = ReaderConfig {
+            // `tls_roots=<path>` implies `tls_ca=pem_file` unless the caller
+            // also explicitly set a different `tls_ca` (in which case we error
+            // because the combination is contradictory).
+            if tls_roots.is_some() {
+                if tls_ca_explicit && tls_ca != CertificateAuthority::PemFile {
+                    return Err(fmt!(
+                        ConfigError,
+                        "\"tls_roots\" requires \"tls_ca=pem_file\" (or omit \"tls_ca\")"
+                    ));
+                }
+                tls_ca = CertificateAuthority::PemFile;
+            }
+            (None, Vec::new(), None, false)
+        };
+
+        let auth = AuthMode::from_parts(username, password, token, auth_verbatim)?;
+
+        let mut cfg = ReaderConfig {
             addrs,
             tls,
             path,
@@ -1080,14 +1334,22 @@ impl ReaderConfig {
             connect_timeout_ms,
             query_timeout_ms,
             zone,
+            zone_policy,
             auth,
             token_provider: None,
             tls_verify,
             tls_ca,
             tls_roots,
-            tls_roots_password,
+            tls_roots_password: tls_roots_password.map(str::to_string),
+            discovery,
+            discovery_addrs,
+            discovery_tls_roots_explicit,
+            discovery_tls_roots_fallback_used,
         };
-        cfg.validate()?;
+        if let Err(err) = cfg.validate() {
+            cfg.zeroize_secrets();
+            return Err(err);
+        }
         Ok(cfg)
     }
 
@@ -1230,16 +1492,111 @@ impl ReaderConfig {
     /// before opening any socket; call it explicitly after mutating
     /// a config you intend to re-use through another entry point.
     pub fn validate(&self) -> Result<()> {
-        if self.addrs.is_empty() {
-            return Err(fmt!(ConfigError, "\"addr\" parameter is empty"));
-        }
-        if self.addrs.len() > MAX_ADDRS {
-            return Err(fmt!(
-                ConfigError,
-                "\"addr\" list length {} exceeds the hard cap of {}",
-                self.addrs.len(),
-                MAX_ADDRS
-            ));
+        if let Some(discovery) = self.discovery.as_ref() {
+            if !self.addrs.is_empty() {
+                return Err(fmt!(
+                    ConfigError,
+                    "cannot combine 'discovery' and static 'addr' endpoints"
+                ));
+            }
+            if !self.tls {
+                return Err(fmt!(
+                    ConfigError,
+                    "coordinator discovery requires TLS ('tls = true')"
+                ));
+            }
+            if matches!(self.tls_verify, TlsVerify::UnsafeOff) {
+                return Err(fmt!(
+                    ConfigError,
+                    "'tls_verify=unsafe_off' is forbidden in discovery mode; TLS certificate verification is mandatory"
+                ));
+            }
+            if self.path != DEFAULT_PATH {
+                return Err(fmt!(
+                    ConfigError,
+                    "'path' cannot be customized in discovery mode; server QWP paths are supplied by the coordinator"
+                ));
+            }
+            if self.connect_timeout_ms == 0 {
+                return Err(fmt!(
+                    ConfigError,
+                    "'connect_timeout' must be greater than 0 in discovery mode"
+                ));
+            }
+            if let Some(id) = &self.client_id {
+                validate_outbound_http_header("X-QWP-Client-Id", id)?;
+            }
+            let _ = normalize_discovery_zone(self.zone.as_deref(), self.zone_policy)?;
+            if self.tls_roots_password.is_some() {
+                if self.tls_roots.is_none()
+                    || self.discovery_tls_roots_explicit.is_none()
+                    || (self.discovery_tls_roots_fallback_used
+                        && self.tls_roots == self.discovery_tls_roots_explicit)
+                {
+                    return Err(fmt!(
+                        ConfigError,
+                        "'tls_roots_password' in discovery mode requires both explicit 'tls_roots' and explicit 'discovery_tls_roots'"
+                    ));
+                }
+                if self.tls_ca != CertificateAuthority::PemFile {
+                    return Err(fmt!(
+                        ConfigError,
+                        "'tls_roots_password' requires 'tls_ca=pem_file'"
+                    ));
+                }
+            }
+            if let Some(roots) = self.tls_roots.as_deref() {
+                validate_tls_path_redacted(roots, "tls_roots")?;
+                if self.tls_ca != CertificateAuthority::PemFile {
+                    return Err(fmt!(
+                        ConfigError,
+                        "'tls_roots' cannot be combined with a non-'pem_file' 'tls_ca'"
+                    ));
+                }
+            } else if self.tls_ca == CertificateAuthority::PemFile {
+                return Err(fmt!(
+                    ConfigError,
+                    "'tls_ca=pem_file' requires 'tls_roots' or 'discovery_tls_roots'"
+                ));
+            }
+            discovery.validate()?;
+        } else {
+            if self.addrs.is_empty() {
+                return Err(fmt!(ConfigError, "\"addr\" parameter is empty"));
+            }
+            if self.addrs.len() > MAX_ADDRS {
+                return Err(fmt!(
+                    ConfigError,
+                    "\"addr\" list length {} exceeds the hard cap of {}",
+                    self.addrs.len(),
+                    MAX_ADDRS
+                ));
+            }
+            if self.zone_policy == ZonePolicy::Strict {
+                return Err(fmt!(
+                    ConfigError,
+                    "'zone_policy=strict' requires 'wss::discovery=...' and cannot be used with static 'addr=...'"
+                ));
+            }
+            if let Some(id) = &self.client_id {
+                reject_crlf("client_id", id)?;
+            }
+            if let Some(z) = &self.zone {
+                reject_crlf("zone", z)?;
+            }
+            // tls_verify=unsafe_off needs the crate feature. Re-checked
+            // here so a post-parse mutation of `cfg.tls_verify =
+            // TlsVerify::UnsafeOff` is rejected too — the TLS builder
+            // silently downgrades to the default verifier when the feature
+            // is off (runtime is safe), so without this check the caller's
+            // explicit "off" intent would be lost without diagnostic.
+            #[cfg(not(feature = "insecure-skip-verify"))]
+            if matches!(self.tls_verify, TlsVerify::UnsafeOff) {
+                return Err(fmt!(
+                    ConfigError,
+                    "\"tls_verify=unsafe_off\" requires the \"insecure-skip-verify\" crate feature"
+                ));
+            }
         }
         if !(1..=HIGHEST_KNOWN_VERSION).contains(&self.max_version) {
             return Err(fmt!(
@@ -1326,9 +1683,9 @@ impl ReaderConfig {
                 MAX_SERVER_INFO_TIMEOUT_MS
             ));
         }
-        // `connect_timeout = 0` is the documented "OS default" sentinel —
-        // don't reject it. Cap the upper bound so a typo can't pin a dialing
-        // thread for an hour.
+        // `connect_timeout = 0` is the documented "OS default" sentinel in
+        // static mode (rejected above in discovery mode). Cap the upper bound
+        // so a typo can't pin a dialing thread for an hour.
         if self.connect_timeout_ms > MAX_CONNECT_TIMEOUT_MS {
             return Err(fmt!(
                 ConfigError,
@@ -1336,19 +1693,6 @@ impl ReaderConfig {
                 self.connect_timeout_ms,
                 MAX_CONNECT_TIMEOUT_MS
             ));
-        }
-        // String fields & auth aren't covered by the numeric/range
-        // checks above. Without these re-checks, a caller who built
-        // `cfg` via `from_conf` (clean) and then mutated `client_id`,
-        // `zone`, or `auth` (the struct's fields are `pub`) could
-        // smuggle CRLF / control bytes into the WS upgrade headers
-        // and inject downstream — `#[non_exhaustive]` blocks struct
-        // literal construction but does not block field assignment.
-        if let Some(id) = &self.client_id {
-            reject_crlf("client_id", id)?;
-        }
-        if let Some(z) = &self.zone {
-            reject_crlf("zone", z)?;
         }
         self.auth.validate()?;
         if self.token_provider.is_some() && !matches!(&self.auth, AuthMode::None) {
@@ -1358,20 +1702,43 @@ impl ReaderConfig {
                 crate::token_provider::PROVIDER_CONFLICTS_WITH_STATIC_AUTH
             ));
         }
-        // tls_verify=unsafe_off needs the crate feature. Re-checked
-        // here so a post-parse mutation of `cfg.tls_verify =
-        // TlsVerify::UnsafeOff` is rejected too — the TLS builder
-        // silently downgrades to the default verifier when the feature
-        // is off (runtime is safe), so without this check the caller's
-        // explicit "off" intent would be lost without diagnostic.
-        #[cfg(not(feature = "insecure-skip-verify"))]
-        if matches!(self.tls_verify, TlsVerify::UnsafeOff) {
-            return Err(fmt!(
-                ConfigError,
-                "\"tls_verify=unsafe_off\" requires the \"insecure-skip-verify\" crate feature"
-            ));
-        }
         Ok(())
+    }
+
+    /// Returns `true` when this configuration uses coordinator discovery
+    /// (`wss::discovery=...`) rather than static `addr=` endpoints.
+    pub fn is_discovery(&self) -> bool {
+        self.discovery.is_some()
+    }
+
+    /// Returns the configured coordinator `host:port` endpoints in discovery
+    /// mode, or an empty slice in static `addr=` mode.
+    pub fn discovery_addrs(&self) -> &[String] {
+        &self.discovery_addrs
+    }
+
+    /// Scrub credential buffers (`auth`, `tls_roots_password`, and any
+    /// discovery mTLS identity) in place using `zeroize`.
+    pub fn zeroize_secrets(&mut self) {
+        self.auth.zeroize_secrets();
+        if let Some(pwd) = self.tls_roots_password.as_mut() {
+            pwd.zeroize();
+        }
+        if let Some(disc) = self.discovery.as_mut()
+            && let Some(id) = disc.tls.identity.as_mut()
+        {
+            id.zeroize();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn discovery_config(&self) -> Option<&DiscoveryConfig> {
+        self.discovery.as_ref()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn has_questdb_auth(&self) -> bool {
+        !matches!(self.auth, AuthMode::None) || self.token_provider.is_some()
     }
 
     pub(crate) fn failover_reconnect_rounds(&self) -> u32 {
@@ -1380,22 +1747,28 @@ impl ReaderConfig {
 
     /// Read-only view of the parsed endpoint list. The list is populated
     /// by [`from_conf`](Self::from_conf) and frozen for the lifetime of
-    /// the config — this getter is the only public access path.
+    /// the config — this getter is the only public access path. Returns
+    /// an empty slice in coordinator discovery mode.
     pub fn addrs(&self) -> &[Endpoint] {
         &self.addrs
     }
 
     /// Build the URL for the WebSocket upgrade against the endpoint at
-    /// `idx` in [`addrs`](Self::addrs). Panics if `idx` is out of range.
+    /// `idx` in [`addrs`](Self::addrs). Returns an empty string when `idx`
+    /// is out of range (including in coordinator discovery mode where
+    /// [`addrs`](Self::addrs) is empty).
     pub fn url_for(&self, idx: usize) -> String {
-        let ep = &self.addrs[idx];
+        let Some(ep) = self.addrs.get(idx) else {
+            return String::new();
+        };
         let scheme = if self.tls { "wss" } else { "ws" };
         // `{ep}` formats as `host:port` (or `[host]:port` for IPv6
         // literals), giving an unambiguous URL authority component.
         format!("{}://{}{}", scheme, ep, self.path)
     }
 
-    /// First endpoint URL — convenience for single-addr configs.
+    /// First endpoint URL — convenience for single-addr configs. Returns an
+    /// empty string in coordinator discovery mode.
     pub fn url(&self) -> String {
         self.url_for(0)
     }
@@ -1499,46 +1872,6 @@ fn default_tls_ca() -> CertificateAuthority {
     }
 }
 
-fn parse_tls_ca(val: &str) -> Result<CertificateAuthority> {
-    Ok(match val {
-        #[cfg(feature = "tls-webpki-certs")]
-        "webpki_roots" => CertificateAuthority::WebpkiRoots,
-        #[cfg(not(feature = "tls-webpki-certs"))]
-        "webpki_roots" => {
-            return Err(fmt!(
-                ConfigError,
-                "\"tls_ca=webpki_roots\" requires the \"tls-webpki-certs\" feature"
-            ));
-        }
-        #[cfg(feature = "tls-native-certs")]
-        "os_roots" => CertificateAuthority::OsRoots,
-        #[cfg(not(feature = "tls-native-certs"))]
-        "os_roots" => {
-            return Err(fmt!(
-                ConfigError,
-                "\"tls_ca=os_roots\" requires the \"tls-native-certs\" feature"
-            ));
-        }
-        #[cfg(all(feature = "tls-webpki-certs", feature = "tls-native-certs"))]
-        "webpki_and_os_roots" => CertificateAuthority::WebpkiAndOsRoots,
-        #[cfg(not(all(feature = "tls-webpki-certs", feature = "tls-native-certs")))]
-        "webpki_and_os_roots" => {
-            return Err(fmt!(
-                ConfigError,
-                "\"tls_ca=webpki_and_os_roots\" requires both the \"tls-webpki-certs\" and \"tls-native-certs\" features"
-            ));
-        }
-        "pem_file" => CertificateAuthority::PemFile,
-        other => {
-            return Err(fmt!(
-                ConfigError,
-                "\"tls_ca\" must be one of webpki_roots|os_roots|webpki_and_os_roots|pem_file (got {:?})",
-                other
-            ));
-        }
-    })
-}
-
 fn parse_value<T>(name: &str, raw: &str) -> Result<T>
 where
     T: FromStr,
@@ -1547,10 +1880,23 @@ where
         .map_err(|_| fmt!(ConfigError, "Could not parse \"{}\" value: {:?}", name, raw))
 }
 
-fn parse_bool(name: &str, raw: &str) -> Result<bool> {
+fn parse_value_redacted<T>(name: &str, raw: &str, redact: bool) -> Result<T>
+where
+    T: FromStr,
+{
+    if redact {
+        raw.parse::<T>()
+            .map_err(|_| fmt!(ConfigError, "invalid value for '{name}'"))
+    } else {
+        parse_value(name, raw)
+    }
+}
+
+fn parse_bool_redacted(name: &str, raw: &str, redact: bool) -> Result<bool> {
     match raw {
         "true" | "on" | "yes" | "1" => Ok(true),
         "false" | "off" | "no" | "0" => Ok(false),
+        _ if redact => Err(fmt!(ConfigError, "invalid boolean value for '{name}'")),
         _ => Err(fmt!(
             ConfigError,
             "\"{}\" must be a boolean (got {:?})",
@@ -3086,6 +3432,300 @@ mod tests {
             err.msg().contains("Invalid port in \"addr\" entry 1"),
             "unexpected msg: {}",
             err.msg()
+        );
+    }
+
+    // --- Coordinator discovery configuration tests (T032) ---
+
+    #[test]
+    fn discovery_conf_valid_defaults_and_non_panicking_accessors() {
+        let conf = "wss::discovery=coord1.internal:9093,[::1]:9093;\
+                    tls_roots=/ca/qdb.pem;\
+                    zone=AZ-1;\
+                    zone_policy=strict;\
+                    request_timeout=30000;";
+        let cfg = ReaderConfig::from_conf(conf).expect("valid discovery config");
+        assert!(cfg.is_discovery());
+        assert!(cfg.tls);
+        assert!(cfg.addrs().is_empty());
+        assert_eq!(cfg.url(), "");
+        assert_eq!(cfg.url_for(0), "");
+        assert_eq!(cfg.url_for(42), "");
+        assert_eq!(
+            cfg.discovery_addrs(),
+            &["coord1.internal:9093".to_string(), "[::1]:9093".to_string()]
+        );
+        assert_eq!(cfg.connect_timeout_ms, DEFAULT_DISCOVERY_CONNECT_TIMEOUT_MS);
+        assert_eq!(cfg.zone.as_deref(), Some("AZ-1"));
+        assert_eq!(cfg.zone_policy, ZonePolicy::Strict);
+        assert_eq!(cfg.tls_ca, CertificateAuthority::PemFile);
+        assert_eq!(
+            cfg.tls_roots.as_deref(),
+            Some(std::path::Path::new("/ca/qdb.pem"))
+        );
+        let disc = cfg.discovery_config().expect("discovery config present");
+        assert_eq!(
+            disc.tls.roots.as_deref(),
+            Some(std::path::Path::new("/ca/qdb.pem"))
+        );
+    }
+
+    #[test]
+    fn static_url_for_out_of_range_never_panics_and_zone_policy_prefer_noop() {
+        let cfg = ReaderConfig::from_conf("ws::addr=localhost:9000;zone=;zone_policy=prefer;")
+            .expect("static with zone_policy=prefer");
+        assert!(!cfg.is_discovery());
+        assert!(cfg.discovery_addrs().is_empty());
+        assert_eq!(cfg.zone_policy, ZonePolicy::Prefer);
+        assert_eq!(cfg.url(), "ws://localhost:9000/read/v1");
+        assert_eq!(cfg.url_for(0), "ws://localhost:9000/read/v1");
+        assert_eq!(cfg.url_for(1), "");
+        assert_eq!(cfg.url_for(usize::MAX), "");
+    }
+
+    #[test]
+    fn discovery_split_ca_and_pem_file_precedence() {
+        // discovery_tls_roots fills data-plane tls_roots when tls_ca is omitted or pem_file.
+        for suffix in ["", "tls_ca=pem_file;"] {
+            let conf =
+                format!("wss::discovery=coord1:9093;discovery_tls_roots=/ca/coord.pem;{suffix}");
+            let cfg = ReaderConfig::from_conf(&conf).expect("discovery_tls_roots fallback");
+            assert_eq!(cfg.tls_ca, CertificateAuthority::PemFile);
+            assert_eq!(
+                cfg.tls_roots.as_deref(),
+                Some(std::path::Path::new("/ca/coord.pem"))
+            );
+        }
+
+        // tls_ca=pem_file with neither tls_roots nor discovery_tls_roots fails closed.
+        let err =
+            ReaderConfig::from_conf("wss::discovery=coord1:9093;tls_ca=pem_file;").unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+
+        // Explicit non-pem_file tls_ca stays on data plane while coordinator uses discovery_tls_roots.
+        #[cfg(feature = "tls-webpki-certs")]
+        {
+            let cfg = ReaderConfig::from_conf(
+                "wss::discovery=coord1:9093;discovery_tls_roots=/ca/coord.pem;tls_ca=webpki_roots;",
+            )
+            .expect("split CA with webpki_roots");
+            assert_eq!(cfg.tls_ca, CertificateAuthority::WebpkiRoots);
+            assert!(cfg.tls_roots.is_none());
+            assert_eq!(
+                cfg.discovery_config().unwrap().tls.roots.as_deref(),
+                Some(std::path::Path::new("/ca/coord.pem"))
+            );
+        }
+
+        #[cfg(feature = "tls-native-certs")]
+        {
+            let cfg = ReaderConfig::from_conf(
+                "wss::discovery=coord1:9093;discovery_tls_roots=/ca/coord.pem;tls_ca=os_roots;",
+            )
+            .expect("split CA with os_roots");
+            assert_eq!(cfg.tls_ca, CertificateAuthority::OsRoots);
+            assert!(cfg.tls_roots.is_none());
+        }
+
+        // tls_roots_password requires both explicit tls_roots and explicit discovery_tls_roots.
+        let err = ReaderConfig::from_conf(
+            "wss::discovery=coord1:9093;tls_roots=/ca/qdb.jks;tls_roots_password=secret;",
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+        assert!(!err.msg().contains("secret"), "{}", err.msg());
+        assert!(!err.msg().contains("/ca/qdb.jks"), "{}", err.msg());
+
+        let cfg = ReaderConfig::from_conf(
+            "wss::discovery=coord1:9093;tls_roots=/ca/qdb.jks;tls_roots_password=secret;\
+             discovery_tls_roots=/ca/coord.pem;",
+        )
+        .expect("explicit split CA with keystore password");
+        assert_eq!(cfg.tls_ca, CertificateAuthority::PemFile);
+        assert_eq!(
+            cfg.tls_roots.as_deref(),
+            Some(std::path::Path::new("/ca/qdb.jks"))
+        );
+        assert_eq!(
+            cfg.discovery_config().unwrap().tls.roots.as_deref(),
+            Some(std::path::Path::new("/ca/coord.pem"))
+        );
+    }
+
+    #[test]
+    fn discovery_rejects_invalid_keys_and_redacts_secrets() {
+        const SECRET: &str = "TOP_SECRET_CRED_99481";
+        const SECRET_PATH: &str = "/private/tenant-secret/roots.pem";
+
+        let bad_cases = [
+            format!("ws::discovery=coord1:9093;token={SECRET};"),
+            format!("wss::discovery=coord1:9093;addr=h:9000;token={SECRET};"),
+            format!("wss::discovery=coord1:9093;path=/read/v1;token={SECRET};"),
+            format!("wss::discovery=coord1:9093;tls_verify=unsafe_off;token={SECRET};"),
+            format!("wss::discovery=coord1:9093;zone_policy=strict;token={SECRET};"),
+            format!("wss::discovery=coord1:9093;zone=   ;zone_policy=strict;token={SECRET};"),
+            "ws::addr=h:9000;zone=az-1;zone_policy=strict;".to_string(),
+            format!("wss::discovery=coord1:9093;connect_timeout=0;token={SECRET};"),
+            format!("wss::discovery=coord1:9093;auth_timeout=0;token={SECRET};"),
+            format!("wss::discovery=coord1:9093;auth_timeout_ms=0;token={SECRET};"),
+            format!("wss::discovery=coord1:9093;request_timeout=0;token={SECRET};"),
+            format!("wss::discovery=coord1:9093;discovery_stale_after_ms=0;token={SECRET};"),
+            // Missing-semicolon secret mergers across discovery & reader keys.
+            format!("wss::discovery=coord1:9093token={SECRET};"),
+            format!("wss::discovery=coord1:9093;connect_timeout=5000token={SECRET};"),
+            format!("wss::discovery=coord1:9093;auth_timeout=5000token={SECRET};"),
+            format!("wss::discovery=coord1:9093;auth_timeout_ms=5000token={SECRET};"),
+            format!("wss::discovery=coord1:9093;request_timeout=5000token={SECRET};"),
+            format!("wss::discovery=coord1:9093;tls_ca=invalid_{SECRET};"),
+            format!("wss::discovery=coord1:9093;tls_verify=on_token={SECRET};"),
+            format!("wss::discovery=coord1:9093;target=any_token={SECRET};"),
+            format!("wss::discovery=coord1:9093;compression=raw_token={SECRET};"),
+            format!("wss::discovery=coord1:9093;failover=true_token={SECRET};"),
+            format!("wss::discovery=coord1:9093;zone_policy=prefer_token={SECRET};"),
+            format!("wss::discovery=coord1:9093;max_version=1_token={SECRET};"),
+            format!("wss::discovery=coord1:9093;unknown_key_{SECRET}=1;"),
+            format!(
+                "wss::discovery=coord1:9093;tls_roots=-----BEGIN CERTIFICATE-----{SECRET_PATH};"
+            ),
+            format!(
+                "wss::discovery=coord1:9093;tls_roots={SECRET_PATH};tls_roots_password={SECRET};"
+            ),
+        ];
+
+        for conf in bad_cases {
+            let err = ReaderConfig::from_conf(&conf)
+                .expect_err(&format!("expected ConfigError for: {conf}"));
+            assert_eq!(err.code(), ErrorCode::ConfigError, "conf={conf}");
+            assert!(
+                !err.msg().contains(SECRET),
+                "secret leaked in error for {conf}: {}",
+                err.msg()
+            );
+            assert!(
+                !err.msg().contains(SECRET_PATH),
+                "secret path leaked in error for {conf}: {}",
+                err.msg()
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_validate_re_enforces_security_invariants_after_mutation() {
+        let base = ReaderConfig::from_conf(
+            "wss::discovery=coord1:9093;tls_roots=/ca/qdb.pem;zone=az-1;zone_policy=prefer;",
+        )
+        .expect("base discovery config");
+
+        let mut c = base.clone();
+        c.tls = false;
+        assert_eq!(c.validate().unwrap_err().code(), ErrorCode::ConfigError);
+
+        let mut c = base.clone();
+        c.tls_verify = TlsVerify::UnsafeOff;
+        assert_eq!(c.validate().unwrap_err().code(), ErrorCode::ConfigError);
+
+        let mut c = base.clone();
+        c.path = "/custom".to_string();
+        assert_eq!(c.validate().unwrap_err().code(), ErrorCode::ConfigError);
+
+        let mut c = base.clone();
+        c.connect_timeout_ms = 0;
+        assert_eq!(c.validate().unwrap_err().code(), ErrorCode::ConfigError);
+
+        let mut c = base.clone();
+        c.client_id = Some("bad\x01client".to_string());
+        assert_eq!(c.validate().unwrap_err().code(), ErrorCode::ConfigError);
+
+        let mut c = base.clone();
+        c.zone = Some("bad zone".to_string());
+        assert_eq!(c.validate().unwrap_err().code(), ErrorCode::ConfigError);
+
+        let mut c = base.clone();
+        c.zone = Some("a".repeat(65));
+        assert_eq!(c.validate().unwrap_err().code(), ErrorCode::ConfigError);
+
+        let mut c = base.clone();
+        c.zone = None;
+        c.zone_policy = ZonePolicy::Strict;
+        assert_eq!(c.validate().unwrap_err().code(), ErrorCode::ConfigError);
+
+        let mut c = base.clone();
+        c.zone = Some("   ".to_string());
+        c.zone_policy = ZonePolicy::Strict;
+        assert_eq!(c.validate().unwrap_err().code(), ErrorCode::ConfigError);
+
+        // Mutating tls_roots_password without explicit discovery_tls_roots must fail.
+        let mut c = base.clone();
+        c.tls_roots_password = Some("pw".to_string());
+        assert_eq!(c.validate().unwrap_err().code(), ErrorCode::ConfigError);
+
+        // Mutating tls_roots_password when tls_roots came only from discovery_tls_roots fallback must fail.
+        let mut c_fallback = ReaderConfig::from_conf(
+            "wss::discovery=coord1:9093;discovery_tls_roots=/ca/coord.pem;",
+        )
+        .expect("fallback discovery config");
+        c_fallback.tls_roots_password = Some("pw".to_string());
+        assert_eq!(
+            c_fallback.validate().unwrap_err().code(),
+            ErrorCode::ConfigError
+        );
+
+        // Mutating addrs on a discovery config must fail.
+        let mut c = base.clone();
+        c.addrs.push(Endpoint::new("static.host", 9000));
+        assert_eq!(c.validate().unwrap_err().code(), ErrorCode::ConfigError);
+
+        // Mutating zone_policy=Strict on a static config must fail.
+        let mut static_cfg = ReaderConfig::from_conf("ws::addr=h:9000;zone=az-1;").unwrap();
+        static_cfg.zone_policy = ZonePolicy::Strict;
+        assert_eq!(
+            static_cfg.validate().unwrap_err().code(),
+            ErrorCode::ConfigError
+        );
+    }
+
+    #[test]
+    fn debug_redacts_secrets_and_zeroize_secrets_scrubs_config() {
+        let mut cfg = ReaderConfig::from_conf(
+            "wss::discovery=coord1:9093;\
+             tls_roots=/secret/qdb.jks;\
+             tls_roots_password=SUPER_KEYSTORE_PW;\
+             discovery_tls_roots=/secret/coord-ca.pem;\
+             discovery_tls_cert=/secret/client.crt;\
+             discovery_tls_key=/secret/client.key;\
+             discovery_identity=spiffe://secret.example/node-1;\
+             username=secret_user;\
+             password=SUPER_BASIC_PW;",
+        )
+        .expect("valid discovery config");
+
+        let dbg = format!("{cfg:?}");
+        for secret in [
+            "SUPER_KEYSTORE_PW",
+            "SUPER_BASIC_PW",
+            "secret_user",
+            "/secret/qdb.jks",
+            "/secret/coord-ca.pem",
+            "/secret/client.crt",
+            "/secret/client.key",
+            "spiffe://secret.example/node-1",
+        ] {
+            assert!(
+                !dbg.contains(secret),
+                "secret {secret} leaked in Debug: {dbg}"
+            );
+        }
+        assert!(
+            dbg.contains("<redacted>"),
+            "Debug missing <redacted>: {dbg}"
+        );
+
+        cfg.zeroize_secrets();
+        assert_eq!(cfg.tls_roots_password.as_deref(), Some(""));
+        assert!(cfg.is_discovery());
+        assert_eq!(
+            cfg.discovery_config().unwrap().tls.identity.as_deref(),
+            Some("")
         );
     }
 }
