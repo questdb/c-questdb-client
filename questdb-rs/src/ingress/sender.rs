@@ -73,6 +73,12 @@ pub(crate) use qwp_ws_driver::{
 };
 
 #[cfg(feature = "_sender-qwp-ws")]
+pub(crate) mod qwp_ws_managed_fencer;
+
+#[cfg(feature = "_sender-qwp-ws")]
+pub(crate) mod qwp_ws_managed_upgrade;
+
+#[cfg(feature = "_sender-qwp-ws")]
 mod qwp_ws_ownership;
 
 #[cfg(feature = "_sender-qwp-ws")]
