@@ -24,10 +24,11 @@
 
 //! RFC 6455 frame header parser + outbound-frame writer.
 //!
-//! Parser covers the four opcodes QWP actually uses (Binary, Close,
-//! Ping, Pong); Text, continuation, and reserved opcodes are protocol
-//! errors. Reserved bits (rsv1/2/3) must all be zero — we negotiated no
-//! extensions at upgrade time.
+//! `FrameHeader::parse` keeps QWP streams binary-only (Binary, Close,
+//! Ping, Pong; Text, Continuation, and reserved opcodes are protocol
+//! errors), while `FrameHeader::parse_rfc6455` additionally accepts Text
+//! and Continuation frames. Reserved bits (rsv1/2/3) must all be zero —
+//! we negotiated no extensions at upgrade time.
 //!
 //! Writer always sets FIN=1 and MASK=1 (client→server frames MUST be
 //! masked per RFC 6455 §5.3). Mask key generation is the caller's job
@@ -42,9 +43,12 @@
 
 use super::mask::apply_mask;
 
-/// Opcodes used by QWP. The byte values are fixed by RFC 6455 §5.2.
+/// RFC 6455 §5.2 opcodes. `FrameHeader::parse` keeps QWP streams binary-only;
+/// `FrameHeader::parse_rfc6455` additionally accepts `Continuation` and `Text`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Opcode {
+    Continuation = 0x0,
+    Text = 0x1,
     Binary = 0x2,
     Close = 0x8,
     Ping = 0x9,
@@ -108,10 +112,20 @@ pub(crate) const OPCODE_PONG: u8 = 0xA;
 //   Client→server header max: 10 + 4 (mask key) = 14 bytes
 
 impl FrameHeader {
-    /// Parse a server-to-client frame header from `bytes`. Returns
-    /// `Err(Incomplete)` if more bytes are needed; otherwise advances
-    /// internal cursors via the returned `header_len`.
+    /// Parse a binary-only QWP server-to-client frame header from `bytes`.
+    /// Rejects `Text` and `Continuation` opcodes.
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, FrameError> {
+        Self::parse_inner(bytes, false)
+    }
+
+    /// Parse any standard RFC 6455 server-to-client frame header from `bytes`,
+    /// including `Text` and `Continuation` frames used by coordinator discovery.
+    #[allow(dead_code)]
+    pub(crate) fn parse_rfc6455(bytes: &[u8]) -> Result<Self, FrameError> {
+        Self::parse_inner(bytes, true)
+    }
+
+    fn parse_inner(bytes: &[u8], allow_text_and_continuation: bool) -> Result<Self, FrameError> {
         if bytes.len() < 2 {
             return Err(FrameError::Incomplete);
         }
@@ -130,6 +144,8 @@ impl FrameHeader {
             OPCODE_CLOSE => Opcode::Close,
             OPCODE_PING => Opcode::Ping,
             OPCODE_PONG => Opcode::Pong,
+            OPCODE_CONTINUATION if allow_text_and_continuation => Opcode::Continuation,
+            OPCODE_TEXT if allow_text_and_continuation => Opcode::Text,
             OPCODE_CONTINUATION => {
                 return Err(FrameError::Protocol(
                     "WS continuation frame from server (QWP never fragments)",
@@ -157,6 +173,9 @@ impl FrameHeader {
         }
 
         let len_field = b1 & LEN_MASK;
+        if is_control && len_field > 125 {
+            return Err(FrameError::Protocol("control frame payload > 125 bytes"));
+        }
         let (payload_len, header_len) = match len_field {
             0..=125 => (len_field as u64, 2),
             126 => {
@@ -195,10 +214,6 @@ impl FrameHeader {
             }
             _ => unreachable!("len_field is 7 bits"),
         };
-
-        if is_control && payload_len > 125 {
-            return Err(FrameError::Protocol("control frame payload > 125 bytes"));
-        }
 
         Ok(FrameHeader {
             fin,
@@ -395,10 +410,23 @@ mod tests {
     fn parse_rejects_oversized_control() {
         // FIN=1, opcode=Ping, len=200 — control frames are ≤ 125.
         let bytes = [0x89, 126, 0, 200];
-        assert!(matches!(
+        assert_eq!(
             FrameHeader::parse(&bytes),
-            Err(FrameError::Protocol(_))
-        ));
+            Err(FrameError::Protocol("control frame payload > 125 bytes"))
+        );
+
+        // Truncated 2-byte control frames with extended length codes 126/127 are
+        // rejected immediately as Protocol errors instead of returning Incomplete.
+        for truncated in [[0x88, 126], [0x89, 126], [0x89, 127], [0x8A, 127]] {
+            assert_eq!(
+                FrameHeader::parse(&truncated),
+                Err(FrameError::Protocol("control frame payload > 125 bytes"))
+            );
+            assert_eq!(
+                FrameHeader::parse_rfc6455(&truncated),
+                Err(FrameError::Protocol("control frame payload > 125 bytes"))
+            );
+        }
     }
 
     #[test]
@@ -499,5 +527,68 @@ mod tests {
         let header = FrameHeader::parse(&server_view).unwrap();
         assert_eq!(header.opcode, Opcode::Binary);
         assert_eq!(header.payload_len as usize, payload.len());
+    }
+
+    #[test]
+    fn parse_rfc6455_accepts_text_and_continuation_while_parse_stays_binary_only() {
+        // FIN=0 Text frame, len=3.
+        let text_frag = [0x01, 0x03, b'a', b'b', b'c'];
+        let h_text = FrameHeader::parse_rfc6455(&text_frag).unwrap();
+        assert!(!h_text.fin);
+        assert_eq!(h_text.opcode, Opcode::Text);
+        assert_eq!(h_text.payload_len, 3);
+        assert_eq!(h_text.header_len, 2);
+        assert_eq!(
+            FrameHeader::parse(&text_frag),
+            Err(FrameError::Protocol("WS text frame (QWP is binary-only)"))
+        );
+
+        // FIN=1 Continuation frame, 16-bit len=300.
+        let cont_final = [0x80, 126, 0x01, 0x2C];
+        let h_cont = FrameHeader::parse_rfc6455(&cont_final).unwrap();
+        assert!(h_cont.fin);
+        assert_eq!(h_cont.opcode, Opcode::Continuation);
+        assert_eq!(h_cont.payload_len, 300);
+        assert_eq!(h_cont.header_len, 4);
+        assert_eq!(
+            FrameHeader::parse(&cont_final),
+            Err(FrameError::Protocol(
+                "WS continuation frame from server (QWP never fragments)"
+            ))
+        );
+
+        // Still rejects reserved opcodes, RSV bits, masked server frames, and non-minimal lengths.
+        assert!(matches!(
+            FrameHeader::parse_rfc6455(&[0x83, 0x01]),
+            Err(FrameError::Protocol(_))
+        ));
+        assert!(matches!(
+            FrameHeader::parse_rfc6455(&[0xA1, 0x01]),
+            Err(FrameError::Protocol(_))
+        ));
+        assert!(matches!(
+            FrameHeader::parse_rfc6455(&[0x81, 0x81, 0, 0, 0, 0, b'x']),
+            Err(FrameError::Protocol(_))
+        ));
+        assert!(matches!(
+            FrameHeader::parse_rfc6455(&[0x81, 126, 0, 125]),
+            Err(FrameError::Protocol(_))
+        ));
+        assert!(matches!(
+            FrameHeader::parse_rfc6455(&[0x81, 127, 0x80, 0, 0, 0, 0, 0, 0, 0]),
+            Err(FrameError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn encode_text_frame_sets_text_opcode() {
+        let mut out = Vec::new();
+        let mask = [0x12, 0x34, 0x56, 0x78];
+        let frame = encode_client_frame(&mut out, Opcode::Text, mask, b"{}");
+        assert_eq!(frame[0], 0x81);
+        assert_eq!(frame[1], 0x82);
+        let mut unmasked = frame[6..].to_vec();
+        apply_mask(&mut unmasked, mask, 0);
+        assert_eq!(unmasked, b"{}");
     }
 }

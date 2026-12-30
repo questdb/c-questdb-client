@@ -694,18 +694,17 @@ impl ColumnConn {
                             "QWP/WebSocket server sent a fragmented frame; QWP is FIN-only"
                         )));
                     }
-                    if h.payload_len > MAX_INBOUND_FRAME_BYTES {
-                        return Err(self.latch(error::fmt!(
-                            SocketError,
-                            "WS frame declared {} payload bytes (max {})",
-                            h.payload_len,
-                            MAX_INBOUND_FRAME_BYTES
-                        )));
-                    }
-                    let payload_len = h.payload_len as usize;
+                    let (payload_len, total_len) = match validated_inbound_frame_lens(
+                        h.header_len,
+                        h.payload_len,
+                        MAX_INBOUND_FRAME_BYTES,
+                    ) {
+                        Ok(lens) => lens,
+                        Err(err) => return Err(self.latch(err)),
+                    };
                     let header_len = h.header_len;
                     // Check if we have enough leftover for header + payload.
-                    if self.leftover.len() < header_len + payload_len {
+                    if self.leftover.len() < total_len {
                         // We have the header but not the full payload yet.
                         // Try one non-blocking read to get more.
                         if !self.try_fill_leftover()? {
@@ -733,6 +732,12 @@ impl ColumnConn {
                                     self.must_close = true;
                                 })
                                 .map(Some);
+                        }
+                        Opcode::Continuation | Opcode::Text => {
+                            return Err(self.latch(error::fmt!(
+                                SocketError,
+                                "QWP/WebSocket server sent unexpected non-binary opcode"
+                            )));
                         }
                         Opcode::Ping => {
                             self.send_pong(payload_len)?;
@@ -777,15 +782,14 @@ impl ColumnConn {
                     "QWP/WebSocket server sent a fragmented frame; QWP is FIN-only"
                 )));
             }
-            let payload_len = header.payload_len as usize;
-            if header.payload_len > MAX_INBOUND_FRAME_BYTES {
-                return Err(self.latch(error::fmt!(
-                    SocketError,
-                    "WS frame declared {} payload bytes (max {})",
-                    header.payload_len,
-                    MAX_INBOUND_FRAME_BYTES
-                )));
-            }
+            let (payload_len, _) = match validated_inbound_frame_lens(
+                header.header_len,
+                header.payload_len,
+                MAX_INBOUND_FRAME_BYTES,
+            ) {
+                Ok(lens) => lens,
+                Err(err) => return Err(self.latch(err)),
+            };
             self.read_buf.clear();
             if self.read_buf.try_reserve(payload_len).is_err() {
                 return Err(self.latch(error::fmt!(
@@ -804,6 +808,12 @@ impl ColumnConn {
                         // QWP response schema. Latch and surface.
                         self.must_close = true;
                     });
+                }
+                Opcode::Continuation | Opcode::Text => {
+                    return Err(self.latch(error::fmt!(
+                        SocketError,
+                        "QWP/WebSocket server sent unexpected non-binary opcode"
+                    )));
                 }
                 Opcode::Ping => {
                     self.send_pong(payload_len)?;
@@ -1232,6 +1242,40 @@ fn map_error_status(status: u8, msg: &str) -> crate::Error {
             msg
         ),
     }
+}
+
+/// Validates an inbound WS frame's `payload_len` in 64-bit precision before
+/// converting to `usize` and computing `header_len + payload_len` with
+/// overflow checking.
+fn validated_inbound_frame_lens(
+    header_len: usize,
+    payload_len: u64,
+    max_payload: u64,
+) -> Result<(usize, usize)> {
+    if payload_len > max_payload {
+        return Err(error::fmt!(
+            SocketError,
+            "WS frame declared {} payload bytes (max {})",
+            payload_len,
+            max_payload
+        ));
+    }
+    let payload_len = usize::try_from(payload_len).map_err(|_| {
+        error::fmt!(
+            SocketError,
+            "WS frame declared {} payload bytes exceeding platform address space",
+            payload_len
+        )
+    })?;
+    let total_len = header_len.checked_add(payload_len).ok_or_else(|| {
+        error::fmt!(
+            SocketError,
+            "WS frame size ({} + {}) overflows usize",
+            header_len,
+            payload_len
+        )
+    })?;
+    Ok((payload_len, total_len))
 }
 
 /// On-wire byte count of the client-to-server WS header for a given
@@ -1862,5 +1906,58 @@ mod tests {
             assert_eq!(err.code(), expected, "status 0x{status:02x}");
             assert!(conn.must_close(), "error must latch the connection");
         }
+    }
+
+    #[test]
+    fn validated_inbound_frame_lens_rejects_32bit_truncation_probe_and_overflow() {
+        let probe: u64 = 0x0000_0001_0000_0005;
+        let err = validated_inbound_frame_lens(10, probe, MAX_INBOUND_FRAME_BYTES).unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::SocketError);
+
+        let overflow = validated_inbound_frame_lens(10, usize::MAX as u64, u64::MAX).unwrap_err();
+        assert_eq!(overflow.code(), crate::ErrorCode::SocketError);
+
+        assert_eq!(
+            validated_inbound_frame_lens(4, 256, MAX_INBOUND_FRAME_BYTES).unwrap(),
+            (256, 260)
+        );
+    }
+
+    #[test]
+    fn recv_paths_reject_32bit_truncation_probe_frame() {
+        // Valid 11-byte QWP OK payload (`sequence=0`, `table_count=0`) paired with
+        // declared length `0x0000_0001_0000_000Bu64`, which would narrow to `11usize`
+        // and decode as `Ok(QwpResponse::Ok)` if 32-bit truncation bypassed the cap check.
+        let valid_ok_payload = [QWP_STATUS_OK, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(matches!(
+            parse_qwp_response(&valid_ok_payload),
+            Ok(QwpResponse::Ok { sequence: 0, .. })
+        ));
+
+        let mut probe_frame = vec![0x82, 127];
+        probe_frame.extend_from_slice(&0x0000_0001_0000_000Bu64.to_be_bytes());
+        probe_frame.extend_from_slice(&valid_ok_payload);
+
+        let mut conn_try = ColumnConn::for_test(dummy_ws_stream(), DurableAckTiers::Off);
+        conn_try.leftover.extend_from_slice(&probe_frame);
+        let err = conn_try.try_recv_qwp_response().unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::SocketError);
+        assert!(
+            err.msg().contains("max"),
+            "expected frame-cap rejection, got: {}",
+            err.msg()
+        );
+        assert!(conn_try.must_close());
+
+        let mut conn_block = ColumnConn::for_test(dummy_ws_stream(), DurableAckTiers::Off);
+        conn_block.leftover.extend_from_slice(&probe_frame);
+        let err = conn_block.recv_qwp_response().unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::SocketError);
+        assert!(
+            err.msg().contains("max"),
+            "expected frame-cap rejection, got: {}",
+            err.msg()
+        );
+        assert!(conn_block.must_close());
     }
 }
