@@ -75,7 +75,7 @@ use ring::{
 #[cfg(feature = "_sync-sender")]
 mod conf;
 #[cfg(feature = "_sender-qwp-ws")]
-pub(crate) use conf::DurableAckTiers;
+pub(crate) use conf::{DurableAckTiers, saturating_deadline};
 
 #[cfg(feature = "_sender-qwp-ws")]
 pub mod conn_events;
@@ -98,7 +98,10 @@ pub use buffer::*;
 pub(crate) mod sender;
 #[cfg(feature = "_sender-qwp-ws")]
 pub(crate) use sender::QwpWsRoleReject;
-#[cfg(feature = "polars-ingress")]
+#[cfg(all(
+    feature = "sync-sender-qwp-ws",
+    any(test, feature = "polars-ingress", feature = "polars-egress")
+))]
 pub(crate) use sender::ReconnectPolicy;
 #[cfg(feature = "sync-sender-qwp-ws")]
 pub(crate) use sender::ReconnectReason;
@@ -823,6 +826,8 @@ impl QwpWsConnector {
         conn_events: std::sync::Arc<conn_events::ConnectionEventSource>,
         rejection_sink: std::sync::Arc<rejection_events::RejectionEventSource>,
         force_async_initial_connect: bool,
+        pool_abort: Option<&crate::discovery::abort::LookupAbortHandle>,
+        outer_budget: Option<Duration>,
     ) -> Result<sender::qwp_ws::SyncQwpWsHandlerState> {
         if !self.is_discovery {
             return Err(error::fmt!(
@@ -846,6 +851,8 @@ impl QwpWsConnector {
             inputs,
             &qwp_ws,
             self.auth_header.clone(),
+            pool_abort,
+            outer_budget,
         )
     }
 
@@ -5163,6 +5170,8 @@ mod discovery_write_tests {
                     Arc::clone(&conn_events),
                     Arc::clone(&rejection_sink),
                     false,
+                    Some(&abort),
+                    None,
                 )
                 .err()
                 .expect("static sfa managed connect must fail")
@@ -5203,6 +5212,8 @@ mod discovery_write_tests {
                 conn_events,
                 rejection_sink,
                 false,
+                Some(&abort),
+                None,
             )
             .err()
             .expect("refused lookup must fail fast on sync pooled SFA connect");

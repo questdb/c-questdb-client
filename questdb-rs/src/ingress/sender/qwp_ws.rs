@@ -5465,7 +5465,8 @@ pub(crate) fn connect_managed_qwp_ws(
     qwp_ws: &QwpWsConfig,
     auth_header: Option<String>,
 ) -> crate::Result<SyncProtocolHandler> {
-    let mut state = connect_managed_qwp_ws_background_state(inputs, qwp_ws, auth_header)?;
+    let mut state =
+        connect_managed_qwp_ws_background_state(inputs, qwp_ws, auth_header, None, None)?;
     let persisted = state.persisted_symbol_dict.take();
     state.encoder.set_persisted_symbol_dict(persisted);
     let _ = std::mem::take(&mut state.recovered_dict_entries);
@@ -5474,11 +5475,19 @@ pub(crate) fn connect_managed_qwp_ws(
 
 /// Builds a background-runner managed QWP/WebSocket handler state shared by
 /// standalone row/SF writers and pooled writers over `Arc<dyn DiscoveryClient>`.
+///
+/// When `parent_abort` is provided, synchronous initial connect links a child
+/// abort handle to it so pool shutdown wakes blocked borrows promptly without
+/// aborting an already-established runner's own `root_abort`. When
+/// `outer_budget` is `Some`, synchronous initial connect (`Off` and `Sync`
+/// modes) is clamped to that budget.
 #[allow(dead_code)] // Consumed by QwpWsConnector and pool wiring.
 pub(crate) fn connect_managed_qwp_ws_background_state(
     inputs: ManagedQwpWsInputs,
     qwp_ws: &QwpWsConfig,
     auth_header: Option<String>,
+    parent_abort: Option<&LookupAbortHandle>,
+    outer_budget: Option<Duration>,
 ) -> crate::Result<SyncQwpWsHandlerState> {
     let normalized_qwp_ws = qwp_ws.normalized_for_discovery()?;
     let orphan_config =
@@ -5545,11 +5554,15 @@ pub(crate) fn connect_managed_qwp_ws_background_state(
         )
     } else {
         let mut queue = open_configured_qwp_ws_queue(qwp_ws)?;
+        let initial_abort =
+            parent_abort.map_or_else(|| managed.root_abort.clone(), LookupAbortHandle::child);
         let connected = connect_managed_initial(
             &mut managed,
             qwp_ws,
             auth_header.as_deref(),
             Some(&traffic_gate),
+            &initial_abort,
+            outer_budget,
         )?;
         let transport = BlockingQwpWsTransport::from_connected_managed(
             managed,
@@ -5631,6 +5644,8 @@ fn connect_managed_initial(
     qwp_ws: &QwpWsConfig,
     auth_header: Option<&str>,
     traffic_gate: Option<&TrafficGate>,
+    initial_abort: &LookupAbortHandle,
+    outer_budget: Option<Duration>,
 ) -> crate::Result<ManagedWriteConnectSuccess> {
     match *qwp_ws.initial_connect_retry {
         QwpWsInitialConnectMode::Off => connect_managed_write_round(
@@ -5645,22 +5660,44 @@ fn connect_managed_initial(
             auth_header,
             qwp_ws.conn_events.as_deref(),
             traffic_gate,
-            &managed.root_abort,
-            None,
+            initial_abort,
+            outer_budget,
         ),
         QwpWsInitialConnectMode::Sync | QwpWsInitialConnectMode::Async => {
+            if outer_budget.is_some_and(|b| b.is_zero()) {
+                return connect_managed_write_round(
+                    &managed.client,
+                    &managed.fencer,
+                    &managed.roots,
+                    managed.attach_delay,
+                    &managed.attempt_abort_slot,
+                    &mut managed.addr_offset,
+                    QwpWsConnectKind::Foreground,
+                    qwp_ws,
+                    auth_header,
+                    qwp_ws.conn_events.as_deref(),
+                    traffic_gate,
+                    initial_abort,
+                    Some(Duration::ZERO),
+                );
+            }
             let started = Instant::now();
             let zero_retry_budget = qwp_ws.reconnect_max_duration.is_zero();
-            let deadline = saturating_deadline(started, *qwp_ws.reconnect_max_duration);
+            let effective_budget = match outer_budget {
+                Some(outer) if zero_retry_budget => outer,
+                Some(outer) => (*qwp_ws.reconnect_max_duration).min(outer),
+                None => *qwp_ws.reconnect_max_duration,
+            };
+            let deadline = saturating_deadline(started, effective_budget);
             let mut backoff = *qwp_ws.reconnect_initial_backoff;
             let mut attempts = 0usize;
             let mut last_error = None;
             loop {
-                let outer_budget = if zero_retry_budget {
+                let round_budget = if zero_retry_budget {
                     if attempts > 0 {
                         break;
                     }
-                    None
+                    outer_budget
                 } else {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
@@ -5681,8 +5718,8 @@ fn connect_managed_initial(
                     auth_header,
                     qwp_ws.conn_events.as_deref(),
                     traffic_gate,
-                    &managed.root_abort,
-                    outer_budget,
+                    initial_abort,
+                    round_budget,
                 ) {
                     Ok(connected) => return Ok(connected),
                     Err(err) if reconnect_error_is_foreground_terminal(&err) => return Err(err),
@@ -5702,10 +5739,7 @@ fn connect_managed_initial(
                             backoff,
                         )
                         .min(remaining);
-                        if managed
-                            .root_abort
-                            .sleep_until(saturating_deadline(now, sleep_for))
-                        {
+                        if initial_abort.sleep_until(saturating_deadline(now, sleep_for)) {
                             return Err(crate::Error::new(
                                 crate::ErrorCode::Cancelled,
                                 "managed QWP write initial connect cancelled",
@@ -11566,7 +11600,8 @@ mod tests {
                 roots: test_roots(),
                 attach_delay: Duration::from_millis(1_000),
             };
-            let state = connect_managed_qwp_ws_background_state(inputs, &qwp_ws, None).unwrap();
+            let state =
+                connect_managed_qwp_ws_background_state(inputs, &qwp_ws, None, None, None).unwrap();
 
             // Prove the background runner's lookup_fresh is parked before tripping abort.
             client.wait_until_lookup_parked(Duration::from_secs(2));
@@ -11909,7 +11944,15 @@ mod tests {
                     ConfigSetting::new_specified(Duration::from_secs(5));
                 qwp_ws.reconnect_initial_backoff =
                     ConfigSetting::new_specified(Duration::from_millis(10));
-                let err = match connect_managed_initial(&mut managed, &qwp_ws, None, None) {
+                let init_abort = managed.root_abort.clone();
+                let err = match connect_managed_initial(
+                    &mut managed,
+                    &qwp_ws,
+                    None,
+                    None,
+                    &init_abort,
+                    None,
+                ) {
                     Ok(_) => panic!("{mode:?}: expected TlsError"),
                     Err(err) => err,
                 };
@@ -12015,7 +12058,8 @@ mod tests {
                     attach_delay: Duration::from_millis(1_000),
                 };
                 let mut state =
-                    connect_managed_qwp_ws_background_state(inputs, &qwp_ws, None).unwrap();
+                    connect_managed_qwp_ws_background_state(inputs, &qwp_ws, None, None, None)
+                        .unwrap();
                 assert!(state.orphan_pool.is_some());
 
                 // Wait until at least one lookup_fresh is parked.
@@ -12136,7 +12180,15 @@ mod tests {
             init_qwp.initial_connect_retry =
                 ConfigSetting::new_specified(QwpWsInitialConnectMode::Sync);
             init_qwp.reconnect_max_duration = ConfigSetting::new_specified(Duration::ZERO);
-            let init_err = match connect_managed_initial(&mut managed, &init_qwp, None, None) {
+            let init_abort = managed.root_abort.clone();
+            let init_err = match connect_managed_initial(
+                &mut managed,
+                &init_qwp,
+                None,
+                None,
+                &init_abort,
+                None,
+            ) {
                 Ok(_) => panic!("expected DiscoveryRefused"),
                 Err(err) => err,
             };
@@ -12217,7 +12269,8 @@ mod tests {
                 attach_delay: Duration::from_millis(1_000),
             };
             let state =
-                connect_managed_qwp_ws_background_state(inputs, &default_async, None).unwrap();
+                connect_managed_qwp_ws_background_state(inputs, &default_async, None, None, None)
+                    .unwrap();
             assert_eq!(state.request_durable_ack, DurableAckTiers::LegacyReplicated);
             state.runner.abort_connects();
             drop(state);
@@ -12286,11 +12339,12 @@ mod tests {
                     roots: test_roots(),
                     attach_delay: Duration::from_millis(1_000),
                 };
-                let bg_err =
-                    match connect_managed_qwp_ws_background_state(inputs_bg, &bad_cfg, None) {
-                        Ok(_) => panic!("{label}: background state must reject invalid config"),
-                        Err(err) => err,
-                    };
+                let bg_err = match connect_managed_qwp_ws_background_state(
+                    inputs_bg, &bad_cfg, None, None, None,
+                ) {
+                    Ok(_) => panic!("{label}: background state must reject invalid config"),
+                    Err(err) => err,
+                };
                 assert_eq!(bg_err.code(), crate::ErrorCode::ConfigError, "{label}");
                 assert_eq!(c_bg.lookups.load(Ordering::Relaxed), 0, "{label}");
 

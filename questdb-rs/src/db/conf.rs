@@ -102,7 +102,7 @@ pub(crate) struct ParsedConf {
     /// `sf_dir` was set: store-and-forward senders use disk-backed,
     /// pool-minted slot directories. When false they use in-memory queues.
     pub(crate) sf_disk: bool,
-    /// `discovery=...` mode was detected and passed structural pre-checks.
+    /// `discovery=...` mode was detected and passed discovery pre-checks.
     pub(crate) is_discovery: bool,
 }
 
@@ -112,11 +112,14 @@ pub(crate) struct ParsedConf {
 /// The conf string itself is **not** rewritten — the underlying
 /// `SenderBuilder` silently ignores the pool keys, so a single parse over the
 /// original conf is enough. This function pre-detects coordinator discovery
-/// (enforcing secret/path redaction and Feature 001 writer guards), checks the
-/// schema, validates store-and-forward opt-in, and returns the [`PoolConfig`]
-/// the pool machinery needs.
+/// (enforcing secret/path redaction and discovery write security invariants),
+/// checks the schema, validates store-and-forward opt-in, and returns the
+/// [`PoolConfig`] the pool machinery needs.
 pub(crate) fn parse(conf: &str) -> Result<ParsedConf> {
     let is_discovery = crate::discovery::config::precheck_discovery_conf_str(conf)?;
+    if is_discovery {
+        let _ = crate::discovery::config::validate_discovery_conf_str(conf)?;
+    }
 
     let Some((service, params)) = conf.split_once("::") else {
         return Err(error::fmt!(
@@ -138,6 +141,7 @@ pub(crate) fn parse(conf: &str) -> Result<ParsedConf> {
     let mut sf_dir_specified = false;
     let mut query_pool_min_specified = false;
     let mut initial_connect_retry: Option<String> = None;
+    let mut request_durable_ack: Option<crate::ingress::DurableAckTiers> = None;
 
     walk_params(params, is_discovery, |key, value| {
         // `sf_dir` selects disk-backed store-and-forward slots;
@@ -150,19 +154,29 @@ pub(crate) fn parse(conf: &str) -> Result<ParsedConf> {
         match key {
             "request_durable_ack" => {
                 // Syntactic check; the SenderBuilder parses the same value
-                // again for ColumnConn.
-                if let Err(err) = crate::ingress::DurableAckTiers::parse_conf(value) {
-                    if is_discovery {
-                        return Err(error::fmt!(
-                            ConfigError,
-                            "Invalid value for \"request_durable_ack\" \
-                             (expected 'off', 'on', 'local', 'replicated', or 'local,replicated')"
-                        ));
-                    }
-                    return Err(err);
+                // again for ColumnConn. In discovery mode, reject non-replicated
+                // tiers and normalize `on`/`replicated` to `LegacyReplicated`.
+                let tiers = if is_discovery {
+                    crate::ingress::DurableAckTiers::parse_conf_redacted(value, true)?
+                } else {
+                    crate::ingress::DurableAckTiers::parse_conf(value)?
+                };
+                if is_discovery {
+                    let normalized =
+                        crate::ingress::DurableAckTiers::normalize_for_discovery(Some(tiers))?;
+                    request_durable_ack = Some(normalized);
+                } else {
+                    request_durable_ack = Some(tiers);
                 }
             }
-            "qwp_ws_progress" if value != "background" => {
+            "durable_ack_keepalive_interval_millis" if is_discovery => {
+                let _ = crate::discovery::config::parse_discovery_positive_duration_ms(
+                    "durable_ack_keepalive_interval_millis",
+                    value,
+                    None,
+                )?;
+            }
+            "qwp_ws_progress" if !value.eq_ignore_ascii_case("background") => {
                 if is_discovery {
                     return Err(error::fmt!(
                         ConfigError,
@@ -336,8 +350,8 @@ pub(crate) fn parse(conf: &str) -> Result<ParsedConf> {
             pool.query_pool_max
         ));
     }
-    if is_discovery && pool.sender_pool_min > 0 {
-        return Err(crate::discovery::config::discovery_write_not_supported_error());
+    if is_discovery {
+        let _ = crate::ingress::DurableAckTiers::normalize_for_discovery(request_durable_ack)?;
     }
 
     Ok(ParsedConf {
@@ -646,7 +660,13 @@ mod tests {
 
     #[test]
     fn accepts_explicit_background_progress_mode() {
-        let _ = parse_ok("ws::addr=localhost:9000;qwp_ws_progress=background;");
+        for value in ["background", "BACKGROUND", "Background"] {
+            let _ = parse_ok(&format!("ws::addr=localhost:9000;qwp_ws_progress={value};"));
+            let p = parse_ok(&format!(
+                "wss::discovery=coord1:9093;qwp_ws_progress={value};"
+            ));
+            assert!(p.is_discovery);
+        }
     }
 
     #[test]
@@ -666,32 +686,149 @@ mod tests {
     }
 
     #[test]
-    fn discovery_preserves_sender_pool_min_default_and_guards_writes() {
+    fn discovery_preserves_sender_pool_min_default_and_allows_explicit_zero() {
         assert_eq!(PoolConfig::default().sender_pool_min, 1);
 
-        // Omitted sender_pool_min defaults to 1 and fails closed in Feature 001.
-        let err = parse_err("wss::discovery=coord1:9093;");
-        assert_eq!(err.code(), ErrorCode::ConfigError);
-        assert!(err.msg().contains("sender_pool_min=0"), "{}", err.msg());
+        // Omitted sender_pool_min defaults to 1 (matching static pools) and
+        // accepts omitted request_durable_ack (normalized by SenderBuilder).
+        let p = parse_ok("wss::discovery=coord1:9093;");
+        assert!(p.is_discovery);
+        assert_eq!(p.pool.sender_pool_min, DEFAULT_POOL_MIN);
+        assert_eq!(p.pool.sender_pool_max, DEFAULT_POOL_MAX);
+        assert_eq!(p.pool.query_pool_min, DEFAULT_POOL_MIN);
+        assert_eq!(p.pool.query_pool_max, DEFAULT_POOL_MAX);
 
-        // Explicit sender_pool_min > 0 fails closed.
-        let err = parse_err("wss::discovery=coord1:9093;sender_pool_min=2;");
-        assert_eq!(err.code(), ErrorCode::ConfigError);
+        // Explicit sender_pool_min > 0 succeeds up to sender_pool_max.
+        let p = parse_ok("wss::discovery=coord1:9093;sender_pool_min=2;sender_pool_max=4;");
+        assert!(p.is_discovery);
+        assert_eq!(p.pool.sender_pool_min, 2);
+        assert_eq!(p.pool.sender_pool_max, 4);
 
-        // lazy_connect=true without explicit sender_pool_min=0 still defaults sender_pool_min=1.
-        let err = parse_err("wss::discovery=coord1:9093;lazy_connect=true;");
-        assert_eq!(err.code(), ErrorCode::ConfigError);
+        // lazy_connect=true retains sender_pool_min=1 default and drops query_pool_min to 0.
+        let p = parse_ok("wss::discovery=coord1:9093;lazy_connect=true;");
+        assert!(p.is_discovery);
+        assert!(p.pool.lazy_connect);
+        assert_eq!(p.pool.sender_pool_min, DEFAULT_POOL_MIN);
+        assert_eq!(p.pool.query_pool_min, 0);
 
-        // Explicit sender_pool_min=0 succeeds and retains query_pool_min=1 default.
+        // Explicit sender_pool_min=0 succeeds for read-only pools and retains query_pool_min=1.
         let p = parse_ok("wss::discovery=coord1:9093;sender_pool_min=0;");
         assert!(p.is_discovery);
         assert_eq!(p.pool.sender_pool_min, 0);
         assert_eq!(p.pool.query_pool_min, DEFAULT_POOL_MIN);
         assert_eq!(p.pool.query_pool_max, DEFAULT_POOL_MAX);
 
+        // sender_pool_min > sender_pool_max still fails closed.
+        let err = parse_err("wss::discovery=coord1:9093;sender_pool_min=5;sender_pool_max=4;");
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+        assert!(err.msg().contains("sender_pool_min"));
+
         // Plaintext ws::discovery=... fails closed.
+        let err = parse_err("ws::discovery=coord1:9093;");
+        assert_eq!(err.code(), ErrorCode::ConfigError);
         let err = parse_err("ws::discovery=coord1:9093;sender_pool_min=0;");
         assert_eq!(err.code(), ErrorCode::ConfigError);
+    }
+
+    #[test]
+    fn discovery_normalizes_replicated_durable_ack_and_rejects_others() {
+        for conf in [
+            "wss::discovery=coord1:9093;",
+            "wss::discovery=coord1:9093;request_durable_ack=on;",
+            "wss::discovery=coord1:9093;request_durable_ack=ON;",
+            "wss::discovery=coord1:9093;request_durable_ack=replicated;",
+            "wss::discovery=coord1:9093;request_durable_ack=REPLICATED;",
+        ] {
+            let p = parse_ok(conf);
+            assert!(p.is_discovery, "{conf}");
+            let connector = crate::ingress::SenderBuilder::from_conf(conf)
+                .unwrap_or_else(|e| panic!("SenderBuilder failed for {conf}: {e}"))
+                .build_qwp_ws_connector()
+                .unwrap_or_else(|e| panic!("connector failed for {conf}: {e}"));
+            assert_eq!(
+                connector.request_durable_ack(),
+                crate::ingress::DurableAckTiers::LegacyReplicated,
+                "{conf}"
+            );
+        }
+
+        for rejected in [
+            "off",
+            "OFF",
+            "local",
+            "LOCAL",
+            "local,replicated",
+            "replicated,local",
+        ] {
+            let conf = format!("wss::discovery=coord1:9093;request_durable_ack={rejected};");
+            let err = parse_err(&conf);
+            assert_eq!(err.code(), ErrorCode::ConfigError, "{conf}");
+            assert!(
+                err.msg().contains("request_durable_ack"),
+                "expected request_durable_ack diagnostic for {conf}: {}",
+                err.msg()
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_enforces_write_security_timeout_and_keepalive_invariants() {
+        let secret = "SECRET_PWD_991122";
+        let secret_path = "/private/secret/ca.pem";
+
+        let rejected_cases = [
+            "wss::discovery=coord1:9093;qwp_ws_progress=manual;",
+            "wss::discovery=coord1:9093;qwp_ws_progress=MANUAL;",
+            "wss::discovery=coord1:9093;tls_verify=unsafe_off;",
+            "wss::discovery=coord1:9093;path=/custom;",
+            "wss::discovery=coord1:9093;addr=localhost:9000;",
+            "wss::discovery=coord1:9093;connect_timeout=0;",
+            "wss::discovery=coord1:9093;auth_timeout=0;",
+            "wss::discovery=coord1:9093;auth_timeout_ms=0;",
+            "wss::discovery=coord1:9093;request_timeout=0;",
+            "wss::discovery=coord1:9093;durable_ack_keepalive_interval_millis=0;",
+            "wss::discovery=coord1:9093;durable_ack_keepalive_interval_millis=-5;",
+            "wss::discovery=coord1:9093;durable_ack_keepalive_interval_millis=abc;",
+        ];
+        for conf in rejected_cases {
+            let err = parse_err(conf);
+            assert_eq!(err.code(), ErrorCode::ConfigError, "{conf}");
+        }
+
+        // Saturating huge keepalive interval succeeds without overflow or panic.
+        let p = parse_ok(
+            "wss::discovery=coord1:9093;durable_ack_keepalive_interval_millis=999999999999999999999999;",
+        );
+        assert!(p.is_discovery);
+
+        // tls_roots_password requires BOTH explicit tls_roots and explicit discovery_tls_roots.
+        for bad_pwd in [
+            format!("wss::discovery=coord1:9093;tls_roots_password={secret};"),
+            format!(
+                "wss::discovery=coord1:9093;tls_roots={secret_path};tls_roots_password={secret};"
+            ),
+            format!(
+                "wss::discovery=coord1:9093;discovery_tls_roots={secret_path};tls_roots_password={secret};"
+            ),
+        ] {
+            let err = parse_err(&bad_pwd);
+            assert_eq!(err.code(), ErrorCode::ConfigError, "{bad_pwd}");
+            assert!(!err.msg().contains(secret), "secret leaked: {}", err.msg());
+            assert!(
+                !err.msg().contains(secret_path),
+                "path leaked: {}",
+                err.msg()
+            );
+        }
+
+        // Pairing tls_roots_password with both explicit root paths and positive timeouts succeeds.
+        let p = parse_ok(&format!(
+            "wss::discovery=coord1:9093;tls_roots={secret_path};discovery_tls_roots={secret_path};\
+             tls_roots_password={secret};connect_timeout=5000;auth_timeout=4000;request_timeout=10000;\
+             durable_ack_keepalive_interval_millis=250;qwp_ws_progress=background;\
+             request_durable_ack=replicated;"
+        ));
+        assert!(p.is_discovery);
     }
 
     #[test]
@@ -706,6 +843,9 @@ mod tests {
             ),
             format!(
                 "wss::discovery=coord1:9093;sender_pool_min=0;qwp_ws_progress=manualtoken={secret};"
+            ),
+            format!(
+                "wss::discovery=coord1:9093;durable_ack_keepalive_interval_millis=0token={secret};"
             ),
             format!("wss::discovery=coord1:9093;sender_pool_min=0;pool_reap=badtoken={secret};"),
             format!("wss::discovery=coord1:9093;sender_pool_min=0;lazy_connect=badtoken={secret};"),

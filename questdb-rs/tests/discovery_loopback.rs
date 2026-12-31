@@ -1685,37 +1685,48 @@ fn pool_shares_at_most_one_watch_and_zero_reconnect_lookups() {
 }
 
 // ===========================================================================
-// Scenario 6: sender_pool_min = 1 default rejection vs sender_pool_min=0 open
+// Scenario 6: sender_pool_min = 1 default parity vs explicit sender_pool_min=0
 // ===========================================================================
 
 #[test]
-fn pool_sender_pool_min_default_rejection_vs_explicit_zero_open() {
+fn pool_sender_pool_min_default_parity_vs_explicit_zero_open() {
     let r1 = MockQwpServer::serve(ServerRole::Replica, Some("az-1"));
     let coord = MockCoordServer::start(vec![ServerSpec::replica(1, r1.port(), Some("az-1"), true)]);
 
-    // Omitted sender_pool_min defaults to 1 -> fails closed before dialing coordinator.
-    let err = QuestDb::connect(&disc_conf(coord.port(), "")).unwrap_err();
-    assert_eq!(err.code(), ErrorCode::ConfigError);
-    assert!(err.msg().contains("sender_pool_min=0"), "{}", err.msg());
-    assert_eq!(coord.lookup_count(), 0);
-    assert_eq!(coord.watch_attach_count(), 0);
+    // Omitted sender_pool_min defaults to 1 and is permitted in discovery mode.
+    // On a replica-only coordinator (NoActive primary), prewarming dials the
+    // coordinator and fails with DiscoveryUnavailable instead of ConfigError.
+    let err = QuestDb::connect(&disc_conf(coord.port(), "connect_timeout=250;")).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::DiscoveryUnavailable, "{}", err.msg());
+    assert!(
+        coord.lookup_count() >= 1,
+        "omitted sender_pool_min must attempt primary lookup instead of rejecting with ConfigError"
+    );
 
-    // Explicit sender_pool_min=1 -> fails closed.
-    let err = QuestDb::connect(&disc_conf(coord.port(), "sender_pool_min=1;")).unwrap_err();
-    assert_eq!(err.code(), ErrorCode::ConfigError);
+    // Explicit sender_pool_min=1 behaves identically (dials coordinator, no ConfigError).
+    let lookups_before = coord.lookup_count();
+    let err = QuestDb::connect(&disc_conf(
+        coord.port(),
+        "sender_pool_min=1;connect_timeout=250;",
+    ))
+    .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::DiscoveryUnavailable, "{}", err.msg());
+    assert!(coord.lookup_count() > lookups_before);
 
-    // Explicit sender_pool_min=0 -> opens cleanly, prewarms readers, rejects writer borrows.
+    // Explicit sender_pool_min=0 opens a read-only pool cleanly even without an
+    // active primary, prewarms readers, and lets writer borrows attempt discovery.
     let db = QuestDb::connect(&disc_conf(
         coord.port(),
-        "sender_pool_min=0;query_pool_min=1;query_pool_max=2;pool_reap=manual;",
+        "sender_pool_min=0;query_pool_min=1;query_pool_max=2;pool_reap=manual;connect_timeout=250;",
     ))
     .expect("discovery pool with sender_pool_min=0 opens");
+    assert_eq!(db.dbg_pool_counts().ingress.free, 0);
     assert_eq!(db.dbg_pool_counts().reader.free, 1);
 
     let err = db.borrow_sender().unwrap_err();
-    assert_eq!(err.code(), ErrorCode::ConfigError);
+    assert_eq!(err.code(), ErrorCode::DiscoveryUnavailable, "{}", err.msg());
     let err = db.borrow_direct_column_sender().unwrap_err();
-    assert_eq!(err.code(), ErrorCode::ConfigError);
+    assert_eq!(err.code(), ErrorCode::DiscoveryUnavailable, "{}", err.msg());
 
     let mut r = db.borrow_reader().expect("borrow reader");
     run_one_query(&mut r);
