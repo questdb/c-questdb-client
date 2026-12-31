@@ -2107,13 +2107,19 @@ impl<'a> DirectSenderHandle<'a> {
             attempts += 1;
             match self.reborrow_from_pool_with_budget(outer_budget) {
                 Ok(()) => return Ok(()),
-                Err(e)
-                    if reconnect_error_is_foreground_terminal(&e)
-                        || reconnect_deadline_expired(deadline) =>
-                {
+                Err(e) if reconnect_error_is_foreground_terminal(&e) => {
                     return Err(e);
                 }
                 Err(e) => {
+                    if reconnect_deadline_expired(deadline) {
+                        return Err(
+                            crate::ingress::sender::qwp_ws::select_managed_write_retryable_error(
+                                last_error.take(),
+                                e,
+                                true,
+                            ),
+                        );
+                    }
                     let (sleep_for, next) = reconnect_backoff_step(
                         &e,
                         policy.initial_backoff(),
@@ -2126,10 +2132,17 @@ impl<'a> DirectSenderHandle<'a> {
                             "QuestDb pool is closed; cannot replace sender"
                         ));
                     }
-                    if reconnect_deadline_expired(deadline) {
-                        return Err(e);
+                    let expired = reconnect_deadline_expired(deadline);
+                    let selected =
+                        crate::ingress::sender::qwp_ws::select_managed_write_retryable_error(
+                            last_error.take(),
+                            e,
+                            expired,
+                        );
+                    if expired {
+                        return Err(selected);
                     }
-                    last_error = Some(e);
+                    last_error = Some(selected);
                     backoff = next;
                 }
             }
@@ -3629,6 +3642,7 @@ fn reconnect_pick<S>(
 ) -> Result<PooledSender<S>> {
     let policy = inner.connector.reconnect_policy();
     let mut backoff = policy.initial_backoff();
+    let mut last_error: Option<crate::Error> = None;
     loop {
         let rem = deadline.saturating_duration_since(Instant::now());
         let outer_budget = if rem.is_zero() {
@@ -3638,10 +3652,19 @@ fn reconnect_pick<S>(
         };
         match pick(inner, outer_budget) {
             Ok(cs) => return Ok(cs),
-            Err(e) if reconnect_error_is_foreground_terminal(&e) || Instant::now() >= deadline => {
+            Err(e) if reconnect_error_is_foreground_terminal(&e) => {
                 return Err(e);
             }
             Err(e) => {
+                if Instant::now() >= deadline {
+                    return Err(
+                        crate::ingress::sender::qwp_ws::select_managed_write_retryable_error(
+                            last_error.take(),
+                            e,
+                            true,
+                        ),
+                    );
+                }
                 let (sleep_for, next) = reconnect_backoff_step(
                     &e,
                     policy.initial_backoff(),
@@ -3654,9 +3677,16 @@ fn reconnect_pick<S>(
                         "QuestDb pool is closed; cannot borrow sender"
                     ));
                 }
-                if Instant::now() >= deadline {
-                    return Err(e);
+                let expired = Instant::now() >= deadline;
+                let selected = crate::ingress::sender::qwp_ws::select_managed_write_retryable_error(
+                    last_error.take(),
+                    e,
+                    expired,
+                );
+                if expired {
+                    return Err(selected);
                 }
+                last_error = Some(selected);
                 backoff = next;
             }
         }
@@ -6462,5 +6492,62 @@ mod tests {
             elapsed < std::time::Duration::from_millis(2_000),
             "release_leaked_slot did not wake blocked borrower promptly: {elapsed:?}"
         );
+    }
+
+    #[cfg(feature = "ffi-support")]
+    #[test]
+    fn reconnect_pick_preserves_prior_managed_handshake_refused_on_trailing_expiry() {
+        use crate::error::ManagedHandshakeRefusal;
+
+        let client = FakeHubDiscoveryClient::new(crate::discovery::DiscoveryOutcome::Unavailable {
+            reason: crate::discovery::ReasonCode::BootPending,
+            quorum_unavailable: false,
+            detail: "unused".to_owned(),
+        });
+        let (events, _) = make_recording_connection_events();
+        let db = make_test_discovery_db_with_conf(
+            client,
+            events,
+            "sender_pool_min=0;sender_pool_max=2;pool_reap=manual;\
+             reconnect_initial_backoff_millis=15;reconnect_max_backoff_millis=30;",
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+        let mut calls = 0usize;
+        let err: crate::Error =
+            match super::reconnect_pick::<()>(&db.inner, deadline, |_inner, outer_budget| {
+                calls += 1;
+                if calls == 1 {
+                    Err(crate::Error::new(
+                        crate::ErrorCode::ManagedHandshakeRefused,
+                        "authority unavailable",
+                    )
+                    .with_managed_handshake_refusal(
+                        ManagedHandshakeRefusal::new(
+                            true,
+                            Some(503),
+                            Some("authority_unavailable".to_owned()),
+                            None,
+                        ),
+                    ))
+                } else {
+                    if let Some(budget) = outer_budget {
+                        std::thread::sleep(budget + std::time::Duration::from_millis(5));
+                    }
+                    Err(crate::Error::new(
+                        crate::ErrorCode::DiscoveryUnavailable,
+                        "trailing round expired",
+                    ))
+                }
+            }) {
+                Ok(_) => panic!("expected reconnect_pick to fail at deadline"),
+                Err(e) => e,
+            };
+        assert_eq!(calls, 2);
+        assert_eq!(err.code(), crate::ErrorCode::ManagedHandshakeRefused);
+        assert_eq!(
+            err.managed_handshake_refusal().and_then(|r| r.error_code()),
+            Some("authority_unavailable")
+        );
+        db.close();
     }
 }

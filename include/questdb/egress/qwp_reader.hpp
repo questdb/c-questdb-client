@@ -785,10 +785,12 @@ public:
      *
      * If a `query` or `cursor` produced by the destination reader is still
      * live, `qwp_reader_close` cannot free the underlying reader without
-     * dangling the cursor's internal reference, so it follows its
-     * defense-in-depth branch: it prints a diagnostic to stderr and leaks
-     * the reader (finite and safe) rather than corrupting memory. Close the
-     * outstanding cursor / query before move-assigning to avoid that leak.
+     * dangling the cursor's internal reference. As defense-in-depth, it aborts
+     * any standalone discovery watch, logs a warning through `log::warn!`
+     * (without writing directly to `stderr`), releases any pool slot, and
+     * leaks the reader (finite and safe) rather than corrupting memory. Close
+     * any outstanding cursor or query before move-assigning to avoid that
+     * leak.
      */
     reader& operator=(reader&& other) noexcept
     {

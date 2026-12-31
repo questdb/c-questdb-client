@@ -3836,6 +3836,130 @@ pub unsafe extern "C" fn questdb_db_dbg_reader_in_use_count(db: *mut questdb_db)
     questdb::ffi_support::reader_in_use_count(&db_ref.0)
 }
 
+#[cfg(feature = "arrow")]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum qwp_reader_arrow_batch_result {
+    qwp_reader_arrow_batch_ok = 0,
+    qwp_reader_arrow_batch_end = 1,
+    qwp_reader_arrow_batch_error = 2,
+}
+
+/// Pull the next Arrow `RecordBatch` from `cursor` and export it via
+/// the Arrow C Data Interface into `out_array` + `out_schema`.
+///
+/// Ownership: `out_array` and `out_schema` are written-into unconditionally
+/// on success — any prior contents at those addresses are overwritten
+/// without being released. Callers must pass zeroed structs or structs
+/// whose `release` callbacks have already been invoked and cleared.
+/// On success, the caller owns `out_array->release` and `out_schema->release`
+/// and must invoke them when done. On failure the output structs are left
+/// untouched (their `release` slots remain whatever the caller passed in).
+#[cfg(feature = "arrow")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qwp_reader_cursor_next_arrow_batch(
+    cursor: *mut qwp_reader_cursor,
+    out_array: *mut arrow::ffi::FFI_ArrowArray,
+    out_schema: *mut arrow::ffi::FFI_ArrowSchema,
+    err_out: *mut *mut questdb_error,
+) -> qwp_reader_arrow_batch_result {
+    unsafe { reader_cursor_next_arrow_batch_export(cursor, out_array, out_schema, err_out, false) }
+}
+
+/// As [`qwp_reader_cursor_next_arrow_batch`] but emits SYMBOL columns compact:
+/// only referenced values, with batch-local codes.
+#[cfg(feature = "arrow")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qwp_reader_cursor_next_arrow_batch_compact(
+    cursor: *mut qwp_reader_cursor,
+    out_array: *mut arrow::ffi::FFI_ArrowArray,
+    out_schema: *mut arrow::ffi::FFI_ArrowSchema,
+    err_out: *mut *mut questdb_error,
+) -> qwp_reader_arrow_batch_result {
+    unsafe { reader_cursor_next_arrow_batch_export(cursor, out_array, out_schema, err_out, true) }
+}
+
+#[cfg(feature = "arrow")]
+unsafe fn reader_cursor_next_arrow_batch_export(
+    cursor: *mut qwp_reader_cursor,
+    out_array: *mut arrow::ffi::FFI_ArrowArray,
+    out_schema: *mut arrow::ffi::FFI_ArrowSchema,
+    err_out: *mut *mut questdb_error,
+    compact: bool,
+) -> qwp_reader_arrow_batch_result {
+    use arrow::array::{Array, StructArray};
+    unsafe {
+        if cursor.is_null() {
+            set_reader_err(
+                err_out,
+                ErrorCode::InvalidApiCall,
+                "qwp_reader_cursor_next_arrow_batch: cursor is NULL",
+            );
+            return qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_error;
+        }
+        if out_array.is_null() || out_schema.is_null() {
+            set_reader_err(
+                err_out,
+                ErrorCode::InvalidApiCall,
+                "qwp_reader_cursor_next_arrow_batch: out_array or out_schema is NULL",
+            );
+            return qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_error;
+        }
+        enum NextArrow {
+            Ok(
+                arrow::ffi::FFI_ArrowArray,
+                arrow::ffi::FFI_ArrowSchema,
+                arrow::datatypes::SchemaRef,
+            ),
+            End,
+            Err(Error, Option<arrow::datatypes::SchemaRef>),
+        }
+        let c = &mut *cursor;
+        let pinned = c.arrow_schema_pin.clone();
+        let inner: &mut Cursor<'static> = c.cursor_for_mut();
+        let outcome = panic_guard(|| -> NextArrow {
+            let rb = match inner.next_arrow_batch_inner(pinned.as_ref(), compact) {
+                Ok(Some(rb)) => rb,
+                Ok(None) => return NextArrow::End,
+                Err(e) => return NextArrow::Err(e, None),
+            };
+            let schema_ref = rb.schema();
+            let struct_array: StructArray = rb.into();
+            let array_data = struct_array.into_data();
+            match arrow::ffi::to_ffi(&array_data) {
+                Ok((ffi_array, ffi_schema)) => NextArrow::Ok(ffi_array, ffi_schema, schema_ref),
+                Err(e) => NextArrow::Err(
+                    Error::new(ErrorCode::ArrowExport, e.to_string()),
+                    Some(schema_ref),
+                ),
+            }
+        });
+        match outcome {
+            NextArrow::Ok(ffi_array, ffi_schema, schema_ref) => {
+                c.arrow_schema_pin = Some(schema_ref);
+                std::ptr::write(out_array, ffi_array);
+                std::ptr::write(out_schema, ffi_schema);
+                qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_ok
+            }
+            NextArrow::End => qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_end,
+            NextArrow::Err(e, pin_to_restore) => {
+                match pin_to_restore {
+                    Some(pin) => {
+                        c.arrow_schema_pin = Some(pin);
+                    }
+                    None => {
+                        if e.code() != ErrorCode::SchemaDrift {
+                            c.arrow_schema_pin = pinned;
+                        }
+                    }
+                }
+                write_err_box(err_out, e);
+                qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_error
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4451,129 +4575,5 @@ mod tests {
         }
 
         assert!(closer_b.join().is_ok());
-    }
-}
-
-#[cfg(feature = "arrow")]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum qwp_reader_arrow_batch_result {
-    qwp_reader_arrow_batch_ok = 0,
-    qwp_reader_arrow_batch_end = 1,
-    qwp_reader_arrow_batch_error = 2,
-}
-
-/// Pull the next Arrow `RecordBatch` from `cursor` and export it via
-/// the Arrow C Data Interface into `out_array` + `out_schema`.
-///
-/// Ownership: `out_array` and `out_schema` are written-into unconditionally
-/// on success — any prior contents at those addresses are overwritten
-/// without being released. Callers must pass zeroed structs or structs
-/// whose `release` callbacks have already been invoked and cleared.
-/// On success, the caller owns `out_array->release` and `out_schema->release`
-/// and must invoke them when done. On failure the output structs are left
-/// untouched (their `release` slots remain whatever the caller passed in).
-#[cfg(feature = "arrow")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn qwp_reader_cursor_next_arrow_batch(
-    cursor: *mut qwp_reader_cursor,
-    out_array: *mut arrow::ffi::FFI_ArrowArray,
-    out_schema: *mut arrow::ffi::FFI_ArrowSchema,
-    err_out: *mut *mut questdb_error,
-) -> qwp_reader_arrow_batch_result {
-    unsafe { reader_cursor_next_arrow_batch_export(cursor, out_array, out_schema, err_out, false) }
-}
-
-/// As [`qwp_reader_cursor_next_arrow_batch`] but emits SYMBOL columns compact:
-/// only referenced values, with batch-local codes.
-#[cfg(feature = "arrow")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn qwp_reader_cursor_next_arrow_batch_compact(
-    cursor: *mut qwp_reader_cursor,
-    out_array: *mut arrow::ffi::FFI_ArrowArray,
-    out_schema: *mut arrow::ffi::FFI_ArrowSchema,
-    err_out: *mut *mut questdb_error,
-) -> qwp_reader_arrow_batch_result {
-    unsafe { reader_cursor_next_arrow_batch_export(cursor, out_array, out_schema, err_out, true) }
-}
-
-#[cfg(feature = "arrow")]
-unsafe fn reader_cursor_next_arrow_batch_export(
-    cursor: *mut qwp_reader_cursor,
-    out_array: *mut arrow::ffi::FFI_ArrowArray,
-    out_schema: *mut arrow::ffi::FFI_ArrowSchema,
-    err_out: *mut *mut questdb_error,
-    compact: bool,
-) -> qwp_reader_arrow_batch_result {
-    use arrow::array::{Array, StructArray};
-    unsafe {
-        if cursor.is_null() {
-            set_reader_err(
-                err_out,
-                ErrorCode::InvalidApiCall,
-                "qwp_reader_cursor_next_arrow_batch: cursor is NULL",
-            );
-            return qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_error;
-        }
-        if out_array.is_null() || out_schema.is_null() {
-            set_reader_err(
-                err_out,
-                ErrorCode::InvalidApiCall,
-                "qwp_reader_cursor_next_arrow_batch: out_array or out_schema is NULL",
-            );
-            return qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_error;
-        }
-        enum NextArrow {
-            Ok(
-                arrow::ffi::FFI_ArrowArray,
-                arrow::ffi::FFI_ArrowSchema,
-                arrow::datatypes::SchemaRef,
-            ),
-            End,
-            Err(Error, Option<arrow::datatypes::SchemaRef>),
-        }
-        let c = &mut *cursor;
-        let pinned = c.arrow_schema_pin.clone();
-        let inner: &mut Cursor<'static> = c.cursor_for_mut();
-        let outcome = panic_guard(|| -> NextArrow {
-            let rb = match inner.next_arrow_batch_inner(pinned.as_ref(), compact) {
-                Ok(Some(rb)) => rb,
-                Ok(None) => return NextArrow::End,
-                Err(e) => return NextArrow::Err(e, None),
-            };
-            let schema_ref = rb.schema();
-            let struct_array: StructArray = rb.into();
-            let array_data = struct_array.into_data();
-            match arrow::ffi::to_ffi(&array_data) {
-                Ok((ffi_array, ffi_schema)) => NextArrow::Ok(ffi_array, ffi_schema, schema_ref),
-                Err(e) => NextArrow::Err(
-                    Error::new(ErrorCode::ArrowExport, e.to_string()),
-                    Some(schema_ref),
-                ),
-            }
-        });
-        match outcome {
-            NextArrow::Ok(ffi_array, ffi_schema, schema_ref) => {
-                c.arrow_schema_pin = Some(schema_ref);
-                std::ptr::write(out_array, ffi_array);
-                std::ptr::write(out_schema, ffi_schema);
-                qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_ok
-            }
-            NextArrow::End => qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_end,
-            NextArrow::Err(e, pin_to_restore) => {
-                match pin_to_restore {
-                    Some(pin) => {
-                        c.arrow_schema_pin = Some(pin);
-                    }
-                    None => {
-                        if e.code() != ErrorCode::SchemaDrift {
-                            c.arrow_schema_pin = pinned;
-                        }
-                    }
-                }
-                write_err_box(err_out, e);
-                qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_error
-            }
-        }
     }
 }

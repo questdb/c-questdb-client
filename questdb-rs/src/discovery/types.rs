@@ -2431,11 +2431,34 @@ mod tests {
             &url_header.replace('_', "/"),
         ));
 
-        // Reject canonical JSON > 4,096 B on encode and encoded header > 5,462 B on decode.
+        // Reject canonical JSON > 4,096 B on encode (with field-valid values so
+        // `validate_fields()` passes and `encode_canonical_json_bounded` enforces the cap)
+        // and encoded header > 5,462 B on decode.
         let mut oversized = sample_binding();
-        oversized.scope.cluster = "c".repeat(MAX_BINDING_CANONICAL_JSON_BYTES);
-        assert_non_fork_protocol_err(oversized.to_canonical_json());
-        assert_non_fork_protocol_err(oversized.to_managed_header_value());
+        oversized.qwp_origin = ParsedQwpOrigin::parse(&format!(
+            "wss://a.b/{}",
+            "\"".repeat(MAX_DISCOVERY_QWP_ORIGIN_BYTES - 10)
+        ))
+        .unwrap();
+        oversized.validate_fields().unwrap();
+        let canonical_err = oversized
+            .to_canonical_json()
+            .expect_err("expected canonical JSON > 4,096 B to fail");
+        assert!(
+            canonical_err.msg().contains("4096-byte cap"),
+            "expected 4096-byte cap error, got: {}",
+            canonical_err.msg()
+        );
+        assert_non_fork_protocol_err::<String>(Err(canonical_err));
+        let header_err = oversized
+            .to_managed_header_value()
+            .expect_err("expected header encode > 4,096 B canonical JSON to fail");
+        assert!(
+            header_err.msg().contains("4096-byte cap"),
+            "expected 4096-byte cap error, got: {}",
+            header_err.msg()
+        );
+        assert_non_fork_protocol_err::<String>(Err(header_err));
 
         let over_4k = " ".repeat(MAX_BINDING_CANONICAL_JSON_BYTES + 1);
         let over_4k_b64 = Base64UrlUnpadded::encode_string(over_4k.as_bytes());

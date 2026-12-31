@@ -43,7 +43,7 @@ use crate::discovery::types::{DiscoveryTlsPaths, DiscoveryWarnEvent, warn_discov
 use crate::discovery::x509::select_x_questdb_identity;
 use crate::error::{Error, ErrorCode, Result};
 use crate::ingress::CertificateAuthority;
-use crate::tls_crypto::Sha256Hasher;
+use crate::tls_crypto::sha256;
 
 // Seam 3 re-export alongside `TlsRootsReloader`.
 #[allow(unused_imports)]
@@ -137,15 +137,15 @@ impl Drop for ZeroizeKeyOnDrop {
     }
 }
 
-/// Opens a symlink-following regular file safely without blocking on FIFOs or Windows devices,
-/// reads at most `max_bytes`, and streams its bytes through SHA-256 into a zeroizing buffer.
+/// Opens a symlink-following regular file safely without blocking on FIFOs or Windows devices
+/// and reads at most `max_bytes` into a zeroizing buffer.
 fn read_bounded_regular_file(
     path: &Path,
     max_bytes: usize,
     label: &str,
     check_unix_key_mode: bool,
     coordinator: bool,
-) -> std::result::Result<(Zeroizing<Vec<u8>>, [u8; 32]), ReloadError> {
+) -> std::result::Result<Zeroizing<Vec<u8>>, ReloadError> {
     #[cfg(windows)]
     {
         let lossy = path.to_string_lossy();
@@ -207,7 +207,6 @@ fn read_bounded_regular_file(
         .min(64 * 1024);
     let mut data = Zeroizing::new(Vec::with_capacity(initial_cap));
     let mut chunk = Zeroizing::new([0u8; 8192]);
-    let mut hasher = Sha256Hasher::new();
     let limit = (max_bytes as u64).saturating_add(1);
     let mut reader = file.take(limit);
 
@@ -224,7 +223,6 @@ fn read_bounded_regular_file(
                         coordinator,
                     )));
                 }
-                hasher.update(&chunk[..n]);
                 append_zeroizing(&mut data, &chunk[..n], max_bytes);
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -244,7 +242,7 @@ fn read_bounded_regular_file(
         )));
     }
 
-    Ok((data, hasher.finish()))
+    Ok(data)
 }
 
 fn open_nonblocking_disk_file(
@@ -517,12 +515,21 @@ impl Debug for ActiveCoordinatorTls {
     }
 }
 
+#[cfg(test)]
+type ReloadMissHook = Arc<dyn Fn(u64) + Send + Sync>;
+
 /// Outside-lock TLS 1.3 reloader for coordinator `:9093` connections (one-way TLS and mTLS).
 pub(crate) struct CoordinatorTlsReloader {
     paths: DiscoveryTlsPaths,
     fallback_ca: CertificateAuthority,
+    /// Serializes `(file reads, read_seq allocation)` so concurrent rotations cannot assign a
+    /// higher `read_seq` to an older file snapshot. Never held across hashing, parsing, retry
+    /// sleeps, or `self.active`.
+    read_lock: Mutex<()>,
     read_seq: AtomicU64,
     active: Mutex<Option<(u64, Arc<ActiveCoordinatorTls>)>>,
+    #[cfg(test)]
+    after_fast_path_miss: Mutex<Option<ReloadMissHook>>,
 }
 
 impl Debug for CoordinatorTlsReloader {
@@ -556,8 +563,11 @@ impl CoordinatorTlsReloader {
         let reloader = Self {
             paths,
             fallback_ca,
+            read_lock: Mutex::new(()),
             read_seq: AtomicU64::new(0),
             active: Mutex::new(None),
+            #[cfg(test)]
+            after_fast_path_miss: Mutex::new(None),
         };
         let startup_deadline = Instant::now() + RELOAD_RETRY_DELAY;
         let abort = LookupAbortHandle::new();
@@ -624,63 +634,81 @@ impl CoordinatorTlsReloader {
     fn load_or_reuse_outside_lock(
         &self,
     ) -> std::result::Result<Arc<ActiveCoordinatorTls>, ReloadError> {
-        let roots_file = match self.paths.roots.as_deref() {
-            Some(path) => Some(read_bounded_regular_file(
-                path,
-                MAX_ROOTS_FILE_BYTES,
-                "discovery_tls_roots",
-                false,
-                true,
-            )?),
-            None => None,
-        };
+        let (roots_file, cert_file, key_file, read_seq) = {
+            let _read_guard = self
+                .read_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let roots_file = match self.paths.roots.as_deref() {
+                Some(path) => Some(read_bounded_regular_file(
+                    path,
+                    MAX_ROOTS_FILE_BYTES,
+                    "discovery_tls_roots",
+                    false,
+                    true,
+                )?),
+                None => None,
+            };
 
-        let cert_file = match self.paths.cert.as_deref() {
-            Some(path) => Some(read_bounded_regular_file(
-                path,
-                MAX_CERT_OR_KEY_FILE_BYTES,
-                "discovery_tls_cert",
-                false,
-                true,
-            )?),
-            None => None,
-        };
+            let cert_file = match self.paths.cert.as_deref() {
+                Some(path) => Some(read_bounded_regular_file(
+                    path,
+                    MAX_CERT_OR_KEY_FILE_BYTES,
+                    "discovery_tls_cert",
+                    false,
+                    true,
+                )?),
+                None => None,
+            };
 
-        let key_file = match self.paths.key.as_deref() {
-            Some(path) => Some(read_bounded_regular_file(
-                path,
-                MAX_CERT_OR_KEY_FILE_BYTES,
-                "discovery_tls_key",
-                true,
-                true,
-            )?),
-            None => None,
-        };
+            let key_file = match self.paths.key.as_deref() {
+                Some(path) => Some(read_bounded_regular_file(
+                    path,
+                    MAX_CERT_OR_KEY_FILE_BYTES,
+                    "discovery_tls_key",
+                    true,
+                    true,
+                )?),
+                None => None,
+            };
 
-        let read_seq = self.read_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            let read_seq = self.read_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            (roots_file, cert_file, key_file, read_seq)
+        };
 
         let new_digest = TlsBundleDigest {
-            roots_sha256: roots_file.as_ref().map(|(_, d)| *d),
-            cert_sha256: cert_file.as_ref().map(|(_, d)| *d),
-            key_sha256: key_file.as_ref().map(|(_, d)| *d),
+            roots_sha256: roots_file.as_deref().map(|b| sha256(b)),
+            cert_sha256: cert_file.as_deref().map(|b| sha256(b)),
+            key_sha256: key_file.as_deref().map(|b| sha256(b)),
         };
 
         // Brief lock strictly to check if digests match the active bundle.
         {
-            let guard = self
+            let mut guard = self
                 .active
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((_, existing)) = guard.as_ref()
+            if let Some((installed_seq, existing)) = guard.as_mut()
                 && existing.digest == new_digest
             {
+                *installed_seq = (*installed_seq).max(read_seq);
                 return Ok(Arc::clone(existing));
             }
         }
 
+        #[cfg(test)]
+        if let Some(hook) = self
+            .after_fast_path_miss
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            hook(read_seq);
+        }
+
         // Parse and build outside lock; Zeroizing file buffers scrub on every exit path.
-        let root_store = match roots_file.as_ref() {
-            Some((bytes, _)) => load_pem_root_store(bytes, "discovery_tls_roots", true)?,
+        let root_store = match roots_file.as_deref() {
+            Some(bytes) => load_pem_root_store(bytes, "discovery_tls_roots", true)?,
             None => build_fallback_root_store(self.fallback_ca, true)?,
         };
 
@@ -688,8 +716,8 @@ impl CoordinatorTlsReloader {
             .map_err(ReloadError::Fatal)?
             .with_root_certificates(root_store);
 
-        let (client_config, identity) = match (cert_file.as_ref(), key_file.as_ref()) {
-            (Some((cert_bytes, _)), Some((key_bytes, _))) => {
+        let (client_config, identity) = match (cert_file.as_deref(), key_file.as_deref()) {
+            (Some(cert_bytes), Some(key_bytes)) => {
                 let mut certs = Vec::new();
                 for item in CertificateDer::pem_slice_iter(cert_bytes) {
                     let cert = item.map_err(|_| {
@@ -816,8 +844,14 @@ pub(crate) struct TlsRootsReloader {
     roots_path: Option<PathBuf>,
     password: Option<Zeroizing<String>>,
     fallback_ca: CertificateAuthority,
+    /// Serializes `(file read, read_seq allocation)` so concurrent rotations cannot assign a
+    /// higher `read_seq` to an older file snapshot. Never held across hashing, parsing, retry
+    /// sleeps, or `self.active`.
+    read_lock: Mutex<()>,
     read_seq: AtomicU64,
     active: Mutex<Option<(u64, Arc<ActiveRoots>)>>,
+    #[cfg(test)]
+    after_fast_path_miss: Mutex<Option<ReloadMissHook>>,
 }
 
 impl Debug for TlsRootsReloader {
@@ -854,8 +888,11 @@ impl TlsRootsReloader {
             roots_path,
             password,
             fallback_ca,
+            read_lock: Mutex::new(()),
             read_seq: AtomicU64::new(0),
             active: Mutex::new(None),
+            #[cfg(test)]
+            after_fast_path_miss: Mutex::new(None),
         };
         let startup_deadline = Instant::now() + RELOAD_RETRY_DELAY;
         let abort = LookupAbortHandle::new();
@@ -921,37 +958,56 @@ impl TlsRootsReloader {
     }
 
     fn load_or_reuse_outside_lock(&self) -> std::result::Result<Arc<ActiveRoots>, ReloadError> {
-        let roots_file = match self.roots_path.as_deref() {
-            Some(path) => Some(read_bounded_regular_file(
-                path,
-                MAX_ROOTS_FILE_BYTES,
-                "tls_roots",
-                false,
-                false,
-            )?),
-            None => None,
+        let (roots_file, read_seq) = {
+            let _read_guard = self
+                .read_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let roots_file = match self.roots_path.as_deref() {
+                Some(path) => Some(read_bounded_regular_file(
+                    path,
+                    MAX_ROOTS_FILE_BYTES,
+                    "tls_roots",
+                    false,
+                    false,
+                )?),
+                None => None,
+            };
+
+            let read_seq = self.read_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            (roots_file, read_seq)
         };
 
-        let read_seq = self.read_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let new_digest = roots_file.as_ref().map_or([0u8; 32], |(_, d)| *d);
+        let new_digest = roots_file.as_deref().map_or([0u8; 32], |b| sha256(b));
 
         // Brief lock strictly to compare the 32-byte digest and reuse the active config.
         {
-            let guard = self
+            let mut guard = self
                 .active
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((_, existing)) = guard.as_ref()
+            if let Some((installed_seq, existing)) = guard.as_mut()
                 && existing.digest == new_digest
             {
+                *installed_seq = (*installed_seq).max(read_seq);
                 return Ok(Arc::clone(existing));
             }
         }
 
+        #[cfg(test)]
+        if let Some(hook) = self
+            .after_fast_path_miss
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            hook(read_seq);
+        }
+
         // Parse and build outside lock; Zeroizing file buffer scrubs on every exit path.
-        let root_store = match (roots_file.as_ref(), self.password.as_deref()) {
-            (Some((bytes, _)), Some(pwd)) => load_truststore_root_store(bytes, pwd)?,
-            (Some((bytes, _)), None) => load_pem_root_store(bytes, "tls_roots", false)?,
+        let root_store = match (roots_file.as_deref(), self.password.as_deref()) {
+            (Some(bytes), Some(pwd)) => load_truststore_root_store(bytes, pwd)?,
+            (Some(bytes), None) => load_pem_root_store(bytes, "tls_roots", false)?,
             (None, None) => build_fallback_root_store(self.fallback_ca, false)?,
             (None, Some(_)) => {
                 return Err(ReloadError::Fatal(tls_err(
@@ -1221,8 +1277,10 @@ mod tests {
                 identity: None,
             },
             fallback_ca: CertificateAuthority::PemFile,
+            read_lock: Mutex::new(()),
             read_seq: AtomicU64::new(0),
             active: Mutex::new(None),
+            after_fast_path_miss: Mutex::new(None),
         };
         match multi_key_reloader.load_or_reuse_outside_lock() {
             Err(ReloadError::Fatal(err)) => {
@@ -1685,15 +1743,18 @@ mod tests {
 
         // Retryable error with clamped budget (< 50 ms) retries once and returns on attempt 2.
         let mut attempts = 0usize;
-        let res: std::result::Result<u32, ReloadOutcomeErr> =
-            run_with_one_abortable_retry(Instant::now() + Duration::from_millis(5), &abort, || {
+        let res: std::result::Result<u32, ReloadOutcomeErr> = run_with_one_abortable_retry(
+            Instant::now() + Duration::from_millis(25),
+            &abort,
+            || {
                 attempts += 1;
                 if attempts == 1 {
                     Err(ReloadError::Retryable(tls_err("transient failure", true)))
                 } else {
                     Ok(42)
                 }
-            });
+            },
+        );
         assert_eq!(attempts, 2);
         assert!(matches!(res, Ok(42)));
     }
@@ -1720,8 +1781,10 @@ mod tests {
                 identity: None,
             },
             fallback_ca: CertificateAuthority::PemFile,
+            read_lock: Mutex::new(()),
             read_seq: AtomicU64::new(0),
             active: Mutex::new(None),
+            after_fast_path_miss: Mutex::new(None),
         });
 
         // Must be classified Retryable with a parse error, NOT Fatal multi-key.
@@ -1871,11 +1934,11 @@ mod tests {
         payload.extend_from_slice(&fixture_bytes("server_rootCA.pem"));
         fs::write(&large_pem, &payload).unwrap();
 
-        let (read_bytes, digest) =
+        let read_bytes =
             read_bounded_regular_file(&large_pem, MAX_ROOTS_FILE_BYTES, "tls_roots", false, false)
                 .expect("70 KiB file must load cleanly");
         assert_eq!(read_bytes.as_slice(), payload.as_slice());
-        assert_eq!(digest, crate::tls_crypto::sha256(&payload));
+        assert_eq!(sha256(&read_bytes), crate::tls_crypto::sha256(&payload));
     }
 
     fn build_test_server_config(
@@ -2052,6 +2115,184 @@ mod tests {
             .client_config(Instant::now() + Duration::from_secs(1), &abort)
             .unwrap();
         assert!(!Arc::ptr_eq(&v1, &updated));
+    }
+
+    #[test]
+    fn concurrent_v1_v2_v1_rollback_advances_installed_seq_on_digest_fast_path() {
+        use std::sync::Condvar;
+
+        struct TestLatch {
+            state: Mutex<bool>,
+            cv: Condvar,
+        }
+
+        impl TestLatch {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    state: Mutex::new(false),
+                    cv: Condvar::new(),
+                })
+            }
+
+            fn signal(&self) {
+                let mut done = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *done = true;
+                self.cv.notify_all();
+            }
+
+            fn wait_timeout(&self, timeout: Duration, label: &str) {
+                let deadline = Instant::now() + timeout;
+                let mut done = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*done {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    assert!(!rem.is_zero(), "timed out waiting for {label}");
+                    let (guard, _) = self
+                        .cv
+                        .wait_timeout(done, rem)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    done = guard;
+                }
+            }
+        }
+
+        struct LatchReleaseGuard(Arc<TestLatch>);
+
+        impl Drop for LatchReleaseGuard {
+            fn drop(&mut self) {
+                self.0.signal();
+            }
+        }
+
+        fn verify_v1_v2_v1_rollback<T: Send + Sync + 'static>(
+            label: &str,
+            file: (&Path, &[u8], &[u8]),
+            current_read_seq: impl Fn() -> u64,
+            installed_seq: impl Fn() -> u64,
+            install_hook: impl Fn(ReloadMissHook),
+            reload: impl Fn() -> Arc<T> + Send + Sync + 'static,
+        ) {
+            let (roots_path, v1_bytes, v2_bytes) = file;
+            let reload = Arc::new(reload);
+            let v1 = reload();
+
+            // Write v2 and synchronize Thread A right after its digest-miss check.
+            fs::write(roots_path, v2_bytes).unwrap();
+            let expected_v2_seq = current_read_seq() + 1;
+            let expected_v1_rollback_seq = expected_v2_seq + 1;
+            let entered_parse = TestLatch::new();
+            let allow_install = TestLatch::new();
+            let _release_on_unwind = LatchReleaseGuard(Arc::clone(&allow_install));
+            {
+                let entered = Arc::clone(&entered_parse);
+                let allow = Arc::clone(&allow_install);
+                install_hook(Arc::new(move |seq| {
+                    if seq == expected_v2_seq {
+                        entered.signal();
+                        allow.wait_timeout(Duration::from_secs(5), "allow_install");
+                    }
+                }));
+            }
+
+            let reload_a = Arc::clone(&reload);
+            let thread_a = thread::spawn(move || reload_a());
+
+            // Wait until Thread A has read v2 and entered outside-lock parsing.
+            entered_parse.wait_timeout(Duration::from_secs(5), "entered_parse");
+
+            // Roll disk back to v1 and hit the digest fast path.
+            fs::write(roots_path, v1_bytes).unwrap();
+            let rolled_back = reload();
+            assert!(Arc::ptr_eq(&v1, &rolled_back), "{label}: expected v1 reuse");
+            assert_eq!(installed_seq(), expected_v1_rollback_seq);
+
+            // Release Thread A to attempt installing stale v2 (expected_v2_seq < expected_v1_rollback_seq).
+            allow_install.signal();
+            let from_a = thread_a.join().unwrap();
+            assert!(
+                Arc::ptr_eq(&v1, &from_a),
+                "{label}: stale v2 reload must not overwrite rolled-back v1 bundle"
+            );
+            assert_eq!(installed_seq(), expected_v1_rollback_seq);
+            let after = reload();
+            assert!(Arc::ptr_eq(&v1, &after), "{label}: expected v1 preserved");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let v1_bytes = fixture_bytes("server_rootCA.pem");
+        let mut v2_bytes = expired_ca_pem();
+        v2_bytes.extend_from_slice(&v1_bytes);
+
+        // 1. TlsRootsReloader: concurrent v1 -> v2 -> v1 rollback.
+        {
+            let roots_path = dir.path().join("roots_rollback.pem");
+            fs::write(&roots_path, &v1_bytes).unwrap();
+            let reloader = Arc::new(
+                TlsRootsReloader::new(
+                    Some(roots_path.clone()),
+                    None,
+                    CertificateAuthority::PemFile,
+                )
+                .unwrap(),
+            );
+            let r_seq = Arc::clone(&reloader);
+            let r_inst = Arc::clone(&reloader);
+            let r_hook = Arc::clone(&reloader);
+            let r_load = Arc::clone(&reloader);
+            verify_v1_v2_v1_rollback(
+                "TlsRootsReloader",
+                (&roots_path, &v1_bytes, &v2_bytes),
+                move || r_seq.read_seq.load(Ordering::Acquire),
+                move || r_inst.active.lock().unwrap().as_ref().unwrap().0,
+                move |hook| *r_hook.after_fast_path_miss.lock().unwrap() = Some(hook),
+                move || {
+                    let abort = LookupAbortHandle::new();
+                    r_load
+                        .client_config(Instant::now() + Duration::from_secs(5), &abort)
+                        .unwrap()
+                },
+            );
+        }
+
+        // 2. CoordinatorTlsReloader: concurrent v1 -> v2 -> v1 rollback.
+        {
+            let roots_path = dir.path().join("coord_roots_rollback.pem");
+            fs::write(&roots_path, &v1_bytes).unwrap();
+            let reloader = Arc::new(
+                CoordinatorTlsReloader::new(
+                    DiscoveryTlsPaths {
+                        roots: Some(roots_path.clone()),
+                        cert: None,
+                        key: None,
+                        identity: None,
+                    },
+                    CertificateAuthority::PemFile,
+                )
+                .unwrap(),
+            );
+            let r_seq = Arc::clone(&reloader);
+            let r_inst = Arc::clone(&reloader);
+            let r_hook = Arc::clone(&reloader);
+            let r_load = Arc::clone(&reloader);
+            verify_v1_v2_v1_rollback(
+                "CoordinatorTlsReloader",
+                (&roots_path, &v1_bytes, &v2_bytes),
+                move || r_seq.read_seq.load(Ordering::Acquire),
+                move || r_inst.active.lock().unwrap().as_ref().unwrap().0,
+                move |hook| *r_hook.after_fast_path_miss.lock().unwrap() = Some(hook),
+                move || {
+                    let abort = LookupAbortHandle::new();
+                    r_load
+                        .refresh(Instant::now() + Duration::from_secs(5), &abort)
+                        .unwrap()
+                },
+            );
+        }
     }
 
     #[cfg(feature = "tls-native-certs")]

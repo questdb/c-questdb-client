@@ -24,8 +24,8 @@
 
 //! Coordinator discovery client implementing multi-voter `mc/1` lookups and event-driven watches.
 
-// Wave 2 (`hub.rs`, `egress/reader.rs`) wires `CoordinatorDiscoveryClient` in non-test builds;
-// keep full `dead_code` checks active under `#[cfg(test)]`.
+// Partial Cargo feature subsets (such as sender-only builds without egress) leave some
+// client helpers unused; keep full `dead_code` checks active under `#[cfg(test)]`.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::discovery::abort::LookupAbortHandle;
@@ -959,6 +959,10 @@ impl DiscoveryClient for CoordinatorDiscoveryClient {
 
     fn pinned_scope(&self) -> ObservedScopePins {
         self.pin_state.observed_pins()
+    }
+
+    fn lookup_timeout(&self) -> Duration {
+        self.config.lookup_timeout
     }
 
     fn close(&self) {

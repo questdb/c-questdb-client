@@ -397,7 +397,7 @@ pub(crate) struct OrphanDrainerConfig {
     use_tls: bool,
     tls_settings: Option<TlsSettings>,
     qwp_ws: QwpWsConfig,
-    auth_header: Option<String>,
+    auth_header: Option<zeroize::Zeroizing<String>>,
     managed: Option<ManagedQwpWsInputs>,
 }
 
@@ -409,7 +409,7 @@ impl OrphanDrainerConfig {
         use_tls: bool,
         tls_settings: Option<TlsSettings>,
         qwp_ws: &QwpWsConfig,
-        auth_header: Option<String>,
+        auth_header: Option<zeroize::Zeroizing<String>>,
     ) -> Self {
         Self {
             host: host.to_owned(),
@@ -425,7 +425,7 @@ impl OrphanDrainerConfig {
     pub(crate) fn new_managed(
         inputs: ManagedQwpWsInputs,
         qwp_ws: &QwpWsConfig,
-        auth_header: Option<String>,
+        auth_header: Option<zeroize::Zeroizing<String>>,
     ) -> Self {
         Self {
             host: String::new(),
@@ -1195,7 +1195,7 @@ impl OrphanDrainer {
                 // progress executes them cooperatively on the caller thread.
                 QwpWsConnectKind::BackgroundDrainer,
                 &normalized,
-                config.auth_header.as_deref(),
+                config.auth_header.as_deref().map(String::as_str),
                 normalized.conn_events.as_deref(),
                 traffic_gate.map(Arc::as_ref),
                 &managed.root_abort,
@@ -2442,7 +2442,7 @@ mod tests {
                 Ok::<_, crate::Error>("rotating".to_string())
             }));
         } else {
-            config.auth_header = Some("Bearer static".to_string());
+            config.auth_header = Some(zeroize::Zeroizing::new("Bearer static".to_string()));
         }
         config
     }

@@ -720,7 +720,7 @@ struct QwpWsPendingConnect {
     tls_settings: Option<TlsSettings>,
     managed: Option<ManagedTransportContext>,
     qwp_ws: QwpWsConfig,
-    auth_header: Option<String>,
+    auth_header: Option<Zeroizing<String>>,
     reconnect_policy: ReconnectPolicy,
     durable_ack: DurableAckTiers,
     server_max_batch_size: Arc<AtomicUsize>,
@@ -1671,7 +1671,7 @@ impl QwpWsPendingConnect {
         use_tls: bool,
         tls_settings: Option<TlsSettings>,
         qwp_ws: &QwpWsConfig,
-        auth_header: Option<String>,
+        auth_header: Option<Zeroizing<String>>,
         durable_ack: DurableAckTiers,
         server_max_batch_size: Arc<AtomicUsize>,
         traffic_gate: Arc<TrafficGate>,
@@ -1707,7 +1707,7 @@ impl QwpWsPendingConnect {
     fn new_managed(
         managed: ManagedTransportContext,
         qwp_ws: &QwpWsConfig,
-        auth_header: Option<String>,
+        auth_header: Option<Zeroizing<String>>,
         durable_ack: DurableAckTiers,
         server_max_batch_size: Arc<AtomicUsize>,
         traffic_gate: Arc<TrafficGate>,
@@ -1794,7 +1794,7 @@ impl QwpWsPendingConnect {
                         &mut managed.addr_offset,
                         QwpWsConnectKind::ForegroundBounded,
                         &self.qwp_ws,
-                        self.auth_header.as_deref(),
+                        self.auth_header.as_deref().map(String::as_str),
                         self.qwp_ws.conn_events.as_deref(),
                         Some(&self.traffic_gate),
                         root_abort,
@@ -1821,16 +1821,25 @@ impl QwpWsPendingConnect {
                     }
                     Err(err) if reconnect_error_is_terminal(&err) => return Err(err),
                     Err(err) => {
-                        on_failure(&err);
-                        last_error = Some(err);
-                        if zero_retry_budget {
-                            break;
-                        }
                         let sleep_for = reconnect_sleep_duration(
                             false,
                             self.reconnect_policy.initial_backoff(),
                             backoff,
                         );
+                        let budget_expired = zero_retry_budget
+                            || deadline.is_some_and(|dl| {
+                                dl.saturating_duration_since(Instant::now()) <= sleep_for
+                            });
+                        let selected = select_managed_write_retryable_error(
+                            last_error.take(),
+                            err,
+                            budget_expired,
+                        );
+                        on_failure(&selected);
+                        last_error = Some(selected);
+                        if budget_expired {
+                            break;
+                        }
                         if !sleep_before_runner_reconnect(deadline, sleep_for, stop, root_abort) {
                             break;
                         }
@@ -1877,7 +1886,7 @@ impl QwpWsPendingConnect {
                 // unset connect_timeout must not fall back to the OS deadline.
                 QwpWsConnectKind::ForegroundBounded,
                 &self.qwp_ws,
-                self.auth_header.as_deref(),
+                self.auth_header.as_deref().map(String::as_str),
                 self.qwp_ws.conn_events.as_deref(),
                 Some(&self.traffic_gate),
             ) {
@@ -4495,7 +4504,7 @@ pub(crate) fn connect_qwp_ws(
     use_tls: bool,
     tls_settings: Option<TlsSettings>,
     qwp_ws: &QwpWsConfig,
-    auth_header: Option<String>,
+    auth_header: Option<Zeroizing<String>>,
 ) -> crate::Result<SyncProtocolHandler> {
     let mut state =
         connect_qwp_ws_background_state(host, port, use_tls, tls_settings, qwp_ws, auth_header)?;
@@ -4553,7 +4562,7 @@ pub(crate) fn connect_qwp_ws_background_state(
     use_tls: bool,
     tls_settings: Option<TlsSettings>,
     qwp_ws: &QwpWsConfig,
-    auth_header: Option<String>,
+    auth_header: Option<Zeroizing<String>>,
 ) -> crate::Result<SyncQwpWsHandlerState> {
     let orphan_config = OrphanDrainerConfig::new(
         host,
@@ -4861,6 +4870,30 @@ fn managed_write_error_is_retryable_in_round(err: &crate::Error) -> bool {
             .is_some_and(|refusal| refusal.is_retriable()),
         _ => false,
     }
+}
+
+/// Selects the retryable error to retain or return when an attempt or round ends.
+///
+/// When `budget_expired` is true (remaining budget cannot cover the next backoff
+/// sleep or the deadline was reached) and the final attempt ended only with a
+/// generic expiry error (`DiscoveryUnavailable` or `ConnectTimeout`), preserve a
+/// prior specific `ManagedHandshakeRefused` instead of overwriting it.
+pub(crate) fn select_managed_write_retryable_error(
+    prior: Option<crate::Error>,
+    current: crate::Error,
+    budget_expired: bool,
+) -> crate::Error {
+    if budget_expired
+        && matches!(
+            current.code(),
+            crate::ErrorCode::DiscoveryUnavailable | crate::ErrorCode::ConnectTimeout
+        )
+        && let Some(prev) = prior
+        && prev.code() == crate::ErrorCode::ManagedHandshakeRefused
+    {
+        return prev;
+    }
+    current
 }
 
 fn managed_write_retry_sleep(backoff: Duration) -> Duration {
@@ -5303,23 +5336,23 @@ pub(crate) fn connect_managed_write_round(
                 }
                 if err.code() == crate::ErrorCode::DiscoveryUnavailable {
                     drop(_slot_guard);
-                    last_retryable_error = Some(err);
                     let now = Instant::now();
                     let rem = overall_deadline.saturating_duration_since(now);
-                    if rem.is_zero() {
-                        let final_err = last_retryable_error.unwrap_or_else(|| {
-                            crate::Error::new(
-                                crate::ErrorCode::DiscoveryUnavailable,
-                                "managed primary unavailable within connect budget",
-                            )
-                        });
+                    let raw_sleep = managed_write_retry_sleep(backoff);
+                    let budget_expired = rem <= raw_sleep;
+                    let selected = select_managed_write_retryable_error(
+                        last_retryable_error.take(),
+                        err,
+                        budget_expired,
+                    );
+                    if budget_expired {
                         if let Some(events) = events {
-                            events.all_endpoints_unreachable(&final_err);
+                            events.all_endpoints_unreachable(&selected);
                         }
-                        return Err(final_err);
+                        return Err(selected);
                     }
-                    let sleep_for = managed_write_retry_sleep(backoff).min(rem);
-                    let sleep_deadline = saturating_deadline(now, sleep_for);
+                    last_retryable_error = Some(selected);
+                    let sleep_deadline = saturating_deadline(now, raw_sleep);
                     if connect_abort.sleep_until(sleep_deadline) {
                         return Err(crate::Error::new(
                             crate::ErrorCode::Cancelled,
@@ -5415,23 +5448,23 @@ pub(crate) fn connect_managed_write_round(
                         events.next_attempt(),
                     );
                 }
-                last_retryable_error = Some(err);
                 let now = Instant::now();
                 let rem = overall_deadline.saturating_duration_since(now);
-                if rem.is_zero() {
-                    let final_err = last_retryable_error.unwrap_or_else(|| {
-                        crate::Error::new(
-                            crate::ErrorCode::ConnectTimeout,
-                            "managed QWP write connect budget exhausted",
-                        )
-                    });
+                let raw_sleep = managed_write_retry_sleep(backoff);
+                let budget_expired = rem <= raw_sleep;
+                let selected = select_managed_write_retryable_error(
+                    last_retryable_error.take(),
+                    err,
+                    budget_expired,
+                );
+                if budget_expired {
                     if let Some(events) = events {
-                        events.all_endpoints_unreachable(&final_err);
+                        events.all_endpoints_unreachable(&selected);
                     }
-                    return Err(final_err);
+                    return Err(selected);
                 }
-                let sleep_for = managed_write_retry_sleep(backoff).min(rem);
-                let sleep_deadline = saturating_deadline(now, sleep_for);
+                last_retryable_error = Some(selected);
+                let sleep_deadline = saturating_deadline(now, raw_sleep);
                 if connect_abort.sleep_until(sleep_deadline) {
                     return Err(crate::Error::new(
                         crate::ErrorCode::Cancelled,
@@ -5463,7 +5496,7 @@ pub(crate) fn connect_managed_write_round(
 pub(crate) fn connect_managed_qwp_ws(
     inputs: ManagedQwpWsInputs,
     qwp_ws: &QwpWsConfig,
-    auth_header: Option<String>,
+    auth_header: Option<Zeroizing<String>>,
 ) -> crate::Result<SyncProtocolHandler> {
     let mut state =
         connect_managed_qwp_ws_background_state(inputs, qwp_ws, auth_header, None, None)?;
@@ -5485,7 +5518,7 @@ pub(crate) fn connect_managed_qwp_ws(
 pub(crate) fn connect_managed_qwp_ws_background_state(
     inputs: ManagedQwpWsInputs,
     qwp_ws: &QwpWsConfig,
-    auth_header: Option<String>,
+    auth_header: Option<Zeroizing<String>>,
     parent_abort: Option<&LookupAbortHandle>,
     outer_budget: Option<Duration>,
 ) -> crate::Result<SyncQwpWsHandlerState> {
@@ -5559,7 +5592,7 @@ pub(crate) fn connect_managed_qwp_ws_background_state(
         let connected = connect_managed_initial(
             &mut managed,
             qwp_ws,
-            auth_header.as_deref(),
+            auth_header.as_deref().map(String::as_str),
             Some(&traffic_gate),
             &initial_abort,
             outer_budget,
@@ -5724,22 +5757,24 @@ fn connect_managed_initial(
                     Ok(connected) => return Ok(connected),
                     Err(err) if reconnect_error_is_foreground_terminal(&err) => return Err(err),
                     Err(err) => {
-                        last_error = Some(err);
-                        if zero_retry_budget {
-                            break;
-                        }
                         let now = Instant::now();
                         let remaining = deadline.saturating_duration_since(now);
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        let sleep_for = reconnect_sleep_duration(
+                        let raw_sleep = reconnect_sleep_duration(
                             false,
                             *qwp_ws.reconnect_initial_backoff,
                             backoff,
-                        )
-                        .min(remaining);
-                        if initial_abort.sleep_until(saturating_deadline(now, sleep_for)) {
+                        );
+                        let budget_expired = zero_retry_budget || remaining <= raw_sleep;
+                        let selected = select_managed_write_retryable_error(
+                            last_error.take(),
+                            err,
+                            budget_expired,
+                        );
+                        last_error = Some(selected);
+                        if budget_expired {
+                            break;
+                        }
+                        if initial_abort.sleep_until(saturating_deadline(now, raw_sleep)) {
                             return Err(crate::Error::new(
                                 crate::ErrorCode::Cancelled,
                                 "managed QWP write initial connect cancelled",
@@ -5788,7 +5823,7 @@ pub(crate) fn open_manual_qwp_ws(
     use_tls: bool,
     tls_settings: Option<TlsSettings>,
     qwp_ws: &QwpWsConfig,
-    auth_header: Option<String>,
+    auth_header: Option<Zeroizing<String>>,
 ) -> crate::Result<ManualQwpWsHandlerState> {
     let orphan_config = OrphanDrainerConfig::new(
         host,
@@ -5860,7 +5895,7 @@ fn open_qwp_ws_parts(
     use_tls: bool,
     tls_settings: Option<TlsSettings>,
     qwp_ws: &QwpWsConfig,
-    auth_header: Option<String>,
+    auth_header: Option<Zeroizing<String>>,
     server_max_batch_size: Arc<AtomicUsize>,
     traffic_gate: Option<Arc<TrafficGate>>,
 ) -> crate::Result<QwpWsConnectedParts> {
@@ -5919,7 +5954,7 @@ fn connect_blocking_transport(
     use_tls: bool,
     tls_settings: Option<TlsSettings>,
     qwp_ws: &QwpWsConfig,
-    auth_header: Option<String>,
+    auth_header: Option<Zeroizing<String>>,
     server_max_batch_size: Arc<AtomicUsize>,
     traffic_gate: Option<Arc<TrafficGate>>,
 ) -> crate::Result<BlockingQwpWsTransport> {
@@ -5957,7 +5992,7 @@ fn connect_blocking_transport_with_retry(
     use_tls: bool,
     tls_settings: Option<TlsSettings>,
     qwp_ws: &QwpWsConfig,
-    auth_header: Option<String>,
+    auth_header: Option<Zeroizing<String>>,
     server_max_batch_size: Arc<AtomicUsize>,
     traffic_gate: Option<Arc<TrafficGate>>,
 ) -> crate::Result<BlockingQwpWsTransport> {
@@ -5983,7 +6018,7 @@ fn connect_blocking_transport_with_retry(
             tls_settings.clone(),
             QwpWsConnectKind::Foreground,
             qwp_ws,
-            auth_header.as_deref(),
+            auth_header.as_deref().map(String::as_str),
             qwp_ws.conn_events.as_deref(),
             traffic_gate.as_deref(),
         ) {
@@ -8104,7 +8139,7 @@ mod tests {
             tls_settings,
             QwpWsConnectKind::Foreground,
             &qwp_ws,
-            auth_header.as_deref(),
+            auth_header.as_deref().map(String::as_str),
             Some(&gate),
         );
 
@@ -8226,7 +8261,7 @@ mod tests {
             tls_settings,
             QwpWsConnectKind::Foreground,
             &qwp_ws,
-            auth_header.as_deref(),
+            auth_header.as_deref().map(String::as_str),
             None,
         )
         .map(|_| ());
@@ -11352,12 +11387,40 @@ mod tests {
         enum ManagedTlsServerAction {
             Accept101 { post_101_bytes: Arc<AtomicUsize> },
             RawResponse(String),
+            StallUntil(Arc<LookupAbortHandle>),
+        }
+
+        struct ManagedTlsServerHandle {
+            shutdown: Arc<AtomicBool>,
+            handle: Option<thread::JoinHandle<()>>,
+        }
+
+        impl ManagedTlsServerHandle {
+            fn join(mut self) -> thread::Result<()> {
+                self.handle.take().map_or(Ok(()), thread::JoinHandle::join)
+            }
+
+            fn stop_and_join(mut self) {
+                self.shutdown.store(true, Ordering::Release);
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        impl Drop for ManagedTlsServerHandle {
+            fn drop(&mut self) {
+                self.shutdown.store(true, Ordering::Release);
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
         }
 
         fn spawn_managed_tls_server<F>(
             accept_count: usize,
             mut handler: F,
-        ) -> (u16, thread::JoinHandle<()>)
+        ) -> (u16, ManagedTlsServerHandle)
         where
             F: FnMut(usize, &str) -> ManagedTlsServerAction + Send + 'static,
         {
@@ -11375,10 +11438,31 @@ mod tests {
                     .unwrap(),
             );
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
             let port = listener.local_addr().unwrap().port();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown_srv = Arc::clone(&shutdown);
             let handle = thread::spawn(move || {
                 for conn_idx in 0..accept_count {
-                    let (mut tcp, _) = listener.accept().unwrap();
+                    let accept_deadline = Instant::now() + Duration::from_secs(15);
+                    let mut tcp = loop {
+                        if shutdown_srv.load(Ordering::Acquire) {
+                            return;
+                        }
+                        match listener.accept() {
+                            Ok((tcp, _)) => {
+                                tcp.set_nonblocking(false).unwrap();
+                                break tcp;
+                            }
+                            Err(ref err) if err.kind() == ErrorKind::WouldBlock => {
+                                if Instant::now() >= accept_deadline {
+                                    return;
+                                }
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => return,
+                        }
+                    };
                     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                     let mut conn = rustls::ServerConnection::new(Arc::clone(&server_cfg)).unwrap();
                     let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
@@ -11417,10 +11501,19 @@ mod tests {
                             let _ = tls.write_all(resp.as_bytes());
                             let _ = tls.flush();
                         }
+                        ManagedTlsServerAction::StallUntil(release) => {
+                            let _ = release.sleep_until(Instant::now() + Duration::from_secs(10));
+                        }
                     }
                 }
             });
-            (port, handle)
+            (
+                port,
+                ManagedTlsServerHandle {
+                    shutdown,
+                    handle: Some(handle),
+                },
+            )
         }
 
         fn test_cursor(index: u64) -> Cursor {
@@ -12653,6 +12746,526 @@ mod tests {
                 tight_elapsed < Duration::from_secs(1),
                 "positive reconnect_max_duration must clamp 5s connect_timeout; elapsed={tight_elapsed:?}"
             );
+        }
+
+        #[test]
+        fn managed_write_round_budget_expiry_preserves_prior_managed_handshake_refused() {
+            use crate::error::ManagedHandshakeRefusal;
+
+            let refusal_err =
+                |code: &str| {
+                    crate::Error::new(
+                        crate::ErrorCode::ManagedHandshakeRefused,
+                        format!("refused: {code}"),
+                    )
+                    .with_managed_handshake_refusal(
+                        ManagedHandshakeRefusal::new(true, Some(503), Some(code.to_owned()), None),
+                    )
+                };
+
+            // Direct unit oracle for `select_managed_write_retryable_error`.
+            let kept_disc = select_managed_write_retryable_error(
+                Some(refusal_err("authority_unavailable")),
+                crate::Error::new(crate::ErrorCode::DiscoveryUnavailable, "lookup timed out"),
+                true,
+            );
+            assert_eq!(kept_disc.code(), crate::ErrorCode::ManagedHandshakeRefused);
+            assert_eq!(
+                kept_disc
+                    .managed_handshake_refusal()
+                    .and_then(|r| r.error_code()),
+                Some("authority_unavailable")
+            );
+
+            let kept_timeout = select_managed_write_retryable_error(
+                Some(refusal_err("authority_unavailable")),
+                crate::Error::new(crate::ErrorCode::ConnectTimeout, "dial timed out"),
+                true,
+            );
+            assert_eq!(
+                kept_timeout.code(),
+                crate::ErrorCode::ManagedHandshakeRefused
+            );
+            assert_eq!(
+                kept_timeout
+                    .managed_handshake_refusal()
+                    .and_then(|r| r.error_code()),
+                Some("authority_unavailable")
+            );
+
+            // When budget has not expired, keep the newer error.
+            let mid_round_disc = select_managed_write_retryable_error(
+                Some(refusal_err("authority_unavailable")),
+                crate::Error::new(crate::ErrorCode::DiscoveryUnavailable, "boot_pending"),
+                false,
+            );
+            assert_eq!(
+                mid_round_disc.code(),
+                crate::ErrorCode::DiscoveryUnavailable
+            );
+
+            let mid_round_timeout = select_managed_write_retryable_error(
+                Some(refusal_err("authority_unavailable")),
+                crate::Error::new(crate::ErrorCode::ConnectTimeout, "slow node"),
+                false,
+            );
+            assert_eq!(mid_round_timeout.code(), crate::ErrorCode::ConnectTimeout);
+
+            // A newer ManagedHandshakeRefused replaces an older one even at expiry.
+            let newer_refusal = select_managed_write_retryable_error(
+                Some(refusal_err("authority_unavailable")),
+                refusal_err("revision_conflict"),
+                true,
+            );
+            assert_eq!(
+                newer_refusal
+                    .managed_handshake_refusal()
+                    .and_then(|r| r.error_code()),
+                Some("revision_conflict")
+            );
+
+            // Generic or absent prior errors still surface the expiry error.
+            let generic_prior = select_managed_write_retryable_error(
+                Some(crate::Error::new(crate::ErrorCode::SocketError, "reset")),
+                crate::Error::new(crate::ErrorCode::DiscoveryUnavailable, "lookup timed out"),
+                true,
+            );
+            assert_eq!(generic_prior.code(), crate::ErrorCode::DiscoveryUnavailable);
+
+            let absent_prior = select_managed_write_retryable_error(
+                None,
+                crate::Error::new(crate::ErrorCode::ConnectTimeout, "dial timed out"),
+                true,
+            );
+            assert_eq!(absent_prior.code(), crate::ErrorCode::ConnectTimeout);
+
+            // End-to-end round paths:
+            let temp = TempDir::new().unwrap();
+            let ca_path = temp.path().join("ca.pem");
+            fs::write(&ca_path, tls_fixture_bytes("server_rootCA.pem")).unwrap();
+            let roots = test_roots_with_ca(Some(ca_path));
+            let refuse_503 = "HTTP/1.1 503 Service Unavailable\r\n\
+                              X-QuestDB-Error-Code: authority_unavailable\r\n\
+                              Content-Length: 0\r\n\r\n"
+                .to_owned();
+
+            // Subtest A: Attempt 1 gets retryable ManagedHandshakeRefused; Attempt 2 expires
+            // overall_deadline during lookup_fresh (DiscoveryUnavailable, rem == 0) -> preserves refusal.
+            {
+                let resp = refuse_503.clone();
+                let (port, server) = spawn_managed_tls_server(1, move |_idx, _req| {
+                    ManagedTlsServerAction::RawResponse(resp.clone())
+                });
+
+                struct FirstActiveThenExpireClient {
+                    snap: Arc<DiscoverySnapshot>,
+                    lookups: AtomicUsize,
+                    leave_remaining: Duration,
+                }
+
+                impl DiscoveryClient for FirstActiveThenExpireClient {
+                    fn lookup_fresh(
+                        &self,
+                        timeout: Duration,
+                        abort: &LookupAbortHandle,
+                    ) -> DiscoveryOutcome {
+                        let n = self.lookups.fetch_add(1, Ordering::AcqRel) + 1;
+                        if n == 1 {
+                            return DiscoveryOutcome::Ok(Arc::clone(&self.snap));
+                        }
+                        let sleep_for = if self.leave_remaining.is_zero() {
+                            timeout.saturating_add(Duration::from_millis(5))
+                        } else {
+                            timeout.saturating_sub(self.leave_remaining)
+                        };
+                        if !sleep_for.is_zero() {
+                            let _ =
+                                abort.sleep_until(saturating_deadline(Instant::now(), sleep_for));
+                        }
+                        DiscoveryOutcome::Unavailable {
+                            reason: ReasonCode::BootPending,
+                            quorum_unavailable: false,
+                            detail: "lookup budget expired".to_owned(),
+                        }
+                    }
+
+                    fn watch(
+                        &self,
+                        _after_cursor: Option<Cursor>,
+                        _attach_delay: Duration,
+                        _listener: Arc<dyn WatchListener>,
+                        _parent_stop: Option<LookupAbortHandle>,
+                    ) -> crate::Result<WatchHandle> {
+                        Ok(WatchHandle::noop())
+                    }
+
+                    fn pinned_scope(&self) -> ObservedScopePins {
+                        ObservedScopePins::default()
+                    }
+
+                    fn close(&self) {}
+                }
+
+                let client = Arc::new(FirstActiveThenExpireClient {
+                    snap: active_snapshot("127.0.0.1", port, 1, 1),
+                    lookups: AtomicUsize::new(0),
+                    leave_remaining: Duration::ZERO,
+                });
+                let client_dyn: Arc<dyn DiscoveryClient> = client.clone();
+                let qwp_ws = QwpWsConfig::default().normalized_for_discovery().unwrap();
+                let fencer = ManagedConnectFencer::new();
+                let slot = Arc::new(Mutex::new(None));
+                let root_abort = LookupAbortHandle::new();
+                let mut offset = 0usize;
+
+                let err = match connect_managed_write_round(
+                    &client_dyn,
+                    &fencer,
+                    &roots,
+                    Duration::from_millis(1_000),
+                    &slot,
+                    &mut offset,
+                    QwpWsConnectKind::Foreground,
+                    &qwp_ws,
+                    None,
+                    None,
+                    None,
+                    &root_abort,
+                    Some(Duration::from_millis(800)),
+                ) {
+                    Ok(_) => panic!("expected round to fail at budget expiry"),
+                    Err(err) => err,
+                };
+                server.stop_and_join();
+                assert_eq!(client.lookups.load(Ordering::Acquire), 2);
+                assert_eq!(err.code(), crate::ErrorCode::ManagedHandshakeRefused);
+                assert_eq!(
+                    err.managed_handshake_refusal().and_then(|r| r.error_code()),
+                    Some("authority_unavailable")
+                );
+
+                // Subtest A2: Attempt 1 gets retryable ManagedHandshakeRefused; Attempt 2
+                // returns DiscoveryUnavailable early with 0 < rem < QWP_WS_DISCOVERY_RETRY_MIN_BACKOFF
+                // (matching CoordinatorDiscoveryClient::lookup_fresh early-break) -> preserves refusal
+                // without sleeping out the remaining budget.
+                let resp2 = refuse_503.clone();
+                let (port2, server2) = spawn_managed_tls_server(1, move |_idx, _req| {
+                    ManagedTlsServerAction::RawResponse(resp2.clone())
+                });
+                let client2 = Arc::new(FirstActiveThenExpireClient {
+                    snap: active_snapshot("127.0.0.1", port2, 1, 1),
+                    lookups: AtomicUsize::new(0),
+                    leave_remaining: Duration::from_millis(25),
+                });
+                let client2_dyn: Arc<dyn DiscoveryClient> = client2.clone();
+                let fencer2 = ManagedConnectFencer::new();
+                let slot2 = Arc::new(Mutex::new(None));
+                let mut offset2 = 0usize;
+
+                let err2 = match connect_managed_write_round(
+                    &client2_dyn,
+                    &fencer2,
+                    &roots,
+                    Duration::from_millis(1_000),
+                    &slot2,
+                    &mut offset2,
+                    QwpWsConnectKind::Foreground,
+                    &qwp_ws,
+                    None,
+                    None,
+                    None,
+                    &root_abort,
+                    Some(Duration::from_millis(800)),
+                ) {
+                    Ok(_) => panic!("expected round to fail when rem <= raw_sleep"),
+                    Err(err) => err,
+                };
+                server2.stop_and_join();
+                assert_eq!(client2.lookups.load(Ordering::Acquire), 2);
+                assert_eq!(err2.code(), crate::ErrorCode::ManagedHandshakeRefused);
+                assert_eq!(
+                    err2.managed_handshake_refusal()
+                        .and_then(|r| r.error_code()),
+                    Some("authority_unavailable")
+                );
+            }
+
+            // Subtest B: Attempt 1 gets retryable ManagedHandshakeRefused; Attempt 2 stalls
+            // during HTTP upgrade until overall_deadline expires (ConnectTimeout) -> preserves refusal.
+            {
+                let resp = refuse_503;
+                let release_stall = Arc::new(LookupAbortHandle::new());
+                let release_srv = Arc::clone(&release_stall);
+                let (port, server) = spawn_managed_tls_server(2, move |idx, _req| {
+                    if idx == 0 {
+                        ManagedTlsServerAction::RawResponse(resp.clone())
+                    } else {
+                        ManagedTlsServerAction::StallUntil(Arc::clone(&release_srv))
+                    }
+                });
+
+                let client = Arc::new(ScriptedDiscoveryClient::new(vec![
+                    DiscoveryOutcome::Ok(active_snapshot("127.0.0.1", port, 1, 1)),
+                    DiscoveryOutcome::Ok(active_snapshot("127.0.0.1", port, 2, 2)),
+                ]));
+                let client_dyn: Arc<dyn DiscoveryClient> = client.clone();
+                let qwp_ws = QwpWsConfig::default().normalized_for_discovery().unwrap();
+                let fencer = ManagedConnectFencer::new();
+                let slot = Arc::new(Mutex::new(None));
+                let root_abort = LookupAbortHandle::new();
+                let mut offset = 0usize;
+
+                let err = match connect_managed_write_round(
+                    &client_dyn,
+                    &fencer,
+                    &roots,
+                    Duration::from_millis(1_000),
+                    &slot,
+                    &mut offset,
+                    QwpWsConnectKind::Foreground,
+                    &qwp_ws,
+                    None,
+                    None,
+                    None,
+                    &root_abort,
+                    Some(Duration::from_millis(800)),
+                ) {
+                    Ok(_) => panic!("expected round to fail at budget expiry"),
+                    Err(err) => err,
+                };
+                release_stall.abort();
+                server.stop_and_join();
+                assert_eq!(client.lookups.load(Ordering::Relaxed), 2);
+                assert_eq!(err.code(), crate::ErrorCode::ManagedHandshakeRefused);
+                assert_eq!(
+                    err.managed_handshake_refusal().and_then(|r| r.error_code()),
+                    Some("authority_unavailable")
+                );
+            }
+
+            // Subtest C: Absent a prior ManagedHandshakeRefused, stalling until overall_deadline
+            // expiry still returns ConnectTimeout.
+            {
+                let release_stall = Arc::new(LookupAbortHandle::new());
+                let release_srv = Arc::clone(&release_stall);
+                let (port, server) = spawn_managed_tls_server(1, move |_idx, _req| {
+                    ManagedTlsServerAction::StallUntil(Arc::clone(&release_srv))
+                });
+
+                let client = Arc::new(ScriptedDiscoveryClient::new(vec![DiscoveryOutcome::Ok(
+                    active_snapshot("127.0.0.1", port, 1, 1),
+                )]));
+                let client_dyn: Arc<dyn DiscoveryClient> = client.clone();
+                let qwp_ws = QwpWsConfig::default().normalized_for_discovery().unwrap();
+                let fencer = ManagedConnectFencer::new();
+                let slot = Arc::new(Mutex::new(None));
+                let root_abort = LookupAbortHandle::new();
+                let mut offset = 0usize;
+
+                let err = match connect_managed_write_round(
+                    &client_dyn,
+                    &fencer,
+                    &roots,
+                    Duration::from_millis(1_000),
+                    &slot,
+                    &mut offset,
+                    QwpWsConnectKind::Foreground,
+                    &qwp_ws,
+                    None,
+                    None,
+                    None,
+                    &root_abort,
+                    Some(Duration::from_millis(400)),
+                ) {
+                    Ok(_) => panic!("expected ConnectTimeout on stalled single attempt"),
+                    Err(err) => err,
+                };
+                release_stall.abort();
+                server.stop_and_join();
+                assert_eq!(err.code(), crate::ErrorCode::ConnectTimeout);
+            }
+        }
+
+        #[test]
+        fn multi_round_managed_retry_loops_preserve_prior_managed_handshake_refused() {
+            let temp = TempDir::new().unwrap();
+            let ca_path = temp.path().join("ca.pem");
+            fs::write(&ca_path, tls_fixture_bytes("server_rootCA.pem")).unwrap();
+            let roots = test_roots_with_ca(Some(ca_path));
+            let refuse_503 = "HTTP/1.1 503 Service Unavailable\r\n\
+                              X-QuestDB-Error-Code: authority_unavailable\r\n\
+                              Content-Length: 0\r\n\r\n"
+                .to_owned();
+
+            struct Round1RefuseRound2ExpireClient {
+                snap: Arc<DiscoverySnapshot>,
+                lookups: AtomicUsize,
+            }
+
+            impl DiscoveryClient for Round1RefuseRound2ExpireClient {
+                fn lookup_fresh(
+                    &self,
+                    timeout: Duration,
+                    abort: &LookupAbortHandle,
+                ) -> DiscoveryOutcome {
+                    let n = self.lookups.fetch_add(1, Ordering::AcqRel) + 1;
+                    if n == 1 {
+                        return DiscoveryOutcome::Ok(Arc::clone(&self.snap));
+                    }
+                    // Consume the trailing round's short budget so the round returns
+                    // DiscoveryUnavailable at outer deadline expiry.
+                    let _ = abort.sleep_until(saturating_deadline(
+                        Instant::now(),
+                        timeout.saturating_add(Duration::from_millis(5)),
+                    ));
+                    DiscoveryOutcome::Unavailable {
+                        reason: ReasonCode::BootPending,
+                        quorum_unavailable: false,
+                        detail: "trailing round lookup expired".to_owned(),
+                    }
+                }
+
+                fn watch(
+                    &self,
+                    _after_cursor: Option<Cursor>,
+                    _attach_delay: Duration,
+                    _listener: Arc<dyn WatchListener>,
+                    _parent_stop: Option<LookupAbortHandle>,
+                ) -> crate::Result<WatchHandle> {
+                    Ok(WatchHandle::noop())
+                }
+
+                fn pinned_scope(&self) -> ObservedScopePins {
+                    ObservedScopePins::default()
+                }
+
+                fn close(&self) {}
+            }
+
+            let make_cfg = |mode: QwpWsInitialConnectMode| {
+                // Round 1 finishes at <= 350 ms with ManagedHandshakeRefused; after 30 ms
+                // outer backoff, Round 2 receives the remaining ~320 ms (< connect_timeout)
+                // as its full round budget and expires with DiscoveryUnavailable at outer
+                // deadline exhaustion.
+                let cfg = QwpWsConfig {
+                    connect_timeout: ConfigSetting::Specified(Some(Duration::from_millis(350))),
+                    initial_connect_retry: ConfigSetting::Specified(mode),
+                    reconnect_max_duration: ConfigSetting::Specified(Duration::from_millis(700)),
+                    reconnect_initial_backoff: ConfigSetting::Specified(Duration::from_millis(30)),
+                    reconnect_max_backoff: ConfigSetting::Specified(Duration::from_millis(60)),
+                    ..QwpWsConfig::default()
+                };
+                cfg.normalized_for_discovery().unwrap()
+            };
+
+            // 1. `connect_managed_initial` preserves Round 1's ManagedHandshakeRefused when a
+            // short trailing round expires with DiscoveryUnavailable.
+            {
+                let resp = refuse_503.clone();
+                let (port, server) = spawn_managed_tls_server(1, move |_idx, _req| {
+                    ManagedTlsServerAction::RawResponse(resp.clone())
+                });
+                let client = Arc::new(Round1RefuseRound2ExpireClient {
+                    snap: active_snapshot("127.0.0.1", port, 1, 1),
+                    lookups: AtomicUsize::new(0),
+                });
+                let qwp_ws = make_cfg(QwpWsInitialConnectMode::Sync);
+                let root_abort = LookupAbortHandle::new();
+                let mut managed = ManagedTransportContext {
+                    client: client.clone(),
+                    fencer: ManagedConnectFencer::new(),
+                    roots: Arc::clone(&roots),
+                    attach_delay: Duration::from_millis(1_000),
+                    attempt_abort_slot: Arc::new(Mutex::new(None)),
+                    root_abort: root_abort.clone(),
+                    addr_offset: 0,
+                };
+                let err = match connect_managed_initial(
+                    &mut managed,
+                    &qwp_ws,
+                    None,
+                    None,
+                    &root_abort,
+                    None,
+                ) {
+                    Ok(_) => panic!("expected connect_managed_initial to exhaust retry budget"),
+                    Err(err) => err,
+                };
+                server.stop_and_join();
+                assert!(
+                    client.lookups.load(Ordering::Acquire) >= 3,
+                    "expected >= 3 lookups across Round 1 and Round 2"
+                );
+                assert_eq!(err.code(), crate::ErrorCode::ManagedHandshakeRefused);
+                assert_eq!(
+                    err.managed_handshake_refusal().and_then(|r| r.error_code()),
+                    Some("authority_unavailable")
+                );
+            }
+
+            // 2. `QwpWsPendingConnect::connect_with_retry` preserves Round 1's
+            // ManagedHandshakeRefused in both the returned error and `on_failure`.
+            {
+                let resp = refuse_503;
+                let (port, server) = spawn_managed_tls_server(1, move |_idx, _req| {
+                    ManagedTlsServerAction::RawResponse(resp.clone())
+                });
+                let client = Arc::new(Round1RefuseRound2ExpireClient {
+                    snap: active_snapshot("127.0.0.1", port, 1, 1),
+                    lookups: AtomicUsize::new(0),
+                });
+                let qwp_ws = make_cfg(QwpWsInitialConnectMode::Async);
+                let root_abort = LookupAbortHandle::new();
+                let managed = ManagedTransportContext {
+                    client: client.clone(),
+                    fencer: ManagedConnectFencer::new(),
+                    roots: Arc::clone(&roots),
+                    attach_delay: Duration::from_millis(1_000),
+                    attempt_abort_slot: Arc::new(Mutex::new(None)),
+                    root_abort: root_abort.clone(),
+                    addr_offset: 0,
+                };
+                let mut pending = QwpWsPendingConnect::new_managed(
+                    managed,
+                    &qwp_ws,
+                    None,
+                    *qwp_ws.request_durable_ack,
+                    Arc::new(AtomicUsize::new(0)),
+                    Arc::new(TrafficGate::default()),
+                    false,
+                    Vec::new(),
+                    0,
+                );
+                let stop = AtomicBool::new(false);
+                let last_reported = Mutex::new(None::<crate::Error>);
+                let err = match pending.connect_with_retry(&stop, &root_abort, &|e| {
+                    *last_reported.lock().unwrap() = Some(e.clone());
+                }) {
+                    Ok(_) => panic!("expected connect_with_retry to exhaust retry budget"),
+                    Err(err) => err,
+                };
+                server.stop_and_join();
+                assert!(
+                    client.lookups.load(Ordering::Acquire) >= 3,
+                    "expected >= 3 lookups across Round 1 and Round 2"
+                );
+                assert_eq!(err.code(), crate::ErrorCode::ManagedHandshakeRefused);
+                assert_eq!(
+                    err.managed_handshake_refusal().and_then(|r| r.error_code()),
+                    Some("authority_unavailable")
+                );
+                let reported = last_reported
+                    .into_inner()
+                    .unwrap()
+                    .expect("on_failure must be called");
+                assert_eq!(reported.code(), crate::ErrorCode::ManagedHandshakeRefused);
+                assert_eq!(
+                    reported
+                        .managed_handshake_refusal()
+                        .and_then(|r| r.error_code()),
+                    Some("authority_unavailable")
+                );
+            }
         }
     }
 }

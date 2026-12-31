@@ -22,7 +22,7 @@
  *
  ******************************************************************************/
 
-//! Pure deterministic `D-34` coordinator watch state machine and reconnect backoff planner.
+//! Pure deterministic coordinator watch state machine and reconnect backoff planner.
 
 use crate::discovery::cursor::{ClusterPinState, HighWaterDisposition, ensure_restart_advice};
 use crate::discovery::types::{
@@ -119,7 +119,7 @@ pub(crate) struct WatchReconnectPlan {
     pub delay: Duration,
 }
 
-/// Pure deterministic watch stream state machine (`D-34` + Java `#140` reconnect backoff).
+/// Pure deterministic watch stream state machine and reconnect backoff planner.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub(crate) struct WatchStateMachine {
@@ -322,7 +322,7 @@ impl WatchStateMachine {
         }
     }
 
-    /// Validates and applies a watch `Event` frame using the mandatory two-step `D-34` sequence:
+    /// Validates and applies a watch `Event` frame using the mandatory two-step sequence:
     ///
     /// 1. Step 1 (unconditional, even before initial snapshot): checks pins, strict
     ///    `previous_cursor -> cursor`, `previous_cursor` and `cursor` against `high_water`,

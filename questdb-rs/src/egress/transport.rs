@@ -126,13 +126,29 @@ pub struct WsTransport {
     server_version: u8,
 }
 
+pub(crate) trait UpgradeHeaderValue {
+    fn as_header_str(&self) -> &str;
+}
+
+impl UpgradeHeaderValue for String {
+    fn as_header_str(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl UpgradeHeaderValue for zeroize::Zeroizing<String> {
+    fn as_header_str(&self) -> &str {
+        self.as_str()
+    }
+}
+
 impl WsTransport {
     /// Connect to a specific endpoint in `config.addrs` by index using headers
     /// resolved once for the surrounding endpoint walk.
-    pub fn connect_to(
+    pub(crate) fn connect_to<V: UpgradeHeaderValue>(
         config: &ReaderConfig,
         addr_idx: usize,
-        extra_headers: &[(&'static str, String)],
+        extra_headers: &[(&'static str, V)],
     ) -> Result<Self> {
         if addr_idx >= config.addrs.len() {
             return Err(fmt!(
@@ -248,7 +264,12 @@ impl WsTransport {
         // validation.
         let host_header = endpoint.to_string();
         let path = config.path.clone();
-        let handshake_result = handshake::upgrade(&mut stream, &host_header, &path, extra_headers);
+        let borrowed_headers: Vec<(&str, &str)> = extra_headers
+            .iter()
+            .map(|(name, value)| (*name, value.as_header_str()))
+            .collect();
+        let handshake_result =
+            handshake::upgrade_borrowed(&mut stream, &host_header, &path, &borrowed_headers);
 
         let handshake = match handshake_result {
             Ok(h) => h,
@@ -265,13 +286,13 @@ impl WsTransport {
     /// Uses the server's non-root path verbatim and normalizes empty or bare-root
     /// `"/"` paths to [`DEFAULT_PATH`] (`/read/v1`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn connect_discovered(
+    pub(crate) fn connect_discovered<V: UpgradeHeaderValue>(
         config: &ReaderConfig,
         origin: &ParsedQwpOrigin,
         tls_identity: &TlsPeerName,
         roots_reloader: &TlsRootsReloader,
         addr_offset: &mut usize,
-        extra_headers: &[(&'static str, String)],
+        extra_headers: &[(&'static str, V)],
         deadline: Instant,
         abort: &LookupAbortHandle,
     ) -> Result<Self> {
@@ -279,8 +300,8 @@ impl WsTransport {
         validate_outbound_http_path(path)?;
         let host_header = TlsPeerName::format_http_host(&origin.host, origin.port);
         validate_outbound_http_host(&host_header)?;
-        for &(name, ref value) in extra_headers {
-            validate_outbound_http_header(name, value)?;
+        for (name, value) in extra_headers {
+            validate_outbound_http_header(name, value.as_header_str())?;
         }
 
         if abort.is_aborted() {
@@ -326,7 +347,7 @@ impl WsTransport {
 
         let borrowed_headers: Vec<(&str, &str)> = extra_headers
             .iter()
-            .map(|(name, value)| (*name, value.as_str()))
+            .map(|(name, value)| (*name, value.as_header_str()))
             .collect();
 
         let mut tls_stream = TlsAbortableStream { tls, tcp };
@@ -882,34 +903,8 @@ fn upgrade_discovered_data_plane<S: Read + Write>(
     let key = b64_encode(&key_bytes);
     let expected_accept = compute_accept(&key);
 
-    let mut request = Vec::new();
-    request.try_reserve(512).map_err(|e| {
-        DataPlaneHandshakeError::Protocol(format!(
-            "handshake request buffer allocation failed: {e}"
-        ))
-    })?;
-    request.extend_from_slice(b"GET ");
-    request.extend_from_slice(path.as_bytes());
-    request.extend_from_slice(b" HTTP/1.1\r\n");
-    for (name, value) in [
-        ("Host", host_header),
-        ("Connection", "Upgrade"),
-        ("Upgrade", "websocket"),
-        ("Sec-WebSocket-Version", "13"),
-        ("Sec-WebSocket-Key", key.as_str()),
-    ] {
-        request.extend_from_slice(name.as_bytes());
-        request.extend_from_slice(b": ");
-        request.extend_from_slice(value.as_bytes());
-        request.extend_from_slice(b"\r\n");
-    }
-    for &(name, value) in extra_headers {
-        request.extend_from_slice(name.as_bytes());
-        request.extend_from_slice(b": ");
-        request.extend_from_slice(value.as_bytes());
-        request.extend_from_slice(b"\r\n");
-    }
-    request.extend_from_slice(b"\r\n");
+    let request = handshake::build_upgrade_request(path, host_header, &key, extra_headers)
+        .map_err(DataPlaneHandshakeError::Protocol)?;
 
     stream.write_all(&request)?;
     stream.flush()?;
@@ -1534,13 +1529,14 @@ mod tests {
 
         // Pre-aborted handle fails immediately with Cancelled.
         abort.abort();
+        let empty_headers: &[(&'static str, String)] = &[];
         let err = WsTransport::connect_discovered(
             &cfg,
             &origin,
             &peer,
             &reloader,
             &mut offset,
-            &[],
+            empty_headers,
             deadline,
             &abort,
         )
@@ -2187,5 +2183,131 @@ mod tests {
             "HTTP upgrade",
         );
         assert_eq!(sock_err.code(), ErrorCode::SocketError);
+    }
+
+    #[test]
+    fn upgrade_discovered_data_plane_matches_build_upgrade_request_for_large_and_boundary_auth() {
+        struct RecordingUpgradeStream {
+            written: Vec<u8>,
+            response: std::io::Cursor<Vec<u8>>,
+            prepared: bool,
+        }
+
+        impl RecordingUpgradeStream {
+            fn new() -> Self {
+                Self {
+                    written: Vec::new(),
+                    response: std::io::Cursor::new(Vec::new()),
+                    prepared: false,
+                }
+            }
+
+            fn prepare_101(&mut self) {
+                let req = std::str::from_utf8(&self.written).expect("UTF-8 HTTP request");
+                let sec_key = req
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+                    .expect("missing Sec-WebSocket-Key");
+                let accept = compute_accept(sec_key);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\n\
+                     Connection: Upgrade\r\n\
+                     Upgrade: websocket\r\n\
+                     Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                self.response = std::io::Cursor::new(resp.into_bytes());
+                self.prepared = true;
+            }
+        }
+
+        impl Write for RecordingUpgradeStream {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Read for RecordingUpgradeStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.prepared {
+                    self.prepare_101();
+                }
+                self.response.read(buf)
+            }
+        }
+
+        let jwt_auth = format!("Bearer {}", "a".repeat(1200));
+        let binding = "b".repeat(700);
+        // Exact 512 / 513 B and 1024 / 1025 B serialized requests for `/read/v1` +
+        // `reader.example:9000` (189 + N).
+        let boundary_512_auth = format!("Bearer {}", "c".repeat(323));
+        let boundary_513_auth = format!("Bearer {}", "c".repeat(324));
+        let boundary_1024_auth = format!("Bearer {}", "d".repeat(835));
+        let boundary_1025_auth = format!("Bearer {}", "d".repeat(836));
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let cases = [
+            (
+                "reader.example:9000",
+                "/read/v1",
+                vec![
+                    ("X-QWP-Managed-Binding", binding.as_str()),
+                    ("Authorization", jwt_auth.as_str()),
+                ],
+                2114usize,
+            ),
+            (
+                "reader.example:9000",
+                "/read/v1",
+                vec![("Authorization", boundary_512_auth.as_str())],
+                512usize,
+            ),
+            (
+                "reader.example:9000",
+                "/read/v1",
+                vec![("Authorization", boundary_513_auth.as_str())],
+                513usize,
+            ),
+            (
+                "reader.example:9000",
+                "/read/v1",
+                vec![("Authorization", boundary_1024_auth.as_str())],
+                1024usize,
+            ),
+            (
+                "reader.example:9000",
+                "/read/v1",
+                vec![("Authorization", boundary_1025_auth.as_str())],
+                1025usize,
+            ),
+        ];
+
+        for (host, path, headers, expected_len) in cases {
+            let mut stream = RecordingUpgradeStream::new();
+            let Ok(hs) = upgrade_discovered_data_plane(&mut stream, host, path, &headers, deadline)
+            else {
+                panic!("101 upgrade must succeed");
+            };
+            assert!(hs.leftover.is_empty());
+
+            let req_text = std::str::from_utf8(&stream.written).expect("UTF-8 HTTP request");
+            let sec_key = req_text
+                .lines()
+                .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+                .expect("Sec-WebSocket-Key header");
+            let exact_len = handshake::request_encoded_len(path, host, sec_key, &headers)
+                .expect("exact request length");
+            let built = handshake::build_upgrade_request(path, host, sec_key, &headers)
+                .expect("build_upgrade_request");
+
+            assert_eq!(exact_len, expected_len);
+            assert_eq!(built.len(), expected_len);
+            assert_eq!(built.capacity(), expected_len);
+            assert_eq!(stream.written.len(), expected_len);
+            assert_eq!(stream.written.as_slice(), built.as_slice());
+        }
     }
 }

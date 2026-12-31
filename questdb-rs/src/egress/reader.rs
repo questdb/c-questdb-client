@@ -91,7 +91,7 @@ const MAX_DISCOVERY_DIALS_PER_WALK: u32 = 128;
 const STANDALONE_LAZY_WATCH_ATTACH_DELAY: Duration = Duration::from_millis(1_000);
 
 /// Substring marking total data-plane failures that fell back to a stale
-/// discovery snapshot during coordinator quorum loss (`FR-025`).
+/// discovery snapshot during coordinator quorum loss.
 const STALE_SNAPSHOT_ANNOTATION_MARKER: &str =
     "routed using stale discovery snapshot during coordinator quorum loss";
 
@@ -957,7 +957,7 @@ impl Reader {
     fn connect_endpoint(
         cfg: &ReaderConfig,
         idx: usize,
-        upgrade_headers: &[(&'static str, String)],
+        upgrade_headers: &[(&'static str, zeroize::Zeroizing<String>)],
     ) -> Result<TransportSession> {
         let mut transport = WsTransport::connect_to(cfg, idx, upgrade_headers).map_err(|e| {
             // Prepend the endpoint so a connect/handshake/auth failure
@@ -1280,7 +1280,7 @@ impl Reader {
         self.reconnect_on_next_execute = false;
     }
 
-    /// Lazy pre-query validation for discovery mode (`FR-024`):
+    /// Lazy pre-query validation for discovery mode:
     /// - Fails closed immediately if a Raft history fork has latched.
     /// - Lazily attaches the standalone watch on the 2nd query or reconnect.
     /// - Syncs the router with the latest watch/hub snapshot (zero I/O).
@@ -4100,7 +4100,7 @@ struct DiscoveryWalkOutcome {
 /// When a prior valid snapshot exists, clamps refresh to
 /// `min(lookup_timeout, remaining_budget / 2)` (using the outer failover
 /// budget when present) so at least half of the remaining budget is preserved
-/// for dialing replicas on quorum loss (`FR-025`).
+/// for dialing replicas on quorum loss.
 fn compute_discovery_refresh_timeout(
     lookup_timeout: Duration,
     walk_deadline: Instant,
@@ -4153,7 +4153,7 @@ fn connect_discovered_server(
     server: &DiscoveryServer,
     roots_reloader: &TlsRootsReloader,
     addr_offset: &mut usize,
-    upgrade_headers: &[(&'static str, String)],
+    upgrade_headers: &[(&'static str, zeroize::Zeroizing<String>)],
     candidate_deadline: Instant,
     walk_deadline: Instant,
     abort: &LookupAbortHandle,
@@ -4625,7 +4625,9 @@ fn connect_discovery_walk(
 
 /// The `Authorization` header value from an upgrade header set, if present.
 /// Used to tell a rotated credential from an unchanged one after a 401.
-fn authorization_header<'a>(headers: &'a [(&'static str, String)]) -> Option<&'a str> {
+fn authorization_header<'a>(
+    headers: &'a [(&'static str, zeroize::Zeroizing<String>)],
+) -> Option<&'a str> {
     headers
         .iter()
         .find_map(|(name, value)| (*name == "Authorization").then_some(value.as_str()))
@@ -4683,7 +4685,7 @@ fn upgrade_headers_for_walk(
     cfg: &ReaderConfig,
     deadline: Option<std::time::Instant>,
     abort: Option<&LookupAbortHandle>,
-) -> Result<Vec<(&'static str, String)>> {
+) -> Result<Vec<(&'static str, zeroize::Zeroizing<String>)>> {
     if abort.is_some_and(|a| a.is_aborted()) {
         return Err(Error::new(
             ErrorCode::Cancelled,
@@ -4698,7 +4700,13 @@ fn upgrade_headers_for_walk(
         }
         (None, Some(abort)) => cfg.upgrade_headers_until(|| abort.is_aborted()),
         (None, None) => cfg.upgrade_headers(),
-    };
+    }
+    .map(|headers| {
+        headers
+            .into_iter()
+            .map(|(name, value)| (name, zeroize::Zeroizing::new(value)))
+            .collect()
+    });
     if abort.is_some_and(|a| a.is_aborted()) {
         return Err(Error::new(
             ErrorCode::Cancelled,
@@ -5587,7 +5595,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Coordinator discovery Reader unit tests (T034)
+    // Coordinator discovery Reader unit tests
     // -----------------------------------------------------------------------
 
     mod discovery_tests {
@@ -7204,7 +7212,7 @@ mod tests {
                 true,
             );
             let (cfg, reloader) = discovery_reader_cfg("target=any;zone=az-1;zone_policy=strict;");
-            let headers = cfg.upgrade_headers().unwrap();
+            let headers = upgrade_headers_for_walk(&cfg, None, None).unwrap();
             let abort = LookupAbortHandle::new();
             let mut offset = 0usize;
             let deadline = Instant::now() + Duration::from_secs(5);

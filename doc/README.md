@@ -9,6 +9,7 @@
 - [Add the native client as a dependency](DEPENDENCY.md)
 - [Threading, delivery, and data considerations](CONSIDERATIONS.md)
 - [Authentication and TLS](SECURITY.md)
+- [Coordinator discovery and managed failover](MANAGED_FAILOVER.md)
 - [Rust crate guide](../questdb-rs/README.md)
 
 The public QuestDB guides contain the complete connection-string reference and

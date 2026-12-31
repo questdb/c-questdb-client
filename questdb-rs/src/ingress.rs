@@ -521,7 +521,7 @@ pub(crate) struct QwpWsConnector {
     use_tls: bool,
     tls_settings: Option<tls::TlsSettings>,
     qwp_ws: conf::QwpWsConfig,
-    auth_header: Option<String>,
+    auth_header: Option<zeroize::Zeroizing<String>>,
     max_buf_size: usize,
 }
 
@@ -541,15 +541,6 @@ impl Debug for QwpWsConnector {
             )
             .field("max_buf_size", &self.max_buf_size)
             .finish()
-    }
-}
-
-#[cfg(feature = "sync-sender-qwp-ws")]
-impl Drop for QwpWsConnector {
-    fn drop(&mut self) {
-        if let Some(ref mut header) = self.auth_header {
-            zeroize::Zeroize::zeroize(header);
-        }
     }
 }
 
@@ -662,7 +653,7 @@ impl QwpWsConnector {
             self.tls_settings.clone(),
             sender::qwp_ws::QwpWsConnectKind::Foreground,
             &self.qwp_ws,
-            self.auth_header.as_deref(),
+            self.auth_header.as_deref().map(String::as_str),
             events,
             None,
         )?;
@@ -778,7 +769,7 @@ impl QwpWsConnector {
             &mut addr_offset,
             sender::qwp_ws::QwpWsConnectKind::Foreground,
             &normalized_qwp_ws,
-            self.auth_header.as_deref(),
+            self.auth_header.as_deref().map(String::as_str),
             events,
             None,
             root_abort,
@@ -1998,10 +1989,10 @@ impl SenderBuilder {
     ///
     /// The format of the string is the same as for [`SenderBuilder::from_conf`].
     pub fn from_env() -> Result<Self> {
-        let conf = std::env::var("QDB_CLIENT_CONF").map_err(|_| {
+        let conf = zeroize::Zeroizing::new(std::env::var("QDB_CLIENT_CONF").map_err(|_| {
             error::fmt!(ConfigError, "Environment variable QDB_CLIENT_CONF not set.")
-        })?;
-        Self::from_conf(conf)
+        })?);
+        Self::from_conf(conf.as_str())
     }
 
     /// Create a new `SenderBuilder` instance with the provided QuestDB
@@ -4267,13 +4258,14 @@ impl SenderBuilder {
     /// settings, build the TLS config and auth header, and clone the
     /// SF-vetted `QwpWsConfig`.
     #[cfg(feature = "sync-sender-qwp-ws")]
+    #[allow(clippy::type_complexity)]
     fn resolve_qwp_ws_ingredients(
         &self,
     ) -> Result<(
         bool,
         Option<tls::TlsSettings>,
         conf::QwpWsConfig,
-        Option<String>,
+        Option<zeroize::Zeroizing<String>>,
     )> {
         if self.init_buf_size.is_specified() && *self.init_buf_size > *self.max_buf_size {
             return Err(error::fmt!(
@@ -4677,10 +4669,14 @@ fn reject_qwp_ws_token_provider_auth_conflict(
 }
 
 #[cfg(feature = "sync-sender-qwp-ws")]
-fn qwp_ws_auth_header(auth: &Option<conf::AuthParams>) -> Result<Option<String>> {
+fn qwp_ws_auth_header(
+    auth: &Option<conf::AuthParams>,
+) -> Result<Option<zeroize::Zeroizing<String>>> {
     match auth {
-        Some(conf::AuthParams::Basic(b)) => Ok(Some(b.to_header_string())),
-        Some(conf::AuthParams::Token(t)) => Ok(Some(t.to_header_string()?)),
+        Some(conf::AuthParams::Basic(b)) => Ok(Some(zeroize::Zeroizing::new(b.to_header_string()))),
+        Some(conf::AuthParams::Token(t)) => {
+            Ok(Some(zeroize::Zeroizing::new(t.to_header_string()?)))
+        }
         #[cfg(feature = "_sender-tcp")]
         Some(conf::AuthParams::Ecdsa(_)) => Err(error::fmt!(
             AuthError,

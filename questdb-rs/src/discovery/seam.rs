@@ -26,7 +26,8 @@
 
 use crate::discovery::abort::LookupAbortHandle;
 use crate::discovery::types::{
-    Cursor, DiscoveryOutcome, DiscoverySnapshot, ObservedScopePins, ParsedQwpOrigin, TlsPeerName,
+    Cursor, DEFAULT_DISCOVERY_LOOKUP_TIMEOUT, DiscoveryOutcome, DiscoverySnapshot,
+    ObservedScopePins, ParsedQwpOrigin, TlsPeerName,
 };
 use crate::error::{Error, Result};
 use std::fmt::{Debug, Formatter};
@@ -207,6 +208,11 @@ pub(crate) trait DiscoveryClient: Send + Sync + 'static {
 
     /// Returns the currently observed immutable cluster pins for diagnostics and tests.
     fn pinned_scope(&self) -> ObservedScopePins;
+
+    /// Per-call lookup timeout ceiling enforced by this client.
+    fn lookup_timeout(&self) -> Duration {
+        DEFAULT_DISCOVERY_LOOKUP_TIMEOUT
+    }
 
     /// Marks the client closed and aborts in-flight work.
     fn close(&self);

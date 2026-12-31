@@ -24,8 +24,8 @@
 
 //! Strict RFC 6455 discovery WebSocket framing over TLS 1.3 and [`AbortableTcpStream`].
 
-// Wave 2 (`hub.rs`, `egress/reader.rs`) wires `CoordinatorDiscoveryClient` in non-test builds;
-// keep full `dead_code` checks active under `#[cfg(test)]`.
+// Partial Cargo feature subsets (such as sender-only builds without egress) leave some
+// transport helpers unused; keep full `dead_code` checks active under `#[cfg(test)]`.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::discovery::abort::LookupAbortHandle;

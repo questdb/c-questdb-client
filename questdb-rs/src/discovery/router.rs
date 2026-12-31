@@ -29,8 +29,8 @@
 //! permutation, expires penalties after 60 s, and validates open connections
 //! lazily before query execution without thrashing a sole non-ready server.
 
-// Wave 2B (`egress/reader.rs`) wires `TopologyEndpointRouter` in non-test builds;
-// keep full `dead_code` checks active under `#[cfg(test)]`.
+// Partial Cargo feature subsets (such as sender-only builds without egress) leave the
+// read router unused; keep full `dead_code` checks active under `#[cfg(test)]`.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::discovery::types::{

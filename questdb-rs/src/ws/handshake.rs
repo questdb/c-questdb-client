@@ -311,8 +311,8 @@ fn send_strict_request_and_parse_response<S: Read + Write>(
     let key = generate_client_key().map_err(|e| StrictHandshakeError::Protocol(e.0))?;
     let expected_accept = compute_accept(&key);
 
-    let mut request = Vec::with_capacity(512);
-    write_request_borrowed(&mut request, path, host_header, &key, extra_headers);
+    let request = build_upgrade_request(path, host_header, &key, extra_headers)
+        .map_err(StrictHandshakeError::Protocol)?;
 
     stream.write_all(&request)?;
     stream.flush()?;
@@ -502,11 +502,25 @@ pub(crate) fn upgrade_strict_managed_write<S: Read + Write>(
 ///
 /// On success, returns the validated [`Handshake`] including any
 /// pre-fetched bytes after `\r\n\r\n`.
+#[allow(dead_code)]
 pub(crate) fn upgrade<S: Read + Write>(
     stream: &mut S,
     host_header: &str,
     path: &str,
     extra_headers: &[(&'static str, String)],
+) -> std::result::Result<Handshake, HandshakeError> {
+    let borrowed: Vec<(&str, &str)> = extra_headers
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    upgrade_borrowed(stream, host_header, path, &borrowed)
+}
+
+pub(crate) fn upgrade_borrowed<S: Read + Write>(
+    stream: &mut S,
+    host_header: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
 ) -> std::result::Result<Handshake, HandshakeError> {
     // Generate 16 random bytes for Sec-WebSocket-Key. Reuses the
     // crypto provider that mask.rs seeds from — same entropy source,
@@ -514,8 +528,8 @@ pub(crate) fn upgrade<S: Read + Write>(
     let key = generate_client_key().map_err(|e| HandshakeError::Protocol(e.0))?;
     let expected_accept = compute_accept(&key);
 
-    let mut request = Vec::with_capacity(512);
-    write_request(&mut request, path, host_header, &key, extra_headers);
+    let request = build_upgrade_request(path, host_header, &key, extra_headers)
+        .map_err(HandshakeError::Protocol)?;
 
     // One write_all: the request fits in a single packet on every real
     // host (we cap the assembled bytes well under MTU * 16). A short
@@ -581,34 +595,72 @@ fn generate_client_key() -> Result<String, super::mask::EntropyUnavailable> {
     Ok(b64_encode(&bytes))
 }
 
-/// Construct the HTTP/1.1 GET request bytes. Header order matches the
-/// existing tungstenite emit order (and the Java reference client) to
-/// keep handshake captures interchangeable across implementations.
-fn write_request(
-    out: &mut Vec<u8>,
+fn mandatory_upgrade_headers<'a>(
+    host_header: &'a str,
+    sec_key: &'a str,
+) -> [(&'a str, &'a str); 5] {
+    [
+        ("Host", host_header),
+        ("Connection", "Upgrade"),
+        ("Upgrade", "websocket"),
+        ("Sec-WebSocket-Version", "13"),
+        ("Sec-WebSocket-Key", sec_key),
+    ]
+}
+
+fn encoded_header_len(name_len: usize, value_len: usize) -> Option<usize> {
+    name_len
+        .checked_add(b": ".len())?
+        .checked_add(value_len)?
+        .checked_add(b"\r\n".len())
+}
+
+/// Computes the exact serialized byte length of an HTTP/1.1 WebSocket upgrade
+/// request, returning `None` on arithmetic overflow.
+pub(crate) fn request_encoded_len(
     path: &str,
     host_header: &str,
     sec_key: &str,
-    extra_headers: &[(&'static str, String)],
-) {
-    out.extend_from_slice(b"GET ");
-    out.extend_from_slice(path.as_bytes());
-    out.extend_from_slice(b" HTTP/1.1\r\n");
+    extra_headers: &[(&str, &str)],
+) -> Option<usize> {
+    let mut len = b"GET "
+        .len()
+        .checked_add(path.len())?
+        .checked_add(b" HTTP/1.1\r\n".len())?;
 
-    push_header(out, "Host", host_header);
-    push_header(out, "Connection", "Upgrade");
-    push_header(out, "Upgrade", "websocket");
-    push_header(out, "Sec-WebSocket-Version", "13");
-    push_header(out, "Sec-WebSocket-Key", sec_key);
-
-    for (name, value) in extra_headers {
-        push_header(out, name, value);
+    for (name, value) in mandatory_upgrade_headers(host_header, sec_key) {
+        len = len.checked_add(encoded_header_len(name.len(), value.len())?)?;
     }
 
-    out.extend_from_slice(b"\r\n");
+    for &(name, value) in extra_headers {
+        len = len.checked_add(encoded_header_len(name.len(), value.len())?)?;
+    }
+
+    len.checked_add(b"\r\n".len())
 }
 
-#[cfg(feature = "_discovery")]
+/// Builds the serialized HTTP/1.1 WebSocket upgrade request into a single
+/// exact-capacity `Zeroizing<Vec<u8>>` so `Authorization` bytes are never
+/// copied into a freed buffer during `Vec` reallocation.
+pub(crate) fn build_upgrade_request(
+    path: &str,
+    host_header: &str,
+    sec_key: &str,
+    extra_headers: &[(&str, &str)],
+) -> std::result::Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    let exact_len = request_encoded_len(path, host_header, sec_key, extra_headers)
+        .ok_or_else(|| "handshake request length overflow".to_string())?;
+    let mut request = zeroize::Zeroizing::new(Vec::new());
+    request
+        .try_reserve_exact(exact_len)
+        .map_err(|e| format!("handshake request buffer allocation failed: {e}"))?;
+    write_request_borrowed(&mut request, path, host_header, sec_key, extra_headers);
+    Ok(request)
+}
+
+/// Construct the HTTP/1.1 GET request bytes. Header order matches the
+/// existing tungstenite emit order (and the Java reference client) to
+/// keep handshake captures interchangeable across implementations.
 fn write_request_borrowed(
     out: &mut Vec<u8>,
     path: &str,
@@ -620,11 +672,9 @@ fn write_request_borrowed(
     out.extend_from_slice(path.as_bytes());
     out.extend_from_slice(b" HTTP/1.1\r\n");
 
-    push_header(out, "Host", host_header);
-    push_header(out, "Connection", "Upgrade");
-    push_header(out, "Upgrade", "websocket");
-    push_header(out, "Sec-WebSocket-Version", "13");
-    push_header(out, "Sec-WebSocket-Key", sec_key);
+    for (name, value) in mandatory_upgrade_headers(host_header, sec_key) {
+        push_header(out, name, value);
+    }
 
     for &(name, value) in extra_headers {
         push_header(out, name, value);
@@ -1370,6 +1420,88 @@ Content-Length: 11\r\n\r\nhello world";
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn build_upgrade_request_preallocates_exact_length_without_reallocation() {
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let jwt_auth = format!("Bearer {}", "a".repeat(1200));
+        let binding = "b".repeat(700);
+        // Exact 512 / 513 B serialized requests for `/read/v1` + `reader.example:9000` (189 + N).
+        let boundary_512_auth = format!("Bearer {}", "c".repeat(323));
+        let boundary_513_auth = format!("Bearer {}", "c".repeat(324));
+        // Exact 1024 / 1025 B serialized requests for `/api/v4/write` + `primary.example:9000`
+        // + 700 B `X-QWP-Managed-Binding` (920 + N).
+        let boundary_1024_auth = format!("Bearer {}", "d".repeat(104));
+        let boundary_1025_auth = format!("Bearer {}", "d".repeat(105));
+
+        let cases = [
+            (
+                "/api/v4/write",
+                "primary.example:9000",
+                vec![
+                    ("X-QWP-Managed-Binding", binding.as_str()),
+                    ("Authorization", jwt_auth.as_str()),
+                ],
+                2120usize,
+            ),
+            (
+                "/read/v1",
+                "reader.example:9000",
+                vec![("Authorization", boundary_512_auth.as_str())],
+                512usize,
+            ),
+            (
+                "/read/v1",
+                "reader.example:9000",
+                vec![("Authorization", boundary_513_auth.as_str())],
+                513usize,
+            ),
+            (
+                "/api/v4/write",
+                "primary.example:9000",
+                vec![
+                    ("X-QWP-Managed-Binding", binding.as_str()),
+                    ("Authorization", boundary_1024_auth.as_str()),
+                ],
+                1024usize,
+            ),
+            (
+                "/api/v4/write",
+                "primary.example:9000",
+                vec![
+                    ("X-QWP-Managed-Binding", binding.as_str()),
+                    ("Authorization", boundary_1025_auth.as_str()),
+                ],
+                1025usize,
+            ),
+        ];
+
+        for (path, host, headers, expected_len) in cases {
+            let exact_len = request_encoded_len(path, host, key, &headers)
+                .expect("request length must not overflow");
+            assert_eq!(exact_len, expected_len);
+
+            // Verify write_request_borrowed performs zero reallocations on exact preallocation.
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(exact_len).unwrap();
+            let cap_before = buf.capacity();
+            let ptr_before = buf.as_ptr();
+            write_request_borrowed(&mut buf, path, host, key, &headers);
+            assert_eq!(buf.len(), expected_len);
+            assert_eq!(buf.capacity(), cap_before);
+            assert_eq!(buf.as_ptr(), ptr_before);
+
+            // Verify build_upgrade_request produces identical bytes with exact capacity.
+            let req = build_upgrade_request(path, host, key, &headers).unwrap();
+            assert_eq!(req.len(), expected_len);
+            assert_eq!(req.capacity(), expected_len);
+            assert_eq!(req.as_slice(), buf.as_slice());
+        }
+
+        // Verify overflow checks fail closed without wrapping or panicking.
+        assert_eq!(encoded_header_len(usize::MAX, 1), None);
+        assert_eq!(encoded_header_len(1, usize::MAX - 2), None);
     }
 
     #[cfg(feature = "_discovery")]

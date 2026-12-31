@@ -717,7 +717,7 @@ fn write_restricted_key_file(path: &std::path::Path, bytes: &[u8]) {
 }
 
 // ---------------------------------------------------------------------------
-// T018: Security & Protocol Loopback Tests
+// Security & Protocol Loopback Tests
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1731,7 +1731,7 @@ fn t018_unix_broken_pipe_sigpipe_protection() {
 }
 
 // ---------------------------------------------------------------------------
-// T025: Resilience Loopback Tests
+// Resilience Loopback Tests
 // ---------------------------------------------------------------------------
 
 #[test]

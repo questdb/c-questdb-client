@@ -1461,25 +1461,35 @@ impl ReaderConfig {
         mut self,
         provider: crate::token_provider::TokenProvider,
     ) -> Result<Self> {
-        if !matches!(self.auth, AuthMode::None) {
-            return Err(fmt!(
+        self.attach_token_provider_in_place(provider)?;
+        Ok(self)
+    }
+
+    fn attach_token_provider_in_place(
+        &mut self,
+        provider: crate::token_provider::TokenProvider,
+    ) -> Result<()> {
+        let attach_err = if !matches!(self.auth, AuthMode::None) {
+            Some(fmt!(
                 ConfigError,
                 "{}",
                 crate::token_provider::PROVIDER_CONFLICTS_WITH_STATIC_AUTH
-            ));
-        }
-        if self.token_provider.is_some() {
-            return Err(fmt!(
+            ))
+        } else if self.token_provider.is_some() {
+            Some(fmt!(
                 ConfigError,
                 "{}",
                 crate::token_provider::PROVIDER_ALREADY_ATTACHED
-            ));
-        }
-        if let Some(err) = provider.attach_error() {
+            ))
+        } else {
+            provider.attach_error()
+        };
+        if let Some(err) = attach_err {
+            self.zeroize_secrets();
             return Err(err);
         }
         self.token_provider = Some(provider);
-        Ok(self)
+        Ok(())
     }
 
     /// Re-run the cap and consistency checks that `from_conf` enforces.
@@ -3435,7 +3445,7 @@ mod tests {
         );
     }
 
-    // --- Coordinator discovery configuration tests (T032) ---
+    // --- Coordinator discovery configuration tests ---
 
     #[test]
     fn discovery_conf_valid_defaults_and_non_panicking_accessors() {
@@ -3727,5 +3737,140 @@ mod tests {
             cfg.discovery_config().unwrap().tls.identity.as_deref(),
             Some("")
         );
+    }
+
+    #[test]
+    fn token_provider_object_zeroizes_secrets_on_error_paths() {
+        use crate::token_provider::{ExpiringToken, RefreshingTokenProvider, TokenProvider};
+
+        let make_provider = || TokenProvider::new(|| Ok::<_, crate::Error>("fresh".to_string()));
+        let make_closed_provider = || {
+            let p = RefreshingTokenProvider::builder(|| {
+                Ok::<_, crate::Error>(ExpiringToken::new(
+                    "fresh".to_string(),
+                    std::time::SystemTime::now() + std::time::Duration::from_secs(60),
+                ))
+            })
+            .manual()
+            .build()
+            .expect("build manual refreshing provider");
+            p.close();
+            p
+        };
+
+        // 1. Static auth conflict scrubs auth, tls_roots_password, and discovery_identity.
+        let mut static_conflict_cfg = ReaderConfig::from_conf(
+            "wss::discovery=coord1:9093;\
+             tls_roots=/secret/qdb.jks;\
+             tls_roots_password=SUPER_KEYSTORE_PW;\
+             discovery_tls_roots=/secret/coord-ca.pem;\
+             discovery_tls_cert=/secret/client.crt;\
+             discovery_tls_key=/secret/client.key;\
+             discovery_identity=spiffe://secret.example/node-1;\
+             auth=Bearer STATIC_BEARER_SECRET;",
+        )
+        .expect("valid discovery config with static auth");
+        let err = static_conflict_cfg
+            .attach_token_provider_in_place(make_provider())
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+        assert!(
+            err.msg()
+                .contains(crate::token_provider::PROVIDER_CONFLICTS_WITH_STATIC_AUTH),
+            "{}",
+            err.msg()
+        );
+        match &static_conflict_cfg.auth {
+            AuthMode::Verbatim { value } => assert!(value.is_empty()),
+            other => panic!("expected scrubbed Verbatim auth, got {other:?}"),
+        }
+        assert_eq!(static_conflict_cfg.tls_roots_password.as_deref(), Some(""));
+        assert_eq!(
+            static_conflict_cfg
+                .discovery_config()
+                .unwrap()
+                .tls
+                .identity
+                .as_deref(),
+            Some("")
+        );
+
+        // 2. Duplicate provider scrubs tls_roots_password and discovery_identity.
+        let mut duplicate_cfg = ReaderConfig::from_conf(
+            "wss::discovery=coord1:9093;\
+             tls_roots=/secret/qdb.jks;\
+             tls_roots_password=SUPER_KEYSTORE_PW;\
+             discovery_tls_roots=/secret/coord-ca.pem;\
+             discovery_tls_cert=/secret/client.crt;\
+             discovery_tls_key=/secret/client.key;\
+             discovery_identity=spiffe://secret.example/node-2;",
+        )
+        .expect("valid discovery config");
+        duplicate_cfg
+            .attach_token_provider_in_place(make_provider())
+            .expect("first attach succeeds");
+        assert_eq!(
+            duplicate_cfg.tls_roots_password.as_deref(),
+            Some("SUPER_KEYSTORE_PW")
+        );
+        let err = duplicate_cfg
+            .attach_token_provider_in_place(make_provider())
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+        assert!(
+            err.msg()
+                .contains(crate::token_provider::PROVIDER_ALREADY_ATTACHED),
+            "{}",
+            err.msg()
+        );
+        assert_eq!(duplicate_cfg.tls_roots_password.as_deref(), Some(""));
+        assert_eq!(
+            duplicate_cfg
+                .discovery_config()
+                .unwrap()
+                .tls
+                .identity
+                .as_deref(),
+            Some("")
+        );
+
+        // 3. Closed token provider scrubs tls_roots_password and discovery_identity.
+        let mut closed_cfg = ReaderConfig::from_conf(
+            "wss::discovery=coord1:9093;\
+             tls_roots=/secret/qdb.jks;\
+             tls_roots_password=SUPER_KEYSTORE_PW;\
+             discovery_tls_roots=/secret/coord-ca.pem;\
+             discovery_tls_cert=/secret/client.crt;\
+             discovery_tls_key=/secret/client.key;\
+             discovery_identity=spiffe://secret.example/node-3;",
+        )
+        .expect("valid discovery config");
+        let closed_provider = make_closed_provider();
+        let err = closed_cfg
+            .attach_token_provider_in_place(TokenProvider::new(closed_provider))
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AuthError);
+        assert_eq!(closed_cfg.tls_roots_password.as_deref(), Some(""));
+        assert_eq!(
+            closed_cfg
+                .discovery_config()
+                .unwrap()
+                .tls
+                .identity
+                .as_deref(),
+            Some("")
+        );
+
+        // Public consuming `token_provider` delegates through the same path on errors.
+        let err = ReaderConfig::from_conf(
+            "wss::discovery=coord1:9093;\
+             tls_roots=/secret/qdb.jks;\
+             tls_roots_password=SUPER_KEYSTORE_PW;\
+             discovery_tls_roots=/secret/coord-ca.pem;",
+        )
+        .expect("valid discovery config")
+        .token_provider(make_closed_provider())
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AuthError);
     }
 }

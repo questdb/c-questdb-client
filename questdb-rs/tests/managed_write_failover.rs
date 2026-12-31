@@ -27,7 +27,7 @@
 //! - Write fencing, delayed watch attachment, election and crash recovery
 //! - Seam 2 `/api/v4/write` HTTP upgrade, SAN verification, TLS CA reload,
 //!   non-101 classification, `401`/`403` token refresh, and `0x02`-only pruning
-//! - Quorum-loss live-socket survival (`D-40`) and reconnect refusal (`D-36`),
+//! - Quorum-loss live-socket survival and fail-closed reconnect without cached fallback,
 //!   direct-column monotonic `request_timeout` and close capping, immediate
 //!   `0x0C` socket drop, orphan `.sfa` preservation and `close_flush_timeout`
 
@@ -1802,7 +1802,7 @@ fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut pred: F) -> bool {
 }
 
 // ===========================================================================
-// T007 (US1): Fencing, Delayed Watch, Election & Crash Recovery
+// Fencing, Delayed Watch, Election & Crash Recovery
 // ===========================================================================
 
 #[test]
@@ -1842,7 +1842,7 @@ fn t007_lookup_only_authorization_and_binding_refused_fail_fast() {
         );
     }
 
-    // Part B: Quorum loss (`unavailable`) fails closed with DiscoveryUnavailable and 0 QWP dials (D-36).
+    // Part B: Quorum loss (`unavailable`) fails closed with DiscoveryUnavailable and 0 QWP dials.
     {
         let coord =
             MockWriteCoordServer::start(1, CoordProjection::Active(PrimarySpec::new(1, p1.port())));
@@ -1860,7 +1860,7 @@ fn t007_lookup_only_authorization_and_binding_refused_fail_fast() {
         assert_eq!(
             p1.connection_count(),
             0,
-            "D-36: quorum loss must never dial a cached primary"
+            "quorum loss must never dial a cached primary"
         );
     }
 }
@@ -2089,7 +2089,7 @@ fn t007_post_101_commit_race_sends_zero_qwp_bytes() {
         assert_eq!(
             p1_post_101_bytes.load(Ordering::Acquire),
             0,
-            "D-35: superseded post-101 primary must receive 0 QWP bytes"
+            "superseded post-101 primary must receive 0 QWP bytes"
         );
         assert_eq!(p2.frames_received(), 1);
         verified_supersede = true;
@@ -2296,7 +2296,7 @@ fn t007_election_and_abrupt_primary_crash_recovery_within_clamped_budget() {
 }
 
 // ===========================================================================
-// T011 (US2): Upgrade, SAN, TLS, Non-101 Classification, Auth & Durable ACKs
+// Upgrade, SAN, TLS, Non-101 Classification, Auth & Durable ACKs
 // ===========================================================================
 
 #[test]
@@ -2866,7 +2866,7 @@ fn t011_durable_ack_0x02_only_pruning_and_local_durable_rejected() {
 }
 
 // ===========================================================================
-// T016 (US3): Quorum Loss (D-40 / D-36), 0x0C Drop, Direct Column & Orphans
+// Quorum Loss, 0x0C Drop, Direct Column & Orphans
 // ===========================================================================
 
 #[test]
@@ -2917,12 +2917,12 @@ fn t016_live_sf_socket_survives_quorum_loss_d40() {
     assert_eq!(
         p1.connection_count(),
         1,
-        "D-40: live SF socket must stay open during quorum loss without reconnecting"
+        "live SF socket must stay open during quorum loss without reconnecting"
     );
     assert_eq!(
         p1.disconnect_count(),
         0,
-        "D-40: live SF socket must not be dropped during quorum loss"
+        "live SF socket must not be dropped during quorum loss"
     );
     assert_eq!(
         sender
@@ -3032,7 +3032,7 @@ fn t016_quorum_loss_reconnect_refuses_cached_write_route_and_0x0c_drops_immediat
     assert_eq!(
         p1.connection_count(),
         1,
-        "D-36: quorum-loss reconnect must NEVER reuse cached P1 address"
+        "quorum-loss reconnect must never reuse cached P1 address"
     );
 
     // Restore quorum with P2 -> retained row replays and reaches 0x02 durable ACK.
@@ -3529,7 +3529,7 @@ fn t016_orphan_preservation_cancel_tls_reload_symlink_and_close_flush_timeout() 
 }
 
 // ===========================================================================
-// T017 (US4 / P1): Standalone Rust SenderBuilder Programmatic Scope Pins
+// Standalone Rust SenderBuilder Programmatic Scope Pins
 // ===========================================================================
 
 #[test]

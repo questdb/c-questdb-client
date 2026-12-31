@@ -418,17 +418,30 @@ impl QwpWsReconnectState {
         self.pace_first_attempt.take()
     }
 
-    fn record_retryable_error(&mut self, err: Error) -> Duration {
+    fn record_retryable_error(&mut self, err: Error) -> (Duration, bool) {
         let role_reject = is_qwp_ws_role_reject_error(&err);
-        self.last_error = err;
         let sleep_for =
             reconnect_sleep_duration(role_reject, self.policy.initial_backoff, self.backoff);
+        let budget_expired = self.policy.max_duration.is_zero()
+            || self
+                .deadline
+                .is_some_and(|dl| dl.saturating_duration_since(Instant::now()) <= sleep_for);
+        let prior = std::mem::replace(&mut self.last_error, Error::new(ErrorCode::SocketError, ""));
+        // Only carry a prior attempt's refusal forward within the same reconnect
+        // cycle; on Attempt 1, `self.last_error` holds the disconnect trigger or
+        // previous cycle's exhausted error.
+        let same_cycle_prior = (self.attempts > 1).then_some(prior);
+        self.last_error = super::qwp_ws::select_managed_write_retryable_error(
+            same_cycle_prior,
+            err,
+            budget_expired,
+        );
         self.backoff = if role_reject {
             self.policy.initial_backoff
         } else {
             double_duration(self.backoff).min(self.policy.max_backoff)
         };
-        sleep_for
+        (sleep_for, budget_expired)
     }
 }
 
@@ -2058,8 +2071,8 @@ impl<T: QwpWsCoreTransport> QwpWsSendCore<T> {
                     {
                         return Ok(QwpWsReconnectStep::Terminal(give_up));
                     }
-                    let sleep_for = reconnect.record_retryable_error(err);
-                    if reconnect.policy.max_duration.is_zero() {
+                    let (sleep_for, budget_expired) = reconnect.record_retryable_error(err);
+                    if budget_expired {
                         return Ok(QwpWsReconnectStep::BudgetExhausted(
                             reconnect.retry_budget_exhausted_error(),
                         ));
@@ -3544,7 +3557,7 @@ pub(crate) struct BlockingQwpWsTransport {
     tls_settings: Option<TlsSettings>,
     connect_kind: QwpWsConnectKind,
     qwp_ws: QwpWsConfig,
-    auth_header: Option<String>,
+    auth_header: Option<zeroize::Zeroizing<String>>,
     negotiated_version: u8,
     server_max_batch_size: Arc<AtomicUsize>,
     traffic_gate: Option<Arc<TrafficGate>>,
@@ -3571,7 +3584,7 @@ impl BlockingQwpWsTransport {
         tls_settings: Option<TlsSettings>,
         connect_kind: QwpWsConnectKind,
         qwp_ws: QwpWsConfig,
-        auth_header: Option<String>,
+        auth_header: Option<zeroize::Zeroizing<String>>,
         server_max_batch_size: Arc<AtomicUsize>,
         traffic_gate: Option<Arc<TrafficGate>>,
     ) -> crate::Result<Self> {
@@ -3589,7 +3602,7 @@ impl BlockingQwpWsTransport {
             tls_settings.clone(),
             connect_kind,
             &qwp_ws,
-            auth_header.as_deref(),
+            auth_header.as_deref().map(String::as_str),
             qwp_ws.conn_events.as_deref(),
             traffic_gate.as_deref(),
         )?;
@@ -3615,7 +3628,7 @@ impl BlockingQwpWsTransport {
         tls_settings: Option<TlsSettings>,
         connect_kind: QwpWsConnectKind,
         qwp_ws: QwpWsConfig,
-        auth_header: Option<String>,
+        auth_header: Option<zeroize::Zeroizing<String>>,
         server_max_batch_size: Arc<AtomicUsize>,
         traffic_gate: Option<Arc<TrafficGate>>,
         connected: QwpWsConnectRoundSuccess,
@@ -3656,7 +3669,7 @@ impl BlockingQwpWsTransport {
         managed: ManagedTransportContext,
         connect_kind: QwpWsConnectKind,
         qwp_ws: QwpWsConfig,
-        auth_header: Option<String>,
+        auth_header: Option<zeroize::Zeroizing<String>>,
         server_max_batch_size: Arc<AtomicUsize>,
         traffic_gate: Option<Arc<TrafficGate>>,
         connected: ManagedWriteConnectSuccess,
@@ -3732,7 +3745,7 @@ impl BlockingQwpWsTransport {
                 &mut managed.addr_offset,
                 self.connect_kind.for_reconnect(),
                 &self.qwp_ws,
-                self.auth_header.as_deref(),
+                self.auth_header.as_deref().map(String::as_str),
                 self.qwp_ws.conn_events.as_deref(),
                 self.traffic_gate.as_deref(),
                 &managed.root_abort,
@@ -3771,7 +3784,7 @@ impl BlockingQwpWsTransport {
             // fallback instead of the OS-default dial.
             self.connect_kind.for_reconnect(),
             &self.qwp_ws,
-            self.auth_header.as_deref(),
+            self.auth_header.as_deref().map(String::as_str),
             self.qwp_ws.conn_events.as_deref(),
             self.traffic_gate.as_deref(),
         )
@@ -12015,7 +12028,7 @@ mod tests {
             Duration::from_millis(1_000)
         );
 
-        // D-40: Coordinator quorum loss on watch must NOT drop the established live socket.
+        // Coordinator quorum loss on watch must not drop the established live socket.
         let watch_listener = ManagedFencerWatchListener::new(fencer);
         watch_listener.on_notification(WatchNotification::ConnectivityChanged {
             connected: false,
@@ -12033,7 +12046,7 @@ mod tests {
         assert_eq!(server_tcp.read(&mut buf).unwrap(), 0);
         transport.disconnect();
 
-        // Reconnect during quorum loss fails closed with DiscoveryUnavailable (D-36, zero cache)
+        // Reconnect during quorum loss fails closed with DiscoveryUnavailable (no cached fallback)
         // and clears attempt_abort_slot before returning.
         let err = transport
             .restart_connection_bounded(
@@ -12090,5 +12103,204 @@ mod tests {
             }),
             "expected pre-dial EndpointAttemptFailed with empty host/port and DiscoveryUnavailable, got {seen:?}"
         );
+    }
+
+    #[test]
+    fn reconnect_state_preserves_same_cycle_refusal_without_carrying_across_cycles() {
+        use crate::error::ManagedHandshakeRefusal;
+
+        let make_retriable_refusal = || {
+            Error::new(
+                ErrorCode::ManagedHandshakeRefused,
+                "503 authority_unavailable",
+            )
+            .with_managed_handshake_refusal(ManagedHandshakeRefusal::new(
+                true,
+                Some(503),
+                Some("authority_unavailable".into()),
+                None,
+            ))
+        };
+
+        // (a) Within the same reconnect cycle, Attempt 1 ManagedHandshakeRefused is
+        // preserved when Attempt 2 expires with trailing DiscoveryUnavailable or
+        // ConnectTimeout.
+        for trailing_err in [
+            Error::new(ErrorCode::DiscoveryUnavailable, "quorum unavailable"),
+            Error::new(ErrorCode::ConnectTimeout, "dial timed out"),
+        ] {
+            let policy = ReconnectPolicy::bounded(
+                Duration::from_secs(5),
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+            );
+            let mut state = QwpWsReconnectState::new(
+                policy,
+                "managed write reconnect",
+                ReconnectReason::Disconnect,
+                Error::new(ErrorCode::SocketError, "initial disconnect"),
+            );
+
+            state.attempts += 1;
+            let (_, expired1) = state.record_retryable_error(make_retriable_refusal());
+            assert!(!expired1, "attempt 1 must still have budget remaining");
+            assert_eq!(
+                state.last_error().code(),
+                ErrorCode::ManagedHandshakeRefused
+            );
+
+            // Force deadline expiry deterministically before Attempt 2.
+            state.deadline = Some(Instant::now());
+            state.attempts += 1;
+            let (_, expired2) = state.record_retryable_error(trailing_err);
+            assert!(expired2, "attempt 2 must observe budget expiry");
+            assert_eq!(
+                state.last_error().code(),
+                ErrorCode::ManagedHandshakeRefused
+            );
+            assert_eq!(
+                state
+                    .last_error()
+                    .managed_handshake_refusal()
+                    .and_then(|r| r.error_code()),
+                Some("authority_unavailable")
+            );
+        }
+
+        // (b1) Across consecutive reconnect cycles under max_duration = 0, Cycle 2+
+        // replaces Cycle 1's ManagedHandshakeRefused with the real ongoing error and
+        // never re-wraps the budget-exhausted message.
+        {
+            let policy = ReconnectPolicy::bounded(
+                Duration::ZERO,
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+            );
+            let mut state = QwpWsReconnectState::new(
+                policy,
+                "managed write reconnect",
+                ReconnectReason::Disconnect,
+                Error::new(ErrorCode::SocketError, "initial disconnect"),
+            );
+
+            state.attempts += 1;
+            let (_, expired) = state.record_retryable_error(make_retriable_refusal());
+            assert!(expired);
+            let mut exhausted = state.retry_budget_exhausted_error();
+            assert_eq!(exhausted.code(), ErrorCode::ManagedHandshakeRefused);
+            assert_eq!(
+                exhausted
+                    .msg()
+                    .matches("reconnect retry budget exhausted")
+                    .count(),
+                1
+            );
+
+            let mut baseline_len = None;
+            for cycle in 2..=8 {
+                let ongoing = if cycle % 2 == 0 {
+                    Error::new(ErrorCode::DiscoveryUnavailable, "quorum lost")
+                } else {
+                    Error::new(ErrorCode::ConnectTimeout, "connect timed out")
+                };
+                let expected_code = ongoing.code();
+
+                state = state.next_after_retryable_terminal(exhausted);
+                state.attempts += 1;
+                let (_, expired) = state.record_retryable_error(ongoing);
+                assert!(expired);
+                assert_eq!(state.last_error().code(), expected_code);
+                assert!(state.last_error().managed_handshake_refusal().is_none());
+
+                exhausted = state.retry_budget_exhausted_error();
+                assert_eq!(exhausted.code(), expected_code);
+                assert!(exhausted.managed_handshake_refusal().is_none());
+                assert_eq!(
+                    exhausted
+                        .msg()
+                        .matches("reconnect retry budget exhausted")
+                        .count(),
+                    1,
+                    "cycle {cycle} must not re-wrap previous cycle's exhausted error: {}",
+                    exhausted.msg()
+                );
+                let len = exhausted.msg().len();
+                if let Some(base) = baseline_len {
+                    assert!(
+                        len <= base + 16,
+                        "cycle {cycle} error length grew unexpectedly: {len} vs baseline {base}"
+                    );
+                } else {
+                    baseline_len = Some(len);
+                }
+            }
+        }
+
+        // (b2) Across consecutive reconnect cycles under finite max_duration where
+        // Attempt 1 leaves rem <= sleep_for, Cycle 2+ replaces Cycle 1's refusal and
+        // keeps msg() O(1) without re-wrapping.
+        {
+            let policy = ReconnectPolicy::bounded(
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+            );
+            let mut state = QwpWsReconnectState::new(
+                policy,
+                "managed write reconnect",
+                ReconnectReason::Disconnect,
+                Error::new(ErrorCode::SocketError, "initial disconnect"),
+            );
+
+            state.attempts += 1;
+            let (_, expired) = state.record_retryable_error(make_retriable_refusal());
+            assert!(expired);
+            let mut exhausted = state.retry_budget_exhausted_error();
+            assert_eq!(exhausted.code(), ErrorCode::ManagedHandshakeRefused);
+
+            let mut baseline_len = None;
+            for cycle in 2..=6 {
+                let ongoing = if cycle % 2 == 0 {
+                    Error::new(ErrorCode::DiscoveryUnavailable, "quorum lost")
+                } else {
+                    Error::new(ErrorCode::ConnectTimeout, "connect timed out")
+                };
+                let expected_code = ongoing.code();
+
+                state = QwpWsReconnectState::new(
+                    policy,
+                    "managed write reconnect",
+                    ReconnectReason::Disconnect,
+                    exhausted,
+                );
+                state.attempts += 1;
+                let (_, expired) = state.record_retryable_error(ongoing);
+                assert!(expired);
+                assert_eq!(state.last_error().code(), expected_code);
+                assert!(state.last_error().managed_handshake_refusal().is_none());
+
+                exhausted = state.retry_budget_exhausted_error();
+                assert_eq!(exhausted.code(), expected_code);
+                assert!(exhausted.managed_handshake_refusal().is_none());
+                assert_eq!(
+                    exhausted
+                        .msg()
+                        .matches("reconnect retry budget exhausted")
+                        .count(),
+                    1,
+                    "finite-budget cycle {cycle} must not re-wrap previous cycle's error: {}",
+                    exhausted.msg()
+                );
+                let len = exhausted.msg().len();
+                if let Some(base) = baseline_len {
+                    assert!(
+                        len <= base + 16,
+                        "finite-budget cycle {cycle} error length grew: {len} vs baseline {base}"
+                    );
+                } else {
+                    baseline_len = Some(len);
+                }
+            }
+        }
     }
 }

@@ -29,8 +29,8 @@
 //! single-flight read refresh (`refresh_for_read()`), quorum-confirmed staleness
 //! tracking, permanent Raft history-fork latching, and bounded teardown (`close()`).
 
-// Wave 2 (`egress/reader.rs`, `db.rs`) wires `SharedDiscoveryHub` in non-test builds;
-// keep full `dead_code` checks active under `#[cfg(test)]`.
+// Partial Cargo feature subsets (such as sender-only builds without egress) leave some
+// hub helpers unused; keep full `dead_code` checks active under `#[cfg(test)]`.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::discovery::abort::{AbortWaitOutcome, LookupAbortHandle, WakeRegistration};
@@ -50,6 +50,8 @@ const MAX_HUB_CLOSE_JOIN_TIMEOUT: Duration = Duration::from_millis(1_000);
 const HUB_DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
 const FORK_WATCH_STOP_TIMEOUT: Duration = Duration::from_millis(250);
 const FALLBACK_FAR_FUTURE_SECS: u64 = 86_400 * 365;
+/// Matches the minimum multi-voter discovery lookup retry backoff (`LOOKUP_BACKOFF_MIN_MS`).
+const MIN_DISCOVERY_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -88,13 +90,24 @@ fn link_abort_handles(
     (child, reg)
 }
 
+struct ReadRefreshFlightOutcome {
+    outcome: DiscoveryOutcome,
+    /// Executed lookup budget when the leader ran with a budget shorter than
+    /// `client.lookup_timeout()` and returned `DiscoveryOutcome::Unavailable`.
+    /// Followers whose remaining budget is at least twice this duration elect
+    /// a new leader instead of inheriting the truncated failure; staggered
+    /// equal-or-shorter-budget followers coalesce and reuse `outcome` directly.
+    short_budget_leader_budget: Option<Duration>,
+}
+
 struct ReadRefreshFlight {
     id: u64,
     waiters: usize,
     /// `OnceLock` holds the completed outcome for this specific flight id so a later flight
     /// can never overwrite an earlier flight's result before sleeping followers wake up.
-    /// Inner `None` means the leader was individually cancelled; followers retry on remaining budget.
-    outcome: Arc<OnceLock<Option<DiscoveryOutcome>>>,
+    /// Inner `None` means the leader was individually cancelled, unwound, or exited before
+    /// issuing a lookup; followers retry on their remaining budget.
+    outcome: Arc<OnceLock<Option<ReadRefreshFlightOutcome>>>,
 }
 
 struct SubscriberEntry {
@@ -295,6 +308,7 @@ impl SharedDiscoveryHub {
         // Link to `active_abort` (child of `hub_abort`) so both `close()` and `latch_fork()`
         // wake parked followers promptly without tripping caller's `abort`.
         let (waiter_abort, _waiter_reg) = link_abort_handles(&self.active_abort, abort);
+        let mut waited_as_follower = false;
 
         loop {
             let leader_or_follow = {
@@ -347,11 +361,27 @@ impl SharedDiscoveryHub {
                             detail: "discovery read refresh timed out".to_string(),
                         };
                     }
+                    let lookup_timeout = self.client.lookup_timeout();
+                    let short_budget =
+                        rem < lookup_timeout && (waited_as_follower || timeout < lookup_timeout);
                     let outcome = self.lookup_fresh_direct(rem, abort);
                     let shared = match &outcome {
                         // Do not propagate one leader's individual cancellation to un-aborted followers.
                         DiscoveryOutcome::Cancelled(_) if !self.hub_abort.is_aborted() => None,
-                        other => Some(other.clone()),
+                        // Tag short-budget Unavailable outcomes with the leader's executed budget
+                        // so followers with meaningfully larger remaining budgets retry instead of
+                        // inheriting an early break, while staggered equal-budget followers
+                        // coalesce.
+                        DiscoveryOutcome::Unavailable { .. } if short_budget => {
+                            Some(ReadRefreshFlightOutcome {
+                                outcome: outcome.clone(),
+                                short_budget_leader_budget: Some(rem),
+                            })
+                        }
+                        other => Some(ReadRefreshFlightOutcome {
+                            outcome: other.clone(),
+                            short_budget_leader_budget: None,
+                        }),
                     };
                     guard.finish(shared);
                     return outcome;
@@ -403,8 +433,39 @@ impl SharedDiscoveryHub {
                     drop(state);
 
                     if let Some(shared) = slot.get() {
-                        if let Some(outcome) = shared {
-                            return outcome.clone();
+                        if let Some(flight_outcome) = shared {
+                            let should_elect_new_leader = match (
+                                flight_outcome.short_budget_leader_budget,
+                                &flight_outcome.outcome,
+                            ) {
+                                (
+                                    Some(leader_budget),
+                                    DiscoveryOutcome::Unavailable {
+                                        reason: ReasonCode::RequestTimeout,
+                                        quorum_unavailable: false,
+                                        ..
+                                    },
+                                ) => {
+                                    let rem = deadline.saturating_duration_since(Instant::now());
+                                    rem > Duration::ZERO && rem >= leader_budget.saturating_mul(2)
+                                }
+                                (Some(leader_budget), DiscoveryOutcome::Unavailable { .. }) => {
+                                    let rem = deadline.saturating_duration_since(Instant::now());
+                                    rem >= MIN_DISCOVERY_RETRY_BACKOFF
+                                        && rem >= leader_budget.saturating_mul(2)
+                                }
+                                _ => false,
+                            };
+                            if !should_elect_new_leader {
+                                return flight_outcome.outcome.clone();
+                            }
+                            if abort.is_aborted() {
+                                return DiscoveryOutcome::Cancelled(cancelled_err(
+                                    "discovery read refresh cancelled",
+                                ));
+                            }
+                            waited_as_follower = true;
+                            continue;
                         }
                         if abort.is_aborted() {
                             return DiscoveryOutcome::Cancelled(cancelled_err(
@@ -418,7 +479,9 @@ impl SharedDiscoveryHub {
                                 detail: "discovery read refresh timed out".to_string(),
                             };
                         }
-                        // Leader was individually cancelled; loop to claim leadership with remaining budget.
+                        // Leader exited without a shareable result (individual cancellation or
+                        // unwind); loop to claim leadership on remaining budget.
+                        waited_as_follower = true;
                         continue;
                     }
 
@@ -435,7 +498,10 @@ impl SharedDiscoveryHub {
                                 detail: "discovery read refresh timed out".to_string(),
                             };
                         }
-                        AbortWaitOutcome::Ready => continue,
+                        AbortWaitOutcome::Ready => {
+                            waited_as_follower = true;
+                            continue;
+                        }
                     }
                 }
             }
@@ -805,7 +871,7 @@ fn apply_snapshot_update(
 struct RefreshLeaderGuard<'a> {
     hub: &'a SharedDiscoveryHub,
     id: u64,
-    slot: Arc<OnceLock<Option<DiscoveryOutcome>>>,
+    slot: Arc<OnceLock<Option<ReadRefreshFlightOutcome>>>,
     finished: bool,
 }
 
@@ -813,7 +879,7 @@ impl<'a> RefreshLeaderGuard<'a> {
     fn new(
         hub: &'a SharedDiscoveryHub,
         id: u64,
-        slot: Arc<OnceLock<Option<DiscoveryOutcome>>>,
+        slot: Arc<OnceLock<Option<ReadRefreshFlightOutcome>>>,
     ) -> Self {
         Self {
             hub,
@@ -823,7 +889,7 @@ impl<'a> RefreshLeaderGuard<'a> {
         }
     }
 
-    fn finish(&mut self, shared: Option<DiscoveryOutcome>) {
+    fn finish(&mut self, shared: Option<ReadRefreshFlightOutcome>) {
         if self.finished {
             return;
         }
@@ -866,6 +932,10 @@ struct SharedHubClient {
 impl DiscoveryClient for SharedHubClient {
     fn lookup_fresh(&self, timeout: Duration, abort: &LookupAbortHandle) -> DiscoveryOutcome {
         self.hub.lookup_fresh_direct(timeout, abort)
+    }
+
+    fn lookup_timeout(&self) -> Duration {
+        self.hub.client.lookup_timeout()
     }
 
     fn watch(
@@ -2644,5 +2714,691 @@ mod tests {
         client.emit(WatchNotification::Snapshot(snap2));
         assert!(sub.take_events().is_empty());
         assert!(lock_unpoisoned(&hub.state).subscribers.is_empty());
+    }
+
+    #[test]
+    fn refresh_for_read_short_budget_leader_timeout_does_not_poison_followers() {
+        fn run_case(warm_stale_snapshot: bool) {
+            let client = MockDiscoveryClient::new();
+            let stale_snap = make_snapshot(1, vec![make_server(NODE_1, 9009, "az-1", true)]);
+            let fresh_snap = make_snapshot(2, vec![make_server(NODE_2, 9010, "az-2", true)]);
+            let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release_leader = Arc::new((Mutex::new(false), Condvar::new()));
+
+            let entered_hook = Arc::clone(&leader_entered);
+            let release_hook = Arc::clone(&release_leader);
+            let fresh_hook = Arc::clone(&fresh_snap);
+            client.set_lookup_hook(move |call_num, timeout, _| {
+                if call_num == 1 {
+                    assert!(
+                        timeout < Duration::from_secs(5),
+                        "expected short-budget leader timeout, got {timeout:?}"
+                    );
+                    {
+                        let (lock, cv) = &*entered_hook;
+                        *lock.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (lock, cv) = &*release_hook;
+                    let mut released = lock.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !*released {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        assert!(!rem.is_zero(), "timed out waiting for release_leader");
+                        let (guard, _) = cv.wait_timeout(released, rem).unwrap();
+                        released = guard;
+                    }
+                    DiscoveryOutcome::Unavailable {
+                        reason: ReasonCode::RequestTimeout,
+                        quorum_unavailable: false,
+                        detail: "short leader budget expired".to_string(),
+                    }
+                } else {
+                    DiscoveryOutcome::Ok(Arc::clone(&fresh_hook))
+                }
+            });
+
+            let hub = SharedDiscoveryHub::new(
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                test_data_plane_roots(),
+                Duration::from_secs(30),
+            )
+            .unwrap();
+
+            if warm_stale_snapshot {
+                client.emit(WatchNotification::ConnectivityChanged {
+                    connected: true,
+                    resnapshotting: false,
+                });
+                client.emit(WatchNotification::Snapshot(Arc::clone(&stale_snap)));
+                let old_confirmed = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+                lock_unpoisoned(&hub.state).last_quorum_confirmed_at = Some(old_confirmed);
+                assert!(hub.is_stale(Instant::now()));
+            }
+
+            let l_hub = Arc::clone(&hub);
+            let leader = thread::spawn(move || {
+                l_hub.refresh_for_read(Duration::from_millis(250), &LookupAbortHandle::new())
+            });
+
+            {
+                let (lock, cv) = &*leader_entered;
+                let mut entered = lock.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !*entered {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    assert!(
+                        !rem.is_zero(),
+                        "timed out waiting for leader to enter lookup"
+                    );
+                    let (guard, _) = cv.wait_timeout(entered, rem).unwrap();
+                    entered = guard;
+                }
+            }
+
+            let f_hub = Arc::clone(&hub);
+            let follower = thread::spawn(move || {
+                f_hub.refresh_for_read(Duration::from_secs(5), &LookupAbortHandle::new())
+            });
+            wait_for_parked_refresh_followers(&hub, 1, Duration::from_secs(2));
+
+            {
+                let (lock, cv) = &*release_leader;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+
+            let leader_out = leader.join().unwrap();
+            assert!(matches!(
+                leader_out,
+                DiscoveryOutcome::Unavailable {
+                    reason: ReasonCode::RequestTimeout,
+                    quorum_unavailable: false,
+                    ..
+                }
+            ));
+
+            let follower_out = follower.join().unwrap();
+            assert!(matches!(
+                follower_out,
+                DiscoveryOutcome::Ok(s) if Arc::ptr_eq(&s, &fresh_snap)
+            ));
+            assert_eq!(client.lookup_calls.load(Ordering::SeqCst), 2);
+            assert!(Arc::ptr_eq(
+                hub.latest_snapshot().unwrap().as_ref().unwrap(),
+                &fresh_snap
+            ));
+        }
+
+        // Cold hub (no prior snapshot) and warm/stale-snapshot hub both recover via follower takeover.
+        run_case(false);
+        run_case(true);
+
+        // Full-budget leader RequestTimeout still coalesces with followers (lookup_calls == 1).
+        {
+            let client = MockDiscoveryClient::new();
+            let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release_leader = Arc::new((Mutex::new(false), Condvar::new()));
+            let entered_hook = Arc::clone(&leader_entered);
+            let release_hook = Arc::clone(&release_leader);
+            client.set_lookup_hook(move |_, _, _| {
+                {
+                    let (lock, cv) = &*entered_hook;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (lock, cv) = &*release_hook;
+                let mut released = lock.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !*released {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    assert!(!rem.is_zero(), "timed out waiting for release_leader");
+                    let (guard, _) = cv.wait_timeout(released, rem).unwrap();
+                    released = guard;
+                }
+                DiscoveryOutcome::Unavailable {
+                    reason: ReasonCode::RequestTimeout,
+                    quorum_unavailable: false,
+                    detail: "full lookup timeout expired".to_string(),
+                }
+            });
+
+            let hub = SharedDiscoveryHub::new(
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                test_data_plane_roots(),
+                Duration::from_secs(30),
+            )
+            .unwrap();
+
+            let l_hub = Arc::clone(&hub);
+            let leader = thread::spawn(move || {
+                l_hub.refresh_for_read(Duration::from_secs(5), &LookupAbortHandle::new())
+            });
+            {
+                let (lock, cv) = &*leader_entered;
+                let mut entered = lock.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !*entered {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    assert!(!rem.is_zero(), "timed out waiting for leader");
+                    let (guard, _) = cv.wait_timeout(entered, rem).unwrap();
+                    entered = guard;
+                }
+            }
+            let f_hub = Arc::clone(&hub);
+            let follower = thread::spawn(move || {
+                f_hub.refresh_for_read(Duration::from_secs(5), &LookupAbortHandle::new())
+            });
+            wait_for_parked_refresh_followers(&hub, 1, Duration::from_secs(2));
+            {
+                let (lock, cv) = &*release_leader;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+
+            assert!(matches!(
+                leader.join().unwrap(),
+                DiscoveryOutcome::Unavailable {
+                    reason: ReasonCode::RequestTimeout,
+                    quorum_unavailable: false,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                follower.join().unwrap(),
+                DiscoveryOutcome::Unavailable {
+                    reason: ReasonCode::RequestTimeout,
+                    quorum_unavailable: false,
+                    ..
+                }
+            ));
+            assert_eq!(client.lookup_calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn refresh_for_read_short_budget_early_break_unavailable_does_not_poison_longer_follower() {
+        for (reason, quorum_unavailable) in [
+            (ReasonCode::BootPending, false),
+            (ReasonCode::AuthorityUnavailable, false),
+            (ReasonCode::AuthorityUnavailable, true),
+            (ReasonCode::CapacityExhausted, false),
+        ] {
+            let client = MockDiscoveryClient::new();
+            let fresh_snap = make_snapshot(7, vec![make_server(NODE_2, 9010, "az-2", true)]);
+            let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release_leader = Arc::new((Mutex::new(false), Condvar::new()));
+
+            let entered_hook = Arc::clone(&leader_entered);
+            let release_hook = Arc::clone(&release_leader);
+            let fresh_hook = Arc::clone(&fresh_snap);
+            client.set_lookup_hook(move |call_num, timeout, _| {
+                if call_num == 1 {
+                    assert!(
+                        timeout <= Duration::from_millis(25),
+                        "expected 25 ms leader budget, got {timeout:?}"
+                    );
+                    {
+                        let (lock, cv) = &*entered_hook;
+                        *lock.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (lock, cv) = &*release_hook;
+                    let mut released = lock.lock().unwrap();
+                    let wait_deadline = Instant::now() + Duration::from_secs(5);
+                    while !*released {
+                        let rem = wait_deadline.saturating_duration_since(Instant::now());
+                        assert!(!rem.is_zero(), "timed out waiting for release_leader");
+                        let (guard, _) = cv.wait_timeout(released, rem).unwrap();
+                        released = guard;
+                    }
+                    DiscoveryOutcome::Unavailable {
+                        reason,
+                        quorum_unavailable,
+                        detail: format!("early break on {reason:?}"),
+                    }
+                } else {
+                    DiscoveryOutcome::Ok(Arc::clone(&fresh_hook))
+                }
+            });
+
+            let hub = SharedDiscoveryHub::new(
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                test_data_plane_roots(),
+                Duration::from_secs(30),
+            )
+            .unwrap();
+
+            let l_hub = Arc::clone(&hub);
+            let leader = thread::spawn(move || {
+                l_hub.refresh_for_read(Duration::from_millis(25), &LookupAbortHandle::new())
+            });
+
+            {
+                let (lock, cv) = &*leader_entered;
+                let mut entered = lock.lock().unwrap();
+                let wait_deadline = Instant::now() + Duration::from_secs(5);
+                while !*entered {
+                    let rem = wait_deadline.saturating_duration_since(Instant::now());
+                    assert!(!rem.is_zero(), "timed out waiting for leader to enter");
+                    let (guard, _) = cv.wait_timeout(entered, rem).unwrap();
+                    entered = guard;
+                }
+            }
+
+            let f_hub = Arc::clone(&hub);
+            let follower = thread::spawn(move || {
+                f_hub.refresh_for_read(Duration::from_secs(5), &LookupAbortHandle::new())
+            });
+            wait_for_parked_refresh_followers(&hub, 1, Duration::from_secs(2));
+
+            {
+                let (lock, cv) = &*release_leader;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+
+            let leader_out = leader.join().unwrap();
+            assert!(matches!(
+                leader_out,
+                DiscoveryOutcome::Unavailable {
+                    reason: r,
+                    quorum_unavailable: q,
+                    ..
+                } if r == reason && q == quorum_unavailable
+            ));
+
+            let follower_out = follower.join().unwrap();
+            assert!(
+                matches!(follower_out, DiscoveryOutcome::Ok(s) if Arc::ptr_eq(&s, &fresh_snap)),
+                "follower must elect a new leader and recover for ({reason:?}, quorum_unavailable={quorum_unavailable})"
+            );
+            assert_eq!(client.lookup_calls.load(Ordering::SeqCst), 2);
+            assert!(Arc::ptr_eq(
+                hub.latest_snapshot().unwrap().as_ref().unwrap(),
+                &fresh_snap
+            ));
+        }
+    }
+
+    #[test]
+    fn refresh_for_read_equal_deadline_short_budget_cohort_coalesces_unavailable() {
+        let client = MockDiscoveryClient::new();
+        let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_leader = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let entered_hook = Arc::clone(&leader_entered);
+        let release_hook = Arc::clone(&release_leader);
+        client.set_lookup_hook(move |_call_num, timeout, _| {
+            assert!(
+                timeout < Duration::from_secs(5),
+                "expected 3 s cohort budget (< 5 s lookup_timeout), got {timeout:?}"
+            );
+            {
+                let (lock, cv) = &*entered_hook;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let (lock, cv) = &*release_hook;
+            let mut released = lock.lock().unwrap();
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while !*released {
+                let rem = wait_deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for release_leader");
+                let (guard, _) = cv.wait_timeout(released, rem).unwrap();
+                released = guard;
+            }
+            DiscoveryOutcome::Unavailable {
+                reason: ReasonCode::BootPending,
+                quorum_unavailable: false,
+                detail: "coordinator still booting".to_string(),
+            }
+        });
+
+        let hub = SharedDiscoveryHub::new(
+            Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+            test_data_plane_roots(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+
+        // Share a single target deadline 3 s out (< 5 s lookup_timeout) so both
+        // threads form an equal-deadline short-budget cohort regardless of spawn jitter.
+        let cohort_deadline = Instant::now() + Duration::from_secs(3);
+
+        let l_hub = Arc::clone(&hub);
+        let leader = thread::spawn(move || {
+            let budget = cohort_deadline.saturating_duration_since(Instant::now());
+            l_hub.refresh_for_read(budget, &LookupAbortHandle::new())
+        });
+
+        {
+            let (lock, cv) = &*leader_entered;
+            let mut entered = lock.lock().unwrap();
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while !*entered {
+                let rem = wait_deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for leader to enter");
+                let (guard, _) = cv.wait_timeout(entered, rem).unwrap();
+                entered = guard;
+            }
+        }
+
+        let f_hub = Arc::clone(&hub);
+        let follower = thread::spawn(move || {
+            let budget = cohort_deadline.saturating_duration_since(Instant::now());
+            f_hub.refresh_for_read(budget, &LookupAbortHandle::new())
+        });
+        wait_for_parked_refresh_followers(&hub, 1, Duration::from_secs(2));
+
+        {
+            let (lock, cv) = &*release_leader;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+
+        assert!(matches!(
+            leader.join().unwrap(),
+            DiscoveryOutcome::Unavailable {
+                reason: ReasonCode::BootPending,
+                quorum_unavailable: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            follower.join().unwrap(),
+            DiscoveryOutcome::Unavailable {
+                reason: ReasonCode::BootPending,
+                quorum_unavailable: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            client.lookup_calls.load(Ordering::SeqCst),
+            1,
+            "equal-deadline short-budget cohort must coalesce on BootPending"
+        );
+    }
+
+    #[test]
+    fn refresh_for_read_staggered_short_budget_readers_coalesce_unavailable() {
+        for (reason, quorum_unavailable) in [
+            (ReasonCode::AuthorityUnavailable, false),
+            (ReasonCode::AuthorityUnavailable, true),
+            (ReasonCode::BootPending, false),
+            (ReasonCode::CapacityExhausted, false),
+        ] {
+            let client = MockDiscoveryClient::new();
+            let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release_leader = Arc::new((Mutex::new(false), Condvar::new()));
+
+            let entered_hook = Arc::clone(&leader_entered);
+            let release_hook = Arc::clone(&release_leader);
+            client.set_lookup_hook(move |_call_num, timeout, _| {
+                assert!(
+                    timeout < Duration::from_secs(5),
+                    "expected 3 s leader budget (< 5 s lookup_timeout), got {timeout:?}"
+                );
+                {
+                    let (lock, cv) = &*entered_hook;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (lock, cv) = &*release_hook;
+                let mut released = lock.lock().unwrap();
+                let wait_deadline = Instant::now() + Duration::from_secs(5);
+                while !*released {
+                    let rem = wait_deadline.saturating_duration_since(Instant::now());
+                    assert!(!rem.is_zero(), "timed out waiting for release_leader");
+                    let (guard, _) = cv.wait_timeout(released, rem).unwrap();
+                    released = guard;
+                }
+                DiscoveryOutcome::Unavailable {
+                    reason,
+                    quorum_unavailable,
+                    detail: format!("staggered outage on {reason:?}"),
+                }
+            });
+
+            let hub = SharedDiscoveryHub::new(
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                test_data_plane_roots(),
+                Duration::from_secs(30),
+            )
+            .unwrap();
+
+            let l_hub = Arc::clone(&hub);
+            let leader = thread::spawn(move || {
+                l_hub.refresh_for_read(Duration::from_secs(3), &LookupAbortHandle::new())
+            });
+
+            {
+                let (lock, cv) = &*leader_entered;
+                let mut entered = lock.lock().unwrap();
+                let wait_deadline = Instant::now() + Duration::from_secs(5);
+                while !*entered {
+                    let rem = wait_deadline.saturating_duration_since(Instant::now());
+                    assert!(!rem.is_zero(), "timed out waiting for leader to enter");
+                    let (guard, _) = cv.wait_timeout(entered, rem).unwrap();
+                    entered = guard;
+                }
+            }
+
+            // Spawn two staggered 3 s followers >= 100 ms apart so their wall-clock deadlines
+            // exceed the leader's deadline by > MIN_DISCOVERY_RETRY_BACKOFF while running with
+            // the same 3 s budget.
+            thread::sleep(Duration::from_millis(100));
+            let f1_hub = Arc::clone(&hub);
+            let follower1 = thread::spawn(move || {
+                f1_hub.refresh_for_read(Duration::from_secs(3), &LookupAbortHandle::new())
+            });
+            wait_for_parked_refresh_followers(&hub, 1, Duration::from_secs(2));
+
+            thread::sleep(Duration::from_millis(100));
+            let f2_hub = Arc::clone(&hub);
+            let follower2 = thread::spawn(move || {
+                f2_hub.refresh_for_read(Duration::from_secs(3), &LookupAbortHandle::new())
+            });
+            wait_for_parked_refresh_followers(&hub, 2, Duration::from_secs(2));
+
+            {
+                let (lock, cv) = &*release_leader;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+
+            for out in [
+                leader.join().unwrap(),
+                follower1.join().unwrap(),
+                follower2.join().unwrap(),
+            ] {
+                assert!(matches!(
+                    out,
+                    DiscoveryOutcome::Unavailable {
+                        reason: r,
+                        quorum_unavailable: q,
+                        ..
+                    } if r == reason && q == quorum_unavailable
+                ));
+            }
+            assert_eq!(
+                client.lookup_calls.load(Ordering::SeqCst),
+                1,
+                "staggered 3 s readers must coalesce to 1 lookup for ({reason:?}, quorum_unavailable={quorum_unavailable})"
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_for_read_staggered_full_budget_readers_coalesce_after_short_leader_handoff() {
+        fn wait_flag(gate: &(Mutex<bool>, Condvar), label: &str) {
+            let (lock, cv) = gate;
+            let mut flag = lock.lock().unwrap();
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while !*flag {
+                let rem = wait_deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for {label}");
+                let (guard, _) = cv.wait_timeout(flag, rem).unwrap();
+                flag = guard;
+            }
+        }
+
+        fn set_flag(gate: &(Mutex<bool>, Condvar)) {
+            let (lock, cv) = gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+
+        for (reason, quorum_unavailable) in [
+            (ReasonCode::AuthorityUnavailable, true),
+            (ReasonCode::BootPending, false),
+            (ReasonCode::CapacityExhausted, false),
+            (ReasonCode::RequestTimeout, false),
+        ] {
+            let client = MockDiscoveryClient::new();
+            let call1_entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release_call1 = Arc::new((Mutex::new(false), Condvar::new()));
+            let call2_entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release_call2 = Arc::new((Mutex::new(false), Condvar::new()));
+            let call3_entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release_call3 = Arc::new((Mutex::new(false), Condvar::new()));
+
+            let c1_in = Arc::clone(&call1_entered);
+            let c1_rel = Arc::clone(&release_call1);
+            let c2_in = Arc::clone(&call2_entered);
+            let c2_rel = Arc::clone(&release_call2);
+            let c3_in = Arc::clone(&call3_entered);
+            let c3_rel = Arc::clone(&release_call3);
+
+            client.set_lookup_hook(move |call_num, timeout, _| {
+                match call_num {
+                    1 => {
+                        assert!(
+                            timeout <= Duration::from_millis(100),
+                            "expected 100 ms initial leader budget, got {timeout:?}"
+                        );
+                        set_flag(&c1_in);
+                        wait_flag(&c1_rel, "release_call1");
+                    }
+                    2 => {
+                        assert!(
+                            timeout < Duration::from_secs(5)
+                                && timeout >= Duration::from_millis(3_500),
+                            "expected ~4.9 s handoff leader budget (< 5 s lookup_timeout), got {timeout:?}"
+                        );
+                        set_flag(&c2_in);
+                        wait_flag(&c2_rel, "release_call2");
+                    }
+                    3 => {
+                        assert!(
+                            timeout >= Duration::from_millis(4_500),
+                            "expected full ~5 s budget in subsequent wave, got {timeout:?}"
+                        );
+                        set_flag(&c3_in);
+                        wait_flag(&c3_rel, "release_call3");
+                    }
+                    other => panic!("unexpected extra lookup call #{other} (coalescing broken)"),
+                }
+                DiscoveryOutcome::Unavailable {
+                    reason,
+                    quorum_unavailable,
+                    detail: format!("outage on call #{call_num} ({reason:?})"),
+                }
+            });
+
+            let hub = SharedDiscoveryHub::new(
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                test_data_plane_roots(),
+                Duration::from_secs(30),
+            )
+            .unwrap();
+
+            // Wave 1: initial 100 ms leader hands off to a 5 s follower (~4.9 s remaining budget).
+            let l1_hub = Arc::clone(&hub);
+            let short_leader = thread::spawn(move || {
+                l1_hub.refresh_for_read(Duration::from_millis(100), &LookupAbortHandle::new())
+            });
+            wait_flag(&call1_entered, "call1_entered");
+
+            let f_handoff_hub = Arc::clone(&hub);
+            let handoff_follower = thread::spawn(move || {
+                f_handoff_hub.refresh_for_read(Duration::from_secs(5), &LookupAbortHandle::new())
+            });
+            wait_for_parked_refresh_followers(&hub, 1, Duration::from_secs(2));
+            set_flag(&release_call1);
+
+            wait_flag(&call2_entered, "call2_entered");
+
+            // Staggered 5 s followers arriving >= 100 ms apart behind the ~4.9 s handoff leader
+            // must coalesce with it rather than re-electing.
+            thread::sleep(Duration::from_millis(100));
+            let fb_hub = Arc::clone(&hub);
+            let staggered_b = thread::spawn(move || {
+                fb_hub.refresh_for_read(Duration::from_secs(5), &LookupAbortHandle::new())
+            });
+            wait_for_parked_refresh_followers(&hub, 1, Duration::from_secs(2));
+
+            thread::sleep(Duration::from_millis(100));
+            let fc_hub = Arc::clone(&hub);
+            let staggered_c = thread::spawn(move || {
+                fc_hub.refresh_for_read(Duration::from_secs(5), &LookupAbortHandle::new())
+            });
+            wait_for_parked_refresh_followers(&hub, 2, Duration::from_secs(2));
+
+            set_flag(&release_call2);
+
+            for out in [
+                short_leader.join().unwrap(),
+                handoff_follower.join().unwrap(),
+                staggered_b.join().unwrap(),
+                staggered_c.join().unwrap(),
+            ] {
+                assert!(matches!(
+                    out,
+                    DiscoveryOutcome::Unavailable {
+                        reason: r,
+                        quorum_unavailable: q,
+                        ..
+                    } if r == reason && q == quorum_unavailable
+                ));
+            }
+            assert_eq!(
+                client.lookup_calls.load(Ordering::SeqCst),
+                2,
+                "staggered 5 s followers must coalesce behind ~4.9 s handoff leader for ({reason:?}, quorum_unavailable={quorum_unavailable})"
+            );
+
+            // Wave 2: a subsequent staggered 5 s wave also coalesces cleanly (no lingering taint).
+            let w2_l_hub = Arc::clone(&hub);
+            let wave2_leader = thread::spawn(move || {
+                w2_l_hub.refresh_for_read(Duration::from_secs(5), &LookupAbortHandle::new())
+            });
+            wait_flag(&call3_entered, "call3_entered");
+
+            thread::sleep(Duration::from_millis(100));
+            let w2_f_hub = Arc::clone(&hub);
+            let wave2_follower = thread::spawn(move || {
+                w2_f_hub.refresh_for_read(Duration::from_secs(5), &LookupAbortHandle::new())
+            });
+            wait_for_parked_refresh_followers(&hub, 1, Duration::from_secs(2));
+
+            set_flag(&release_call3);
+
+            for out in [wave2_leader.join().unwrap(), wave2_follower.join().unwrap()] {
+                assert!(matches!(
+                    out,
+                    DiscoveryOutcome::Unavailable {
+                        reason: r,
+                        quorum_unavailable: q,
+                        ..
+                    } if r == reason && q == quorum_unavailable
+                ));
+            }
+            assert_eq!(
+                client.lookup_calls.load(Ordering::SeqCst),
+                3,
+                "subsequent staggered 5 s wave must coalesce to 1 additional lookup for ({reason:?}, quorum_unavailable={quorum_unavailable})"
+            );
+        }
     }
 }
