@@ -285,24 +285,16 @@ impl From<io::Error> for StrictHandshakeError {
     }
 }
 
-/// Strict HTTP/1.1 WebSocket upgrade validator for coordinator discovery and
-/// managed data-plane handshakes.
-///
-/// Validates outbound `path`, `host_header`, and `extra_headers` before writing
-/// any byte, enforces strict HTTP/1.1 `101` framing (rejecting `3xx`, bare CR/LF,
-/// empty lines, invalid header names/control bytes, duplicate `Upgrade` or
-/// `Sec-WebSocket-Accept`, and any `Sec-WebSocket-Extensions`, `Content-Length`,
-/// or `Transfer-Encoding` on `101`), and reads `400..=599` error bodies
-/// incrementally in `<= 4 KiB` chunks under `deadline`.
+/// Sends a validated strict HTTP/1.1 WebSocket upgrade request and parses the
+/// response header block under `deadline`.
 #[cfg(feature = "_discovery")]
-#[allow(dead_code)]
-pub(crate) fn upgrade_strict<S: Read + Write>(
+fn send_strict_request_and_parse_response<S: Read + Write>(
     stream: &mut S,
     host_header: &str,
     path: &str,
     extra_headers: &[(&str, &str)],
     deadline: Instant,
-) -> std::result::Result<Handshake, StrictHandshakeError> {
+) -> std::result::Result<(ParsedResponse, Vec<u8>, String), StrictHandshakeError> {
     validate_outbound_http_path(path).map_err(StrictHandshakeError::Config)?;
     validate_outbound_http_host(host_header).map_err(StrictHandshakeError::Config)?;
     for &(name, value) in extra_headers {
@@ -329,36 +321,16 @@ pub(crate) fn upgrade_strict<S: Read + Write>(
     let response = parse_response_strict(&header_bytes)
         .map_err(|reason| StrictHandshakeError::Protocol(reason.to_string()))?;
 
-    if (300..=399).contains(&response.status) {
-        return Err(StrictHandshakeError::Protocol(format!(
-            "HTTP redirect {} is not allowed during WebSocket upgrade",
-            response.status
-        )));
-    }
+    Ok((response, leftover, expected_accept))
+}
 
-    if (400..=599).contains(&response.status) {
-        if response.headers.count_ci("Transfer-Encoding") > 0 {
-            return Err(StrictHandshakeError::Protocol(
-                "Transfer-Encoding on HTTP error response is not supported".into(),
-            ));
-        }
-        let declared_len = parse_strict_content_length(&response.headers)
-            .map_err(|reason| StrictHandshakeError::Protocol(reason.to_string()))?;
-        let body = read_error_body_incremental(stream, declared_len, leftover, deadline)?;
-        return Err(StrictHandshakeError::HttpStatus(HttpReject {
-            status: response.status,
-            headers: response.headers,
-            body,
-        }));
-    }
-
-    if response.status != 101 {
-        return Err(StrictHandshakeError::Protocol(format!(
-            "unexpected HTTP status {} during WebSocket upgrade",
-            response.status
-        )));
-    }
-
+/// Validates RFC 6455 and strict HTTP/1.1 `101 Switching Protocols` invariants.
+#[cfg(feature = "_discovery")]
+fn validate_strict_101_response(
+    response: ParsedResponse,
+    leftover: Vec<u8>,
+    expected_accept: &str,
+) -> std::result::Result<Handshake, StrictHandshakeError> {
     // Reject any presence (including empty values) of forbidden 101 headers.
     for forbidden in [
         "Sec-WebSocket-Extensions",
@@ -418,6 +390,104 @@ pub(crate) fn upgrade_strict<S: Read + Write>(
         headers: response.headers,
         leftover,
     })
+}
+
+/// Strict HTTP/1.1 WebSocket upgrade validator for coordinator discovery
+/// handshakes.
+///
+/// Validates outbound `path`, `host_header`, and `extra_headers` before writing
+/// any byte, enforces strict HTTP/1.1 `101` framing (rejecting `3xx`, bare CR/LF,
+/// empty lines, invalid header names/control bytes, duplicate `Upgrade` or
+/// `Sec-WebSocket-Accept`, and any `Sec-WebSocket-Extensions`, `Content-Length`,
+/// or `Transfer-Encoding` on `101`), and reads `400..=599` error bodies
+/// incrementally in `<= 4 KiB` chunks under `deadline`.
+#[cfg(feature = "_discovery")]
+#[allow(dead_code)]
+pub(crate) fn upgrade_strict<S: Read + Write>(
+    stream: &mut S,
+    host_header: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    deadline: Instant,
+) -> std::result::Result<Handshake, StrictHandshakeError> {
+    let (response, leftover, expected_accept) =
+        send_strict_request_and_parse_response(stream, host_header, path, extra_headers, deadline)?;
+
+    if (300..=399).contains(&response.status) {
+        return Err(StrictHandshakeError::Protocol(format!(
+            "HTTP redirect {} is not allowed during WebSocket upgrade",
+            response.status
+        )));
+    }
+
+    if (400..=599).contains(&response.status) {
+        if response.headers.count_ci("Transfer-Encoding") > 0 {
+            return Err(StrictHandshakeError::Protocol(
+                "Transfer-Encoding on HTTP error response is not supported".into(),
+            ));
+        }
+        let declared_len = parse_strict_content_length(&response.headers)
+            .map_err(|reason| StrictHandshakeError::Protocol(reason.to_string()))?;
+        let body = read_error_body_incremental(stream, declared_len, leftover, deadline)?;
+        return Err(StrictHandshakeError::HttpStatus(HttpReject {
+            status: response.status,
+            headers: response.headers,
+            body,
+        }));
+    }
+
+    if response.status != 101 {
+        return Err(StrictHandshakeError::Protocol(format!(
+            "unexpected HTTP status {} during WebSocket upgrade",
+            response.status
+        )));
+    }
+
+    validate_strict_101_response(response, leftover, &expected_accept)
+}
+
+/// Strict HTTP/1.1 WebSocket upgrade validator for managed `/api/v4/write`
+/// data-plane handshakes.
+///
+/// Shares the exact outbound validation, strict HTTP/1.1 header parser, and
+/// strict `101` header validator with [`upgrade_strict`], while preserving
+/// HTTP status codes and headers via [`StrictHandshakeError::HttpStatus`] for
+/// `3xx`, unexpected `1xx`/`2xx`, and chunked `4xx`/`5xx` responses (skipping
+/// chunked body decoding). [`StrictHandshakeError::Protocol`] is reserved
+/// strictly for HTTP framing violations and `101` header/accept failures.
+#[cfg(feature = "_sender-qwp-ws")]
+#[allow(dead_code)] // Used by managed QWP/WebSocket write connect in qwp_ws.rs.
+pub(crate) fn upgrade_strict_managed_write<S: Read + Write>(
+    stream: &mut S,
+    host_header: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    deadline: Instant,
+) -> std::result::Result<Handshake, StrictHandshakeError> {
+    let (response, leftover, expected_accept) =
+        send_strict_request_and_parse_response(stream, host_header, path, extra_headers, deadline)?;
+
+    if response.status != 101 {
+        let body = if (400..=599).contains(&response.status)
+            && response.headers.count_ci("Transfer-Encoding") == 0
+        {
+            match parse_strict_content_length(&response.headers) {
+                Ok(Some(len)) => {
+                    read_error_body_incremental(stream, Some(len), leftover, deadline)?
+                }
+                Ok(None) | Err(_) => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        return Err(StrictHandshakeError::HttpStatus(HttpReject {
+            status: response.status,
+            headers: response.headers,
+            body,
+        }));
+    }
+
+    validate_strict_101_response(response, leftover, &expected_accept)
 }
 
 /// Run the RFC 6455 §4 client handshake on `stream`.
@@ -1906,6 +1976,196 @@ Content-Length: 11\r\n\r\nhello world";
             )
             .expect("capped read succeeds");
             assert_eq!(capped.len(), MAX_BODY_BYTES);
+        }
+
+        #[cfg(feature = "_sender-qwp-ws")]
+        #[test]
+        fn upgrade_strict_managed_write_preserves_3xx_unexpected_200_and_chunked_errors() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+
+            // 3xx redirects return structured HttpStatus with preserved status and headers.
+            for status in [301u16, 302, 307, 308] {
+                let raw = format!(
+                    "HTTP/1.1 {status} Redirect\r\n\
+                     Location: https://other.example:9000/api/v4/write\r\n\
+                     X-QuestDB-Error-Code: moved_primary\r\n\r\n"
+                );
+                let mut stream = MemStream::new(raw.into_bytes());
+                match upgrade_strict_managed_write(
+                    &mut stream,
+                    "primary.example:9000",
+                    "/api/v4/write",
+                    &[],
+                    deadline,
+                )
+                .unwrap_err()
+                {
+                    StrictHandshakeError::HttpStatus(reject) => {
+                        assert_eq!(reject.status, status);
+                        assert_eq!(
+                            reject.headers.find_ci("Location"),
+                            Some("https://other.example:9000/api/v4/write")
+                        );
+                        assert_eq!(
+                            reject.headers.find_ci("X-QuestDB-Error-Code"),
+                            Some("moved_primary")
+                        );
+                        assert!(reject.body.is_empty());
+                    }
+                    other => panic!("expected HttpStatus for {status}, got {other:?}"),
+                }
+            }
+
+            // Unexpected 1xx/2xx statuses return structured HttpStatus with preserved headers.
+            for (status, reason) in [(100u16, "Continue"), (200u16, "OK")] {
+                let raw = format!(
+                    "HTTP/1.1 {status} {reason}\r\n\
+                     X-QuestDB-Error-Code: proxy_unexpected\r\n\r\n"
+                );
+                let mut stream = MemStream::new(raw.into_bytes());
+                match upgrade_strict_managed_write(
+                    &mut stream,
+                    "primary.example:9000",
+                    "/api/v4/write",
+                    &[],
+                    deadline,
+                )
+                .unwrap_err()
+                {
+                    StrictHandshakeError::HttpStatus(reject) => {
+                        assert_eq!(reject.status, status);
+                        assert_eq!(
+                            reject.headers.find_ci("X-QuestDB-Error-Code"),
+                            Some("proxy_unexpected")
+                        );
+                        assert!(reject.body.is_empty());
+                    }
+                    other => panic!("expected HttpStatus for {status}, got {other:?}"),
+                }
+            }
+
+            // Chunked 503 preserves status and X-QuestDB-Error-Code without decoding chunked body.
+            let chunked_503 = b"HTTP/1.1 503 Service Unavailable\r\n\
+                Transfer-Encoding: chunked\r\n\
+                X-QuestDB-Error-Code: unsupported_configuration\r\n\r\n\
+                5\r\nhello\r\n0\r\n\r\n";
+            let mut stream = MemStream::new(chunked_503.to_vec());
+            match upgrade_strict_managed_write(
+                &mut stream,
+                "primary.example:9000",
+                "/api/v4/write",
+                &[],
+                deadline,
+            )
+            .unwrap_err()
+            {
+                StrictHandshakeError::HttpStatus(reject) => {
+                    assert_eq!(reject.status, 503);
+                    assert_eq!(
+                        reject.headers.find_ci("X-QuestDB-Error-Code"),
+                        Some("unsupported_configuration")
+                    );
+                    assert!(reject.body.is_empty());
+                }
+                other => panic!("expected HttpStatus for chunked 503, got {other:?}"),
+            }
+
+            // Chunked 401 preserves status and WWW-Authenticate without decoding chunked body.
+            let chunked_401 = b"HTTP/1.1 401 Unauthorized\r\n\
+                Transfer-Encoding: chunked\r\n\
+                WWW-Authenticate: Bearer error=\"invalid_token\"\r\n\r\n\
+                4\r\ndeny\r\n0\r\n\r\n";
+            let mut stream = MemStream::new(chunked_401.to_vec());
+            match upgrade_strict_managed_write(
+                &mut stream,
+                "primary.example:9000",
+                "/api/v4/write",
+                &[],
+                deadline,
+            )
+            .unwrap_err()
+            {
+                StrictHandshakeError::HttpStatus(reject) => {
+                    assert_eq!(reject.status, 401);
+                    assert_eq!(
+                        reject.headers.find_ci("WWW-Authenticate"),
+                        Some("Bearer error=\"invalid_token\"")
+                    );
+                    assert!(reject.body.is_empty());
+                }
+                other => panic!("expected HttpStatus for chunked 401, got {other:?}"),
+            }
+
+            // Content-Length 401 still reads its plain-text body incrementally.
+            let cl_401 = b"HTTP/1.1 401 Unauthorized\r\n\
+                Content-Type: text/plain\r\n\
+                Content-Length: 13\r\n\r\n\
+                token expired";
+            let mut stream = MemStream::new(cl_401.to_vec());
+            match upgrade_strict_managed_write(
+                &mut stream,
+                "primary.example:9000",
+                "/api/v4/write",
+                &[],
+                deadline,
+            )
+            .unwrap_err()
+            {
+                StrictHandshakeError::HttpStatus(reject) => {
+                    assert_eq!(reject.status, 401);
+                    assert_eq!(reject.body, b"token expired");
+                }
+                other => panic!("expected HttpStatus for 401 with Content-Length, got {other:?}"),
+            }
+        }
+
+        #[cfg(feature = "_sender-qwp-ws")]
+        #[test]
+        fn upgrade_strict_managed_write_keeps_protocol_for_framing_and_101_violations() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+
+            // HTTP/1.0 101 and forbidden 101 headers remain Protocol errors.
+            for raw in [
+                &b"HTTP/1.0 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: x\r\n\r\n"[..],
+                &b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: x\r\nContent-Length: 0\r\n\r\n"[..],
+            ] {
+                let mut stream = MemStream::new(raw.to_vec());
+                let err = upgrade_strict_managed_write(
+                    &mut stream,
+                    "primary.example:9000",
+                    "/api/v4/write",
+                    &[],
+                    deadline,
+                )
+                .unwrap_err();
+                assert!(matches!(err, StrictHandshakeError::Protocol(_)), "{err:?}");
+            }
+
+            // Valid 101 succeeds and preserves leftover bytes.
+            let mut server = CustomMockServer::new(|key| {
+                let accept = compute_accept(key);
+                let mut resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\n\
+                     Connection: Upgrade\r\n\
+                     Upgrade: websocket\r\n\
+                     Sec-WebSocket-Accept: {accept}\r\n\
+                     X-QWP-Managed-Format: mc/1\r\n\
+                     X-QWP-Durable-Ack: enabled\r\n\r\n"
+                )
+                .into_bytes();
+                resp.extend_from_slice(b"tail");
+                resp
+            });
+            let hs = upgrade_strict_managed_write(
+                &mut server,
+                "primary.example:9000",
+                "/api/v4/write",
+                &[("X-QWP-Managed-Format", "mc/1")],
+                deadline,
+            )
+            .expect("valid 101 succeeds");
+            assert_eq!(hs.headers.find_ci("X-QWP-Managed-Format"), Some("mc/1"));
+            assert_eq!(hs.leftover, b"tail");
         }
     }
 }
