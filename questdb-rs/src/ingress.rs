@@ -1154,7 +1154,7 @@ impl SenderBuilder {
     /// Coordinator discovery strings (`"wss::discovery=host:port;..."`) are
     /// validated without opening TLS root files synchronously; TLS verification
     /// is mandatory, and [`SenderBuilder::build`] currently fails closed with
-    /// [`ErrorCode::ConfigError`] because managed discovery writes are not yet
+    /// [`crate::ErrorCode::ConfigError`] because managed discovery writes are not yet
     /// supported.
     pub fn from_conf<T: AsRef<str>>(conf: T) -> Result<Self> {
         let conf = conf.as_ref();
