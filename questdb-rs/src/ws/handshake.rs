@@ -60,7 +60,7 @@ use crate::discovery::{
 /// HTTP response (we've never seen one exceed ~2 KiB) but small enough
 /// that a hostile slow-trickle can't exhaust client memory before any
 /// reasonable handshake timeout fires.
-const MAX_RESPONSE_HEADER_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_RESPONSE_HEADER_BYTES: usize = 32 * 1024;
 
 /// Maximum length of one header line. Matches Apache / nginx defaults
 /// (8 KiB) so any header value the WebSocket server emits in practice
@@ -79,7 +79,7 @@ const STRICT_ERROR_BODY_CHUNK_BYTES: usize = 4 * 1024;
 /// One parsed HTTP response header. Stored as owned strings because
 /// the response prefix is consumed via a moving cursor — the underlying
 /// byte buffer doesn't outlive parsing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Header {
     pub name: String,
     pub value: String,
@@ -98,6 +98,13 @@ fn trim_http_ows(s: &str) -> &str {
 pub(crate) struct Headers(Vec<Header>);
 
 impl Headers {
+    /// Returns the parsed HTTP response headers in wire order, preserving
+    /// original header-name casing and duplicate entries for strict validation.
+    #[allow(dead_code)]
+    pub(crate) fn as_slice(&self) -> &[Header] {
+        &self.0
+    }
+
     /// First value whose name matches `name` case-insensitively, trimmed.
     pub(crate) fn find_ci(&self, name: &str) -> Option<&str> {
         self.0
@@ -1410,6 +1417,115 @@ Content-Length: 11\r\n\r\nhello world";
                 Ok(Some("\u{0085}value\u{0085}"))
             );
             assert_eq!(unicode_ws.find_unique_ci("X-Ows"), Ok(Some("value")));
+        }
+
+        #[test]
+        fn headers_as_slice_exposes_wire_order_and_duplicates_for_managed_upgrade() {
+            // Empty collection returns an empty slice and response header cap >= 16 KiB.
+            assert!(Headers::default().as_slice().is_empty());
+            const {
+                assert!(MAX_RESPONSE_HEADER_BYTES >= 16_384);
+            }
+
+            // Direct construction preserves wire order, casing, and duplicate fields.
+            let direct = Headers::from_pairs([
+                ("X-QWP-Managed-Format", "mc/1"),
+                ("x-qwp-managed-format", "mc/1"),
+                ("X-QWP-Durable-Ack", "enabled"),
+            ]);
+            let direct_pairs: Vec<(&str, &str)> = direct
+                .as_slice()
+                .iter()
+                .map(|h| (h.name.as_str(), h.value.as_str()))
+                .collect();
+            assert_eq!(
+                direct_pairs,
+                vec![
+                    ("X-QWP-Managed-Format", "mc/1"),
+                    ("x-qwp-managed-format", "mc/1"),
+                    ("X-QWP-Durable-Ack", "enabled"),
+                ]
+            );
+
+            // End-to-end 101 strict upgrade exposes managed headers and duplicates via as_slice().
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut server_101 = CustomMockServer::new(|key| {
+                let accept = compute_accept(key);
+                format!(
+                    "HTTP/1.1 101 Switching Protocols\r\n\
+                     Upgrade: websocket\r\n\
+                     Connection: Upgrade\r\n\
+                     Sec-WebSocket-Accept: {accept}\r\n\
+                     X-QWP-Managed-Format: \tmc/1 \r\n\
+                     X-QWP-Durable-Ack: enabled\r\n\
+                     X-QWP-Managed-Binding: eyJ0ZXN0IjoxfQ\r\n\
+                     x-qwp-managed-binding: ZHVwbGljYXRl\r\n\
+                     X-QWP-Owned-By: owner%20one\r\n\r\n"
+                )
+                .into_bytes()
+            });
+            let handshake = upgrade_strict(
+                &mut server_101,
+                "primary.example:9000",
+                "/api/v4/write",
+                &[],
+                deadline,
+            )
+            .expect("valid 101 handshake succeeds");
+            let pairs_101: Vec<(&str, &str)> = handshake
+                .headers
+                .as_slice()
+                .iter()
+                .map(|h| (h.name.as_str(), h.value.as_str()))
+                .collect();
+            assert_eq!(pairs_101.len(), 8);
+            assert_eq!(
+                &pairs_101[3..],
+                &[
+                    ("X-QWP-Managed-Format", "mc/1"),
+                    ("X-QWP-Durable-Ack", "enabled"),
+                    ("X-QWP-Managed-Binding", "eyJ0ZXN0IjoxfQ"),
+                    ("x-qwp-managed-binding", "ZHVwbGljYXRl"),
+                    ("X-QWP-Owned-By", "owner%20one"),
+                ]
+            );
+
+            // Non-101 HttpStatus also exposes all error headers in wire order via as_slice().
+            let mut server_503 = MemStream::new(
+                b"HTTP/1.1 503 Service Unavailable\r\n\
+                  X-QuestDB-Error-Code:    \r\n\
+                  x-questdb-error-code: unsupported_configuration\r\n\
+                  Content-Length: 0\r\n\r\n"
+                    .to_vec(),
+            );
+            match upgrade_strict(
+                &mut server_503,
+                "primary.example:9000",
+                "/api/v4/write",
+                &[],
+                deadline,
+            )
+            .unwrap_err()
+            {
+                StrictHandshakeError::HttpStatus(reject) => {
+                    assert_eq!(reject.status, 503);
+                    let pairs_503: Vec<(&str, &str)> = reject
+                        .headers
+                        .as_slice()
+                        .iter()
+                        .map(|h| (h.name.as_str(), h.value.as_str()))
+                        .collect();
+                    assert_eq!(
+                        pairs_503,
+                        vec![
+                            ("X-QuestDB-Error-Code", ""),
+                            ("x-questdb-error-code", "unsupported_configuration"),
+                            ("Content-Length", "0"),
+                        ]
+                    );
+                }
+                other => panic!("expected HttpStatus(503), got {other:?}"),
+            }
         }
 
         #[test]

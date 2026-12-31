@@ -149,6 +149,13 @@ pub(crate) const QWP_WS_DEFAULT_MAX_FRAME_REJECTIONS: usize = 4;
 #[cfg(feature = "_sender-qwp-ws")]
 pub(crate) const QWP_WS_DEFAULT_POISON_MIN_ESCALATION_WINDOW: std::time::Duration =
     std::time::Duration::from_millis(5000);
+/// Default per-connect monotonic budget (`15,000 ms`) for managed discovery
+/// writes when `connect_timeout` is unset. Static `ws::addr=` and `wss::addr=`
+/// paths keep `connect_timeout = None` by default.
+#[cfg(feature = "_sender-qwp-ws")]
+#[allow(dead_code)]
+pub(crate) const QWP_WS_DISCOVERY_DEFAULT_CONNECT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(15_000);
 
 #[cfg(feature = "_sender-qwp-ws")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +379,148 @@ impl DurableAckTiers {
             _ => Some(self.config_value()),
         }
     }
+
+    /// Normalizes `request_durable_ack` for managed discovery write mode.
+    ///
+    /// Omitted (`None`), `on` (`LegacyReplicated`), and `replicated` (`Replicated`)
+    /// normalize to [`DurableAckTiers::LegacyReplicated`], which sends
+    /// `X-QWP-Request-Durable-Ack: true`, requires `X-QWP-Durable-Ack: enabled`,
+    /// trims only on `WS_STATUS_DURABLE_ACK` (`0x02`), and rejects
+    /// `AckLevel::LocalDurable`. Explicit `off`, `local`, and `local,replicated`
+    /// fail closed with `ConfigError`.
+    #[allow(dead_code)]
+    pub(crate) fn normalize_for_discovery(configured: Option<Self>) -> Result<Self> {
+        match configured {
+            None | Some(Self::LegacyReplicated) | Some(Self::Replicated) => {
+                Ok(Self::LegacyReplicated)
+            }
+            Some(Self::Off) => Err(crate::error::fmt!(
+                ConfigError,
+                "'request_durable_ack=off' is not allowed in discovery mode; replicated durable acknowledgements are required"
+            )),
+            Some(Self::Local) => Err(crate::error::fmt!(
+                ConfigError,
+                "'request_durable_ack=local' is not allowed in discovery mode; only replicated durable acknowledgements ('on' or 'replicated') are supported"
+            )),
+            Some(Self::LocalAndReplicated) => Err(crate::error::fmt!(
+                ConfigError,
+                "'request_durable_ack=local,replicated' is not allowed in discovery mode; only replicated durable acknowledgements ('on' or 'replicated') are supported"
+            )),
+        }
+    }
+}
+
+/// Validated and normalized QWP/WebSocket write settings for managed
+/// coordinator discovery mode.
+#[cfg(feature = "_sender-qwp-ws")]
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiscoveryQwpWsSettings {
+    pub(crate) connect_timeout: std::time::Duration,
+    pub(crate) auth_timeout: std::time::Duration,
+    pub(crate) request_timeout: std::time::Duration,
+    pub(crate) durable_ack: DurableAckTiers,
+    pub(crate) durable_ack_keepalive_interval: std::time::Duration,
+}
+
+/// Rejects a zero timeout or keepalive interval in discovery write mode.
+#[cfg(feature = "_sender-qwp-ws")]
+#[allow(dead_code)]
+pub(crate) fn validate_discovery_positive_duration(
+    setting_name: &str,
+    value: std::time::Duration,
+) -> Result<std::time::Duration> {
+    if value.is_zero() {
+        return Err(crate::error::fmt!(
+            ConfigError,
+            "'{setting_name}' must be greater than 0 in discovery mode"
+        ));
+    }
+    Ok(value)
+}
+
+/// Rejects manual progress mode in managed discovery writes.
+#[cfg(feature = "_sender-qwp-ws")]
+#[allow(dead_code)]
+pub(crate) fn validate_discovery_progress(progress: QwpWsProgress) -> Result<()> {
+    if progress == QwpWsProgress::Manual {
+        return Err(crate::error::fmt!(
+            ConfigError,
+            "'qwp_ws_progress=manual' is not allowed in discovery mode; background progress is required"
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves the managed discovery `connect_timeout`, defaulting omitted values
+/// to `15,000 ms` and rejecting zero values with `ConfigError`.
+#[cfg(feature = "_sender-qwp-ws")]
+#[allow(dead_code)]
+pub(crate) fn discovery_effective_connect_timeout(
+    configured: Option<std::time::Duration>,
+) -> Result<std::time::Duration> {
+    match configured {
+        None => Ok(QWP_WS_DISCOVERY_DEFAULT_CONNECT_TIMEOUT),
+        Some(duration) => validate_discovery_positive_duration("connect_timeout", duration),
+    }
+}
+
+/// Adds `budget` to `now` without panicking when `now + budget` overflows the
+/// platform monotonic clock.
+#[cfg(feature = "_sender-qwp-ws")]
+#[allow(dead_code)]
+pub(crate) fn saturating_deadline(
+    now: std::time::Instant,
+    budget: std::time::Duration,
+) -> std::time::Instant {
+    if let Some(deadline) = now.checked_add(budget) {
+        return deadline;
+    }
+    // Binary-search the largest whole-second offset accepted by `Instant::checked_add`
+    // so extreme durations (such as `Duration::from_millis(u64::MAX)` or `Duration::MAX`)
+    // saturate safely on every OS and architecture.
+    let mut lo: u64 = 0;
+    let mut hi: u64 = budget.as_secs();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if now
+            .checked_add(std::time::Duration::from_secs(mid))
+            .is_some()
+        {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    now.checked_add(std::time::Duration::from_secs(lo))
+        .unwrap_or(now)
+}
+
+/// Bounds one managed connect attempt by `connect_timeout` clamped to a positive
+/// outer retry or borrow budget. A zero outer budget runs one attempt using
+/// `connect_timeout` with no outer retry loop.
+#[cfg(feature = "_sender-qwp-ws")]
+#[allow(dead_code)]
+pub(crate) fn clamp_discovery_attempt_budget(
+    connect_timeout: std::time::Duration,
+    outer_retry_budget: std::time::Duration,
+) -> std::time::Duration {
+    if outer_retry_budget.is_zero() {
+        connect_timeout
+    } else {
+        connect_timeout.min(outer_retry_budget)
+    }
+}
+
+/// Bounds a sub-phase budget (such as fresh lookup `5,000 ms` or HTTP upgrade
+/// `auth_timeout`) to the remaining overall monotonic connect budget.
+#[cfg(feature = "_sender-qwp-ws")]
+#[allow(dead_code)]
+pub(crate) fn clamp_discovery_phase_budget(
+    phase_cap: std::time::Duration,
+    remaining: std::time::Duration,
+) -> std::time::Duration {
+    phase_cap.min(remaining)
 }
 
 #[cfg(feature = "_sender-qwp-ws")]
@@ -577,6 +726,70 @@ impl QwpWsConfig {
     /// server is reachable; the background runner owns the initial connect.
     pub(crate) fn force_async_initial_connect(&mut self) {
         self.initial_connect_retry = ConfigSetting::Specified(QwpWsInitialConnectMode::Async);
+    }
+
+    /// Resolves `connect_timeout` for discovery mode, defaulting unset values
+    /// to `15,000 ms` and rejecting zero values.
+    #[allow(dead_code)]
+    pub(crate) fn discovery_connect_timeout(&self) -> Result<std::time::Duration> {
+        discovery_effective_connect_timeout(*self.connect_timeout)
+    }
+
+    /// Resolves and normalizes `request_durable_ack` for discovery mode.
+    #[allow(dead_code)]
+    pub(crate) fn discovery_durable_ack(&self) -> Result<DurableAckTiers> {
+        let configured = if self.request_durable_ack.is_specified()
+            || *self.request_durable_ack != DurableAckTiers::Off
+        {
+            Some(*self.request_durable_ack)
+        } else {
+            None
+        };
+        DurableAckTiers::normalize_for_discovery(configured)
+    }
+
+    /// Validates all managed discovery write invariants on this QWP/WebSocket
+    /// config and returns the resolved settings.
+    #[allow(dead_code)]
+    pub(crate) fn validate_for_discovery(&self) -> Result<DiscoveryQwpWsSettings> {
+        validate_discovery_progress(*self.progress)?;
+        let connect_timeout = self.discovery_connect_timeout()?;
+        let auth_timeout =
+            validate_discovery_positive_duration("auth_timeout", *self.auth_timeout)?;
+        let request_timeout =
+            validate_discovery_positive_duration("request_timeout", *self.request_timeout)?;
+        let durable_ack_keepalive_interval = validate_discovery_positive_duration(
+            "durable_ack_keepalive_interval_millis",
+            *self.durable_ack_keepalive_interval,
+        )?;
+        let durable_ack = self.discovery_durable_ack()?;
+        Ok(DiscoveryQwpWsSettings {
+            connect_timeout,
+            auth_timeout,
+            request_timeout,
+            durable_ack,
+            durable_ack_keepalive_interval,
+        })
+    }
+
+    /// Validates this config for discovery mode and returns a cloned config with
+    /// the discovery `connect_timeout` default (`15,000 ms`) and normalized
+    /// replicated durable ACK (`LegacyReplicated`) applied.
+    #[allow(dead_code)]
+    pub(crate) fn normalized_for_discovery(&self) -> Result<Self> {
+        let settings = self.validate_for_discovery()?;
+        let mut normalized = self.clone();
+        normalized.connect_timeout = if self.connect_timeout.is_specified() {
+            ConfigSetting::new_specified(Some(settings.connect_timeout))
+        } else {
+            ConfigSetting::new_default(Some(settings.connect_timeout))
+        };
+        normalized.request_durable_ack = if self.request_durable_ack.is_specified() {
+            ConfigSetting::new_specified(settings.durable_ack)
+        } else {
+            ConfigSetting::new_default(settings.durable_ack)
+        };
+        Ok(normalized)
     }
 }
 
@@ -1063,5 +1276,301 @@ mod tests {
             DurableAckTiers::parse_conf_redacted(&format!("on{secret}"), false).unwrap_err();
         assert_eq!(unredacted.code(), ErrorCode::ConfigError);
         assert!(unredacted.msg().contains(secret));
+    }
+
+    #[cfg(feature = "_sender-qwp-ws")]
+    #[test]
+    fn durable_ack_normalize_for_discovery_enforces_replicated_only() {
+        // Omitted, `on`, and `replicated` normalize to LegacyReplicated ("true" / "enabled").
+        for input in [
+            None,
+            Some(DurableAckTiers::LegacyReplicated),
+            Some(DurableAckTiers::Replicated),
+        ] {
+            let normalized = DurableAckTiers::normalize_for_discovery(input).unwrap();
+            assert_eq!(normalized, DurableAckTiers::LegacyReplicated);
+            assert_eq!(normalized.request_header_value(), Some("true"));
+            assert_eq!(normalized.confirmation_value(), Some("enabled"));
+            assert!(normalized.is_enabled());
+            assert!(normalized.has_replicated());
+            assert!(!normalized.trims_on_local());
+        }
+
+        // Parse string forms and verify end-to-end normalization for managed write upgrades.
+        for accepted in ["on", "ON", "replicated", "Replicated"] {
+            let parsed = DurableAckTiers::parse_conf_redacted(accepted, true).unwrap();
+            let normalized = DurableAckTiers::normalize_for_discovery(Some(parsed)).unwrap();
+            assert_eq!(normalized, DurableAckTiers::LegacyReplicated);
+            assert_eq!(normalized.request_header_value(), Some("true"));
+            assert_eq!(normalized.confirmation_value(), Some("enabled"));
+        }
+
+        // Explicit `off`, `local`, and `local,replicated` fail closed with ConfigError.
+        for (raw, expected_substr) in [
+            ("off", "request_durable_ack=off"),
+            ("local", "request_durable_ack=local"),
+            ("local,replicated", "request_durable_ack=local,replicated"),
+            ("replicated,local", "request_durable_ack=local,replicated"),
+        ] {
+            let parsed = DurableAckTiers::parse_conf_redacted(raw, true).unwrap();
+            let err = DurableAckTiers::normalize_for_discovery(Some(parsed)).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::ConfigError);
+            assert!(
+                err.msg().contains(expected_substr),
+                "raw={raw}: unexpected error message: {}",
+                err.msg()
+            );
+        }
+    }
+
+    #[cfg(feature = "sync-sender-qwp-ws")]
+    #[test]
+    fn normalized_discovery_durable_ack_rejects_local_durable_wait() {
+        use crate::ingress::AckLevel;
+
+        let normalized = DurableAckTiers::normalize_for_discovery(None).unwrap();
+        assert!(normalized.check_ack_level(AckLevel::Ok).is_ok());
+        assert!(normalized.check_ack_level(AckLevel::Durable).is_ok());
+        let err = normalized
+            .check_ack_level(AckLevel::LocalDurable)
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidApiCall);
+    }
+
+    #[cfg(feature = "_sender-qwp-ws")]
+    #[test]
+    fn discovery_connect_timeout_defaults_to_15000ms_without_changing_static_default() {
+        use std::time::Duration;
+
+        // Static QwpWsConfig::default() stays unchanged (`None` connect_timeout, `Off` durable ACK).
+        let static_cfg = QwpWsConfig::default();
+        assert_eq!(*static_cfg.connect_timeout, None);
+        assert!(!static_cfg.connect_timeout.is_specified());
+        assert_eq!(*static_cfg.request_durable_ack, DurableAckTiers::Off);
+        assert!(!static_cfg.request_durable_ack.is_specified());
+
+        // Discovery effective default is 15,000 ms.
+        assert_eq!(
+            QWP_WS_DISCOVERY_DEFAULT_CONNECT_TIMEOUT,
+            Duration::from_millis(15_000)
+        );
+        assert_eq!(
+            discovery_effective_connect_timeout(None).unwrap(),
+            Duration::from_millis(15_000)
+        );
+        assert_eq!(
+            static_cfg.discovery_connect_timeout().unwrap(),
+            Duration::from_millis(15_000)
+        );
+
+        // Explicit positive connect_timeout is preserved verbatim.
+        assert_eq!(
+            discovery_effective_connect_timeout(Some(Duration::from_millis(3_500))).unwrap(),
+            Duration::from_millis(3_500)
+        );
+        assert_eq!(
+            discovery_effective_connect_timeout(Some(Duration::from_millis(u64::MAX))).unwrap(),
+            Duration::from_millis(u64::MAX)
+        );
+
+        // Zero connect_timeout fails with ConfigError.
+        let err = discovery_effective_connect_timeout(Some(Duration::ZERO)).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+        assert!(err.msg().contains("connect_timeout"));
+    }
+
+    #[cfg(feature = "_sender-qwp-ws")]
+    #[test]
+    fn discovery_validation_rejects_manual_progress_and_zero_timeouts_or_keepalive() {
+        use std::time::Duration;
+
+        assert!(validate_discovery_progress(QwpWsProgress::Background).is_ok());
+        let manual_err = validate_discovery_progress(QwpWsProgress::Manual).unwrap_err();
+        assert_eq!(manual_err.code(), ErrorCode::ConfigError);
+        assert!(manual_err.msg().contains("qwp_ws_progress=manual"));
+
+        // Default QwpWsConfig validates and normalizes cleanly for discovery mode.
+        let default_cfg = QwpWsConfig::default();
+        let settings = default_cfg.validate_for_discovery().unwrap();
+        assert_eq!(settings.connect_timeout, Duration::from_millis(15_000));
+        assert_eq!(settings.auth_timeout, Duration::from_secs(15));
+        assert_eq!(settings.request_timeout, Duration::from_secs(30));
+        assert_eq!(settings.durable_ack, DurableAckTiers::LegacyReplicated);
+        assert_eq!(
+            settings.durable_ack_keepalive_interval,
+            Duration::from_millis(200)
+        );
+
+        // normalized_for_discovery applies defaults without mutating the source config
+        // and is idempotent on repeated validation.
+        let normalized = default_cfg.normalized_for_discovery().unwrap();
+        assert_eq!(*default_cfg.connect_timeout, None);
+        assert_eq!(*default_cfg.request_durable_ack, DurableAckTiers::Off);
+        assert_eq!(
+            *normalized.connect_timeout,
+            Some(Duration::from_millis(15_000))
+        );
+        assert!(!normalized.connect_timeout.is_specified());
+        assert_eq!(
+            *normalized.request_durable_ack,
+            DurableAckTiers::LegacyReplicated
+        );
+        assert!(!normalized.request_durable_ack.is_specified());
+        assert_eq!(normalized.validate_for_discovery().unwrap(), settings);
+
+        // Explicit `replicated` and explicit `connect_timeout` stay marked Specified.
+        let mut explicit_cfg = QwpWsConfig::default();
+        explicit_cfg
+            .connect_timeout
+            .set_specified("connect_timeout", Some(Duration::from_millis(4_000)))
+            .unwrap();
+        explicit_cfg
+            .request_durable_ack
+            .set_specified("request_durable_ack", DurableAckTiers::Replicated)
+            .unwrap();
+        let norm_explicit = explicit_cfg.normalized_for_discovery().unwrap();
+        assert!(norm_explicit.connect_timeout.is_specified());
+        assert_eq!(
+            *norm_explicit.connect_timeout,
+            Some(Duration::from_millis(4_000))
+        );
+        assert!(norm_explicit.request_durable_ack.is_specified());
+        assert_eq!(
+            *norm_explicit.request_durable_ack,
+            DurableAckTiers::LegacyReplicated
+        );
+
+        // Every disallowed discovery mutation must fail closed with ConfigError.
+        let mut bad_manual = QwpWsConfig::default();
+        bad_manual
+            .progress
+            .set_specified("qwp_ws_progress", QwpWsProgress::Manual)
+            .unwrap();
+        let err = bad_manual.validate_for_discovery().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+        assert!(err.msg().contains("qwp_ws_progress=manual"));
+
+        let mut bad_connect = QwpWsConfig::default();
+        bad_connect
+            .connect_timeout
+            .set_specified("connect_timeout", Some(Duration::ZERO))
+            .unwrap();
+        let err = bad_connect.validate_for_discovery().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+        assert!(err.msg().contains("connect_timeout"));
+
+        let mut bad_auth = QwpWsConfig::default();
+        bad_auth
+            .auth_timeout
+            .set_specified("auth_timeout", Duration::ZERO)
+            .unwrap();
+        let err = bad_auth.validate_for_discovery().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+        assert!(err.msg().contains("auth_timeout"));
+
+        let mut bad_req = QwpWsConfig::default();
+        bad_req
+            .request_timeout
+            .set_specified("request_timeout", Duration::ZERO)
+            .unwrap();
+        let err = bad_req.validate_for_discovery().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+        assert!(err.msg().contains("request_timeout"));
+
+        let mut bad_keepalive = QwpWsConfig::default();
+        bad_keepalive
+            .durable_ack_keepalive_interval
+            .set_specified("durable_ack_keepalive_interval_millis", Duration::ZERO)
+            .unwrap();
+        let err = bad_keepalive.validate_for_discovery().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+        assert!(err.msg().contains("durable_ack_keepalive_interval_millis"));
+
+        for disallowed in [
+            DurableAckTiers::Off,
+            DurableAckTiers::Local,
+            DurableAckTiers::LocalAndReplicated,
+        ] {
+            let mut bad_ack = QwpWsConfig::default();
+            bad_ack
+                .request_durable_ack
+                .set_specified("request_durable_ack", disallowed)
+                .unwrap();
+            let err = bad_ack.validate_for_discovery().unwrap_err();
+            assert_eq!(err.code(), ErrorCode::ConfigError);
+            assert!(err.msg().contains("request_durable_ack="));
+        }
+
+        // Defensive check: even a Defaulted(Local) cannot bypass normalization.
+        let defaulted_local = QwpWsConfig {
+            request_durable_ack: ConfigSetting::new_default(DurableAckTiers::Local),
+            ..Default::default()
+        };
+        let err = defaulted_local.validate_for_discovery().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+        assert!(err.msg().contains("request_durable_ack=local"));
+    }
+
+    #[cfg(feature = "_sender-qwp-ws")]
+    #[test]
+    fn saturating_deadline_and_budget_clamping_never_overflow() {
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+
+        // Exact small and normal budgets match `checked_add`.
+        assert_eq!(saturating_deadline(now, Duration::ZERO), now);
+        assert_eq!(
+            saturating_deadline(now, Duration::from_millis(15_000)),
+            now.checked_add(Duration::from_millis(15_000)).unwrap()
+        );
+
+        // Extreme durations saturate safely without panicking and stay well in the future.
+        for extreme in [Duration::from_millis(u64::MAX), Duration::MAX] {
+            let deadline = saturating_deadline(now, extreme);
+            assert!(deadline >= now);
+            assert!(
+                deadline.saturating_duration_since(now) >= Duration::from_secs(365 * 24 * 3600)
+            );
+        }
+
+        // Zero outer retry budget runs one attempt using connect_timeout.
+        let ct = QWP_WS_DISCOVERY_DEFAULT_CONNECT_TIMEOUT;
+        assert_eq!(clamp_discovery_attempt_budget(ct, Duration::ZERO), ct);
+
+        // Tighter outer retry budget clamps connect_timeout; larger outer budget keeps connect_timeout.
+        assert_eq!(
+            clamp_discovery_attempt_budget(ct, Duration::from_millis(3_000)),
+            Duration::from_millis(3_000)
+        );
+        assert_eq!(
+            clamp_discovery_attempt_budget(ct, Duration::from_millis(60_000)),
+            ct
+        );
+        assert_eq!(
+            clamp_discovery_attempt_budget(ct, Duration::from_millis(u64::MAX)),
+            ct
+        );
+        assert_eq!(clamp_discovery_attempt_budget(ct, Duration::MAX), ct);
+
+        // Phase budget clamps lookup (5 s) and upgrade reads (auth_timeout) to remaining time.
+        assert_eq!(
+            clamp_discovery_phase_budget(
+                Duration::from_millis(5_000),
+                Duration::from_millis(1_200)
+            ),
+            Duration::from_millis(1_200)
+        );
+        assert_eq!(
+            clamp_discovery_phase_budget(
+                Duration::from_millis(5_000),
+                Duration::from_millis(12_000)
+            ),
+            Duration::from_millis(5_000)
+        );
+        assert_eq!(
+            clamp_discovery_phase_budget(Duration::from_secs(15), Duration::ZERO),
+            Duration::ZERO
+        );
     }
 }
