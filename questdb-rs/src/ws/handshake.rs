@@ -1424,7 +1424,7 @@ Content-Length: 11\r\n\r\nhello world";
 
     #[test]
     fn build_upgrade_request_preallocates_exact_length_without_reallocation() {
-        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let key = "dGhlIHNhbXBsZSBub25jZQ=="; // gitleaks:allow
         let jwt_auth = format!("Bearer {}", "a".repeat(1200));
         let binding = "b".repeat(700);
         // Exact 512 / 513 B serialized requests for `/read/v1` + `reader.example:9000` (189 + N).
