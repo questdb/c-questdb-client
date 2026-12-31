@@ -25,10 +25,12 @@
 //! Borrowed-handle types for the column-major sender.
 
 use std::fmt::{self, Debug, Formatter};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::ErrorCode;
+use crate::discovery::Binding;
 use crate::ingress::AckLevel;
 use crate::ingress::QwpWsSenderError;
 use crate::ingress::buffer::{
@@ -1032,6 +1034,22 @@ impl DirectSenderCore {
         self.backend.conn.endpoint_idx()
     }
 
+    pub(crate) fn close_flush_timeout(&self) -> Duration {
+        self.backend.conn.close_flush_timeout()
+    }
+
+    // Consumed by pooled discovery direct-writer invalidation events in `db.rs`.
+    #[allow(dead_code)]
+    pub(crate) fn discovered_endpoint(&self) -> Option<(&str, &str)> {
+        self.backend.conn.discovered_endpoint()
+    }
+
+    // Consumed by pooled discovery direct-writer invalidation in `db.rs`.
+    #[allow(dead_code)]
+    pub(crate) fn bound_binding(&self) -> Option<&Arc<Binding>> {
+        self.backend.conn.bound_binding()
+    }
+
     pub fn flush(&mut self, chunk: &mut Chunk<'_>) -> Result<()> {
         self.backend
             .flush_inner(chunk, WaitForAck::No)
@@ -1213,13 +1231,25 @@ impl DirectSenderCore {
     pub fn sync(&mut self, ack_level: AckLevel) -> Result<()> {
         self.backend.sync(ack_level)
     }
+
+    pub(crate) fn sync_capped(
+        &mut self,
+        ack_level: AckLevel,
+        max_wait: Option<Duration>,
+    ) -> Result<()> {
+        self.backend.sync_capped(ack_level, max_wait)
+    }
 }
 
 impl DirectColumnBackend {
     fn sync(&mut self, ack_level: AckLevel) -> Result<()> {
+        self.sync_capped(ack_level, None)
+    }
+
+    fn sync_capped(&mut self, ack_level: AckLevel, max_wait: Option<Duration>) -> Result<()> {
         // An ACKing flush of an empty chunk *is* `sync`: it publishes a
         // non-deferred header-only commit frame, then drains to the ack level
-        // (`sync_all_acks`). `sync` is not a data flush, so it must leave the
+        // (`sync_all_acks_capped`). `sync` is not a data flush, so it must leave the
         // deferral state untouched — the next data flush still chooses defer
         // from `first_frame_sent` exactly as before.
         //
@@ -1231,7 +1261,8 @@ impl DirectColumnBackend {
         // delivery-unknown or a blind resend would duplicate that prefix.
         let first_frame_sent = self.first_frame_sent;
         let mut commit_chunk = Chunk::new("");
-        let mut result = self.flush_inner(&mut commit_chunk, WaitForAck::Yes(ack_level));
+        let mut result =
+            self.flush_inner_with_cap(&mut commit_chunk, WaitForAck::Yes(ack_level), max_wait);
         self.first_frame_sent = first_frame_sent;
         if self.commit_since_sync {
             result = result.map_err(deny_retry_after_partial);
@@ -1243,6 +1274,15 @@ impl DirectColumnBackend {
         &mut self,
         chunk: &mut Chunk<'_>,
         wait: WaitForAck,
+    ) -> std::result::Result<(), FlushFailure> {
+        self.flush_inner_with_cap(chunk, wait, None)
+    }
+
+    fn flush_inner_with_cap(
+        &mut self,
+        chunk: &mut Chunk<'_>,
+        wait: WaitForAck,
+        max_wait: Option<Duration>,
     ) -> std::result::Result<(), FlushFailure> {
         // ACK validation is a preflight: a bad / durable-without-opt-in level
         // is rejected before any encode or write touches caller-owned state.
@@ -1312,9 +1352,11 @@ impl DirectColumnBackend {
         chunk.clear();
 
         if let WaitForAck::Yes(level) = wait {
-            self.conn
-                .sync_all_acks(level)
-                .map_err(direct_delivery_unknown)?;
+            match max_wait {
+                Some(_) => self.conn.sync_all_acks_capped(level, max_wait),
+                None => self.conn.sync_all_acks(level),
+            }
+            .map_err(direct_delivery_unknown)?;
             self.commit_since_sync = false;
         }
         Ok(())

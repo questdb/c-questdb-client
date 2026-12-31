@@ -2721,15 +2721,13 @@ impl OwnedDirectColumnSender {
     /// not just what a config string encodes), owning its own connection
     /// with no pool. The builder is only borrowed.
     pub fn from_builder(builder: &SenderBuilder) -> Result<Self> {
-        if builder.is_discovery() {
-            return Err(crate::discovery::config::discovery_write_not_supported_error());
-        }
         let connector = builder.build_qwp_ws_connector()?;
-        if connector.is_discovery() {
-            return Err(crate::discovery::config::discovery_write_not_supported_error());
-        }
-        let health = Mutex::new(QwpWsHostHealthTracker::new(connector.endpoint_count()));
-        let raw = connector.connect_round_pooled(&health, None)?;
+        let raw = if connector.is_discovery() {
+            connector.connect_round_managed_standalone(None)?
+        } else {
+            let health = Mutex::new(QwpWsHostHealthTracker::new(connector.endpoint_count()));
+            connector.connect_round_pooled(&health, None)?
+        };
         let conn = ColumnConn::from_round_stream(raw)?;
         let sender = DirectSenderCore::new(
             conn,
@@ -3377,7 +3375,9 @@ fn commit_in_flight_on_drop(ack: AckLevel, sender: &mut DirectSenderCore) {
     if sender.in_flight() == 0 {
         return;
     }
-    let committed = sender.can_drain_in_flight() && sender.sync(ack).is_ok();
+    let close_cap = sender.close_flush_timeout();
+    let max_wait = (!close_cap.is_zero()).then_some(close_cap);
+    let committed = sender.can_drain_in_flight() && sender.sync_capped(ack, max_wait).is_ok();
     if !committed {
         log::warn!(
             "direct sender dropped with un-sync'd deferred frame(s) that could \
@@ -4086,25 +4086,48 @@ mod tests {
 
     #[cfg(feature = "ffi-support")]
     #[test]
-    fn owned_direct_column_sender_rejects_discovery_config() {
+    fn owned_direct_column_sender_enforces_discovery_guards_and_connects_managed() {
         let ca = test_ca_path();
         let port = unused_loopback_port();
+
+        // Invalid discovery write settings fail closed with ConfigError before dialing.
+        for bad in [
+            "request_durable_ack=off",
+            "request_durable_ack=local",
+            "request_durable_ack=local,replicated",
+            "qwp_ws_progress=manual",
+            "durable_ack_keepalive_interval_millis=0",
+        ] {
+            let conf = format!(
+                "wss::discovery=127.0.0.1:{port};tls_roots={};{bad};",
+                ca.display()
+            );
+            let err = match super::OwnedDirectColumnSender::from_conf(&conf) {
+                Ok(_) => panic!("invalid discovery direct sender config '{bad}' must fail"),
+                Err(e) => e,
+            };
+            assert_eq!(err.code(), crate::ErrorCode::ConfigError, "{bad}");
+        }
+
+        // Valid discovery config bypasses static health tracking and attempts a
+        // managed coordinator lookup (failing with DiscoveryUnavailable on the
+        // closed loopback port rather than Feature 001's ConfigError guard).
         let conf = format!(
-            "wss::discovery=127.0.0.1:{port};tls_roots={};",
+            "wss::discovery=127.0.0.1:{port};tls_roots={};connect_timeout=200;",
             ca.display()
         );
         let err = match super::OwnedDirectColumnSender::from_conf(&conf) {
-            Ok(_) => panic!("discovery direct sender from_conf must fail"),
+            Ok(_) => panic!("unreachable discovery coordinator must fail"),
             Err(e) => e,
         };
-        assert_eq!(err.code(), crate::ErrorCode::ConfigError);
+        assert_eq!(err.code(), crate::ErrorCode::DiscoveryUnavailable);
 
         let builder = crate::ingress::SenderBuilder::from_conf(&conf).expect("builder");
         let err = match super::OwnedDirectColumnSender::from_builder(&builder) {
-            Ok(_) => panic!("discovery direct sender from_builder must fail"),
+            Ok(_) => panic!("unreachable discovery coordinator must fail"),
             Err(e) => e,
         };
-        assert_eq!(err.code(), crate::ErrorCode::ConfigError);
+        assert_eq!(err.code(), crate::ErrorCode::DiscoveryUnavailable);
     }
 
     #[cfg(all(feature = "_egress", feature = "ffi-support"))]

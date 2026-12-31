@@ -513,6 +513,8 @@ pub(crate) struct QwpWsConnector {
     port: String,
     endpoints: std::sync::Arc<[conf::QwpWsEndpoint]>,
     is_discovery: bool,
+    discovery_config: Option<crate::discovery::config::ParsedDiscoveryConfig>,
+    tls_roots_password: Option<zeroize::Zeroizing<String>>,
     use_tls: bool,
     tls_settings: Option<tls::TlsSettings>,
     qwp_ws: conf::QwpWsConfig,
@@ -678,6 +680,10 @@ impl QwpWsConnector {
             request_timeout: *self.qwp_ws.request_timeout,
             durable_ack_tiers: *self.qwp_ws.request_durable_ack,
             durable_ack_keepalive_interval: *self.qwp_ws.durable_ack_keepalive_interval,
+            discovered_endpoint: None,
+            bound_binding: None,
+            is_discovery: false,
+            close_flush_timeout: Duration::ZERO,
         };
         if let Some(events) = events
             && let Some(endpoint) = self.endpoints.get(raw.endpoint_idx)
@@ -687,6 +693,160 @@ impl QwpWsConnector {
             events.connect_succeeded(&endpoint.host, &endpoint.port);
         }
         Ok(raw)
+    }
+
+    /// Standalone direct-column path: opens one fenced managed primary stream
+    /// using a temporary coordinator discovery client (with the 1,000 ms
+    /// delayed watch attach) and data-plane CA roots reloader.
+    #[cfg_attr(not(feature = "ffi-support"), allow(dead_code))]
+    pub(crate) fn connect_round_managed_standalone(
+        &self,
+        events: Option<&conn_events::ConnectionEventSource>,
+    ) -> Result<RawQwpWsRoundStream> {
+        let Some(parsed) = self.discovery_config.clone() else {
+            return Err(error::fmt!(
+                ConfigError,
+                "managed discovery connect requires a 'wss::discovery=...' configuration"
+            ));
+        };
+        let inputs = build_standalone_managed_inputs(parsed, self.tls_roots_password.clone())?;
+        let root_abort = crate::discovery::LookupAbortHandle::new();
+        let effective_events = events.or(self.qwp_ws.conn_events.as_deref());
+        let res = self.connect_round_managed_with(
+            &inputs.client,
+            &inputs.roots,
+            inputs.attach_delay,
+            effective_events,
+            &root_abort,
+            None,
+        );
+        inputs.client.close();
+        res
+    }
+
+    /// Pooled direct-column path: opens one fenced managed primary stream over
+    /// the pool's shared discovery client (`hub.shared_client()`) and
+    /// data-plane CA roots reloader, optionally bounded by an outer retry or
+    /// borrow budget.
+    // Consumed by pooled discovery direct-column borrows in `db.rs`.
+    #[allow(dead_code)]
+    pub(crate) fn connect_round_managed_pooled(
+        &self,
+        inputs: &sender::qwp_ws::ManagedQwpWsInputs,
+        events: Option<&conn_events::ConnectionEventSource>,
+        root_abort: &crate::discovery::LookupAbortHandle,
+        outer_budget: Option<Duration>,
+    ) -> Result<RawQwpWsRoundStream> {
+        self.connect_round_managed_with(
+            &inputs.client,
+            &inputs.roots,
+            inputs.attach_delay,
+            events,
+            root_abort,
+            outer_budget,
+        )
+    }
+
+    fn connect_round_managed_with(
+        &self,
+        client: &std::sync::Arc<dyn crate::discovery::DiscoveryClient>,
+        roots: &crate::discovery::tls::TlsRootsReloader,
+        attach_delay: Duration,
+        events: Option<&conn_events::ConnectionEventSource>,
+        root_abort: &crate::discovery::LookupAbortHandle,
+        outer_budget: Option<Duration>,
+    ) -> Result<RawQwpWsRoundStream> {
+        if !self.is_discovery {
+            return Err(error::fmt!(
+                ConfigError,
+                "managed discovery connect requires a 'wss::discovery=...' configuration"
+            ));
+        }
+        let normalized_qwp_ws = self.qwp_ws.normalized_for_discovery()?;
+        let fencer = sender::qwp_ws_managed_fencer::ManagedConnectFencer::new();
+        let attempt_abort_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut addr_offset = 0usize;
+        let connected = sender::qwp_ws::connect_managed_write_round(
+            client,
+            &fencer,
+            roots,
+            attach_delay,
+            &attempt_abort_slot,
+            &mut addr_offset,
+            sender::qwp_ws::QwpWsConnectKind::Foreground,
+            &normalized_qwp_ws,
+            self.auth_header.as_deref(),
+            events,
+            None,
+            root_abort,
+            outer_budget,
+        )?;
+        let max_buf_size = if connected.server_max_batch_size > 0 {
+            self.max_buf_size.min(connected.server_max_batch_size)
+        } else {
+            self.max_buf_size
+        };
+        let endpoint_host = connected.endpoint_host;
+        let endpoint_port = connected.endpoint_port;
+        if let Some(events) = events {
+            // Publish success only after the negotiated stream state,
+            // including the server frame cap, has been committed locally.
+            events.connect_succeeded(&endpoint_host, &endpoint_port);
+        }
+        Ok(RawQwpWsRoundStream {
+            endpoint_idx: 0,
+            stream: connected.stream,
+            leftover: connected.leftover,
+            max_buf_size,
+            request_timeout: *normalized_qwp_ws.request_timeout,
+            durable_ack_tiers: *normalized_qwp_ws.request_durable_ack,
+            durable_ack_keepalive_interval: *normalized_qwp_ws.durable_ack_keepalive_interval,
+            discovered_endpoint: Some((endpoint_host, endpoint_port)),
+            bound_binding: Some(connected.binding),
+            is_discovery: true,
+            close_flush_timeout: *normalized_qwp_ws.close_flush_timeout,
+        })
+    }
+
+    /// Pooled store-and-forward path: starts one background managed writer and
+    /// its orphan drainer pool over the pool's shared discovery client and
+    /// data-plane CA roots reloader.
+    // Consumed by pooled discovery store-and-forward writers in `db.rs`.
+    #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn connect_sfa_managed_background_with_pool_slot(
+        &self,
+        inputs: sender::qwp_ws::ManagedQwpWsInputs,
+        sender_id: Option<&str>,
+        managed_exclusions: &[conf::QwpWsManagedSlotExclusion],
+        extra_orphan_slots: &[PathBuf],
+        conn_events: std::sync::Arc<conn_events::ConnectionEventSource>,
+        rejection_sink: std::sync::Arc<rejection_events::RejectionEventSource>,
+        force_async_initial_connect: bool,
+    ) -> Result<sender::qwp_ws::SyncQwpWsHandlerState> {
+        if !self.is_discovery {
+            return Err(error::fmt!(
+                ConfigError,
+                "managed discovery connect requires a 'wss::discovery=...' configuration"
+            ));
+        }
+        let mut qwp_ws = self.qwp_ws.normalized_for_discovery()?;
+        if force_async_initial_connect {
+            qwp_ws.force_async_initial_connect();
+        }
+        qwp_ws.conn_events = Some(conn_events);
+        qwp_ws.rejection_sink = Some(rejection_sink);
+        configure_qwp_ws_pool_slot(
+            &mut qwp_ws,
+            sender_id,
+            managed_exclusions,
+            extra_orphan_slots,
+        )?;
+        sender::qwp_ws::connect_managed_qwp_ws_background_state(
+            inputs,
+            &qwp_ws,
+            self.auth_header.clone(),
+        )
     }
 
     pub(crate) fn connect_sfa_background_with_pool_slot(
@@ -753,9 +913,29 @@ fn configure_qwp_ws_pool_slot(
     Ok(())
 }
 
-/// One connection opened by `QwpWsConnector::connect_round_pooled`, tagged with the
-/// endpoint index it landed on so the pool can mark that endpoint unhealthy if
-/// the connection later dies.
+#[cfg(feature = "sync-sender-qwp-ws")]
+fn build_standalone_managed_inputs(
+    parsed: crate::discovery::config::ParsedDiscoveryConfig,
+    tls_roots_password: Option<zeroize::Zeroizing<String>>,
+) -> Result<sender::qwp_ws::ManagedQwpWsInputs> {
+    let roots = std::sync::Arc::new(crate::discovery::tls::TlsRootsReloader::new(
+        parsed.data_plane_roots,
+        tls_roots_password,
+        parsed.data_plane_ca,
+    )?);
+    let client: std::sync::Arc<dyn crate::discovery::DiscoveryClient> = std::sync::Arc::new(
+        crate::discovery::CoordinatorDiscoveryClient::new(parsed.discovery)?,
+    );
+    Ok(sender::qwp_ws::ManagedQwpWsInputs {
+        client,
+        roots,
+        attach_delay: sender::qwp_ws::QWP_WS_DISCOVERY_WATCH_ATTACH_DELAY,
+    })
+}
+
+/// One connection opened by `QwpWsConnector::connect_round_pooled` or a managed
+/// discovery round, tagged with endpoint/binding metadata for pool lifecycle
+/// tracking and direct-column drop-time commit capping.
 #[cfg(feature = "sync-sender-qwp-ws")]
 pub(crate) struct RawQwpWsRoundStream {
     pub(crate) endpoint_idx: usize,
@@ -765,6 +945,10 @@ pub(crate) struct RawQwpWsRoundStream {
     pub(crate) request_timeout: Duration,
     pub(crate) durable_ack_tiers: conf::DurableAckTiers,
     pub(crate) durable_ack_keepalive_interval: Duration,
+    pub(crate) discovered_endpoint: Option<(String, String)>,
+    pub(crate) bound_binding: Option<std::sync::Arc<crate::discovery::Binding>>,
+    pub(crate) is_discovery: bool,
+    pub(crate) close_flush_timeout: Duration,
 }
 
 /// Pre-scan a raw connect string for repeated `addr=...` params. Returns the
@@ -1153,9 +1337,9 @@ impl SenderBuilder {
     ///
     /// Coordinator discovery strings (`"wss::discovery=host:port;..."`) are
     /// validated without opening TLS root files synchronously; TLS verification
-    /// is mandatory, and [`SenderBuilder::build`] currently fails closed with
-    /// [`crate::ErrorCode::ConfigError`] because managed discovery writes are not yet
-    /// supported.
+    /// and replicated durable acknowledgements are mandatory, and
+    /// [`SenderBuilder::build`] opens a fenced managed QWP/WebSocket primary
+    /// connection via coordinator discovery.
     pub fn from_conf<T: AsRef<str>>(conf: T) -> Result<Self> {
         let conf = conf.as_ref();
         #[cfg(feature = "_discovery")]
@@ -1350,8 +1534,13 @@ impl SenderBuilder {
                     builder.multicast_ttl(parse_conf_value_redacted(key, val, is_discovery)?)?
                 }
                 #[cfg(feature = "_sender-qwp-ws")]
-                "qwp_ws_progress" => builder
-                    .qwp_ws_progress(parse_qwp_ws_progress_value_redacted(val, is_discovery)?)?,
+                "qwp_ws_progress" => {
+                    let progress = parse_qwp_ws_progress_value_redacted(val, is_discovery)?;
+                    if is_discovery {
+                        conf::validate_discovery_progress(progress)?;
+                    }
+                    builder.qwp_ws_progress(progress)?
+                }
                 #[cfg(feature = "_sender-qwp-ws")]
                 "sf_dir" => builder.store_and_forward_dir(PathBuf::from(val))?,
                 #[cfg(feature = "_sender-qwp-ws")]
@@ -1789,6 +1978,9 @@ impl SenderBuilder {
             builder.discovery = Some(parsed.discovery);
             builder.discovery_tls_roots_explicit = discovery_tls_roots;
             builder.discovery_has_auth_key = discovery_has_auth_key;
+            if let Some(qwp_ws) = builder.qwp_ws.as_mut() {
+                *qwp_ws = qwp_ws.normalized_for_discovery()?;
+            }
         }
 
         Ok(builder)
@@ -1967,26 +2159,7 @@ impl SenderBuilder {
         discovery.validate()?;
 
         if let Some(qwp_ws) = self.qwp_ws.as_ref() {
-            if let Some(ct) = *qwp_ws.connect_timeout
-                && ct.is_zero()
-            {
-                return Err(error::fmt!(
-                    ConfigError,
-                    "'connect_timeout' must be greater than 0 in discovery mode"
-                ));
-            }
-            if qwp_ws.auth_timeout.is_zero() {
-                return Err(error::fmt!(
-                    ConfigError,
-                    "'auth_timeout' must be greater than 0 in discovery mode"
-                ));
-            }
-            if qwp_ws.request_timeout.is_zero() {
-                return Err(error::fmt!(
-                    ConfigError,
-                    "'request_timeout' must be greater than 0 in discovery mode"
-                ));
-            }
+            qwp_ws.validate_for_discovery()?;
         }
 
         let has_questdb_auth = self.discovery_has_auth_key
@@ -2612,7 +2785,14 @@ impl SenderBuilder {
     /// Control whether QWP/WebSocket progress is driven by a background thread
     /// or manually by the caller. The default is [`QwpWsProgress::Background`],
     /// matching the Java sender.
+    ///
+    /// Passing [`QwpWsProgress::Manual`] on a `wss::discovery=...` builder
+    /// returns a [`ConfigError`](crate::ErrorCode::ConfigError) because
+    /// discovery-managed senders require background progress.
     pub fn qwp_ws_progress(mut self, progress: QwpWsProgress) -> Result<Self> {
+        if self.is_discovery() {
+            conf::validate_discovery_progress(progress)?;
+        }
         let Some(qwp_ws) = &mut self.qwp_ws else {
             return Err(error::fmt!(
                 ConfigError,
@@ -3075,14 +3255,19 @@ impl SenderBuilder {
     }
 
     #[cfg(feature = "_sender-qwp-ws")]
-    fn request_durable_ack_redacted(mut self, value: &str, redact: bool) -> Result<Self> {
+    fn request_durable_ack_redacted(mut self, value: &str, is_discovery: bool) -> Result<Self> {
         let Some(qwp_ws) = &mut self.qwp_ws else {
             return Err(error::fmt!(
                 ConfigError,
                 "The \"request_durable_ack\" setting is only supported for QWP/WebSocket."
             ));
         };
-        let tiers = conf::DurableAckTiers::parse_conf_redacted(value, redact)?;
+        let tiers = conf::DurableAckTiers::parse_conf_redacted(value, is_discovery)?;
+        let tiers = if is_discovery {
+            conf::DurableAckTiers::normalize_for_discovery(Some(tiers))?
+        } else {
+            tiers
+        };
         qwp_ws
             .request_durable_ack
             .set_specified("request_durable_ack", tiers)?;
@@ -3122,7 +3307,7 @@ impl SenderBuilder {
     fn durable_ack_keepalive_interval_millis_redacted(
         mut self,
         value: &str,
-        redact: bool,
+        is_discovery: bool,
     ) -> Result<Self> {
         let Some(qwp_ws) = &mut self.qwp_ws else {
             return Err(error::fmt!(
@@ -3130,12 +3315,20 @@ impl SenderBuilder {
                 "The \"durable_ack_keepalive_interval_millis\" setting is only supported for QWP/WebSocket."
             ));
         };
-        let millis: i64 =
-            parse_conf_value_redacted("durable_ack_keepalive_interval_millis", value, redact)?;
-        let interval = if millis <= 0 {
-            Duration::ZERO
+        let interval = if is_discovery {
+            crate::discovery::config::parse_discovery_positive_duration_ms(
+                "durable_ack_keepalive_interval_millis",
+                value,
+                None,
+            )?
         } else {
-            Duration::from_millis(millis as u64)
+            let millis: i64 =
+                parse_conf_value_redacted("durable_ack_keepalive_interval_millis", value, false)?;
+            if millis <= 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(millis as u64)
+            }
         };
         qwp_ws
             .durable_ack_keepalive_interval
@@ -3318,6 +3511,82 @@ impl SenderBuilder {
             "tls_roots_password",
             conf::ZeroizedOptionString::some(password.into()),
         )?;
+        Ok(self)
+    }
+
+    /// Pin the expected QuestDB managed database UUID (`36`-character lowercase
+    /// hyphenated UUID, rejecting QuestDB's `LONG_NULL` sentinel) for
+    /// coordinator discovery mode (`wss::discovery=...`).
+    ///
+    /// Joins the immutable cluster pin set alongside `discovery_authority` and
+    /// `discovery_cluster` for both standalone row/store-and-forward senders
+    /// and standalone direct column senders. Any non-null mismatch fails closed
+    /// with a Raft-fork `ProtocolError`, while pre-bind `NoActive` responses
+    /// remain retryable. Setting this pin outside discovery mode fails with
+    /// `ConfigError`.
+    #[cfg(feature = "_sender-qwp-ws")]
+    pub fn managed_database_id(mut self, value: impl AsRef<str>) -> Result<Self> {
+        let Some(ref mut discovery) = self.discovery else {
+            return Err(error::fmt!(
+                ConfigError,
+                "\"managed_database_id\" is only supported in coordinator discovery mode ('wss::discovery=...')."
+            ));
+        };
+        let value = value.as_ref();
+        crate::discovery::types::validate_database_id(value).map_err(|_| {
+            error::fmt!(
+                ConfigError,
+                "\"managed_database_id\" must be a valid non-null 36-character lowercase UUID."
+            )
+        })?;
+        match discovery.scope_pins.managed_database_id.as_deref() {
+            Some(existing) if existing != value => {
+                return Err(error::fmt!(
+                    ConfigError,
+                    "\"managed_database_id\" is already specified."
+                ));
+            }
+            Some(_) => {}
+            None => discovery.scope_pins.managed_database_id = Some(value.to_owned()),
+        }
+        Ok(self)
+    }
+
+    /// Pin the expected QuestDB managed storage namespace
+    /// (`sha256:<64 lowercase hex>`, rejecting the unbound all-zero sentinel)
+    /// for coordinator discovery mode (`wss::discovery=...`).
+    ///
+    /// Joins the immutable cluster pin set alongside `discovery_authority` and
+    /// `discovery_cluster` for both standalone row/store-and-forward senders
+    /// and standalone direct column senders. Any non-null mismatch fails closed
+    /// with a Raft-fork `ProtocolError`, while pre-bind `NoActive` responses
+    /// remain retryable. Setting this pin outside discovery mode fails with
+    /// `ConfigError`.
+    #[cfg(feature = "_sender-qwp-ws")]
+    pub fn managed_storage_namespace(mut self, value: impl AsRef<str>) -> Result<Self> {
+        let Some(ref mut discovery) = self.discovery else {
+            return Err(error::fmt!(
+                ConfigError,
+                "\"managed_storage_namespace\" is only supported in coordinator discovery mode ('wss::discovery=...')."
+            ));
+        };
+        let value = value.as_ref();
+        crate::discovery::types::validate_storage_namespace(value).map_err(|_| {
+            error::fmt!(
+                ConfigError,
+                "\"managed_storage_namespace\" must match 'sha256:<64 lowercase hex>' and not be all zeros."
+            )
+        })?;
+        match discovery.scope_pins.managed_storage_namespace.as_deref() {
+            Some(existing) if existing != value => {
+                return Err(error::fmt!(
+                    ConfigError,
+                    "\"managed_storage_namespace\" is already specified."
+                ));
+            }
+            Some(_) => {}
+            None => discovery.scope_pins.managed_storage_namespace = Some(value.to_owned()),
+        }
         Ok(self)
     }
 
@@ -3687,12 +3956,18 @@ impl SenderBuilder {
             ));
         }
 
-        #[cfg(feature = "_sender-qwp-ws")]
-        if self.resolve_discovery_config()?.is_some() {
-            return Err(crate::discovery::config::discovery_write_not_supported_error());
-        }
+        #[cfg(feature = "sync-sender-qwp-ws")]
+        let parsed_discovery = self.resolve_discovery_config()?;
+        #[cfg(feature = "sync-sender-qwp-ws")]
+        let is_discovery = parsed_discovery.is_some();
+        #[cfg(not(feature = "sync-sender-qwp-ws"))]
+        let is_discovery = false;
 
-        let mut descr = format!("Sender[host={:?},port={:?},", self.host, self.port);
+        let mut descr = if is_discovery {
+            "Sender[discovery,".to_owned()
+        } else {
+            format!("Sender[host={:?},port={:?},", self.host, self.port)
+        };
 
         if self.protocol.tls_enabled() {
             write!(descr, "tls=enabled,").unwrap();
@@ -3708,27 +3983,31 @@ impl SenderBuilder {
         #[cfg(not(feature = "_sender-qwp-ws"))]
         let tls_roots_password: Option<&str> = None;
 
-        // Pair validation: the password unlocks the keystore at
-        // `tls_roots`. Without `tls_roots`, the password names no
-        // file, so the trust source falls back to the default — not
-        // what the caller asked for. Java enforces the same pairing.
-        if tls_roots_password.is_some() && self.tls_roots.deref().is_none() {
-            return Err(error::fmt!(
-                ConfigError,
-                "\"tls_roots_password\" requires \"tls_roots\" \
-                 (the password unlocks the keystore at that path)"
-            ));
-        }
-
         #[allow(unused_variables)]
-        let tls_settings = tls::TlsSettings::build(
-            self.protocol.tls_enabled(),
-            #[cfg(feature = "insecure-skip-verify")]
-            tls_verify,
-            *self.tls_ca,
-            self.tls_roots.deref().as_deref(),
-            tls_roots_password,
-        )?;
+        let tls_settings = if is_discovery {
+            None
+        } else {
+            // Pair validation: the password unlocks the keystore at
+            // `tls_roots`. Without `tls_roots`, the password names no
+            // file, so the trust source falls back to the default — not
+            // what the caller asked for. Java enforces the same pairing.
+            if tls_roots_password.is_some() && self.tls_roots.deref().is_none() {
+                return Err(error::fmt!(
+                    ConfigError,
+                    "\"tls_roots_password\" requires \"tls_roots\" \
+                     (the password unlocks the keystore at that path)"
+                ));
+            }
+
+            tls::TlsSettings::build(
+                self.protocol.tls_enabled(),
+                #[cfg(feature = "insecure-skip-verify")]
+                tls_verify,
+                *self.tls_ca,
+                self.tls_roots.deref().as_deref(),
+                tls_roots_password,
+            )?
+        };
 
         let auth = self.build_auth()?;
         // Spec §9: without TLS, an application-supplied provider's every
@@ -3866,7 +4145,16 @@ impl SenderBuilder {
                 reject_unsupported_qwp_ws_sf_config(qwp_ws)?;
                 reject_qwp_ws_token_provider_auth_conflict(qwp_ws, &auth)?;
                 let basic_auth = qwp_ws_auth_header(&auth)?;
-                if *qwp_ws.progress == QwpWsProgress::Manual {
+                if let Some(parsed) = parsed_discovery {
+                    let qwp_ws = qwp_ws.normalized_for_discovery()?;
+                    let tls_roots_password = self
+                        .tls_roots_password
+                        .deref()
+                        .as_deref()
+                        .map(|pw| zeroize::Zeroizing::new(pw.to_owned()));
+                    let inputs = build_standalone_managed_inputs(parsed, tls_roots_password)?;
+                    sender::qwp_ws::connect_managed_qwp_ws(inputs, &qwp_ws, basic_auth)?
+                } else if *qwp_ws.progress == QwpWsProgress::Manual {
                     if *qwp_ws.initial_connect_retry == conf::QwpWsInitialConnectMode::Async {
                         return Err(error::fmt!(
                             ConfigError,
@@ -4014,10 +4302,11 @@ impl SenderBuilder {
         let tls_verify = *self.tls_verify;
         let tls_roots_password = self.tls_roots_password.deref().as_deref();
 
-        let tls_settings = if self.resolve_discovery_config()?.is_some() {
-            // Re-enforce all discovery TLS/split-CA invariants without blocking File::open
-            // or TlsSettings::build; data-plane CA loading is delegated to TlsRootsReloader.
-            None
+        let (tls_settings, qwp_ws) = if self.resolve_discovery_config()?.is_some() {
+            // Re-enforce all discovery TLS/split-CA and write invariants without
+            // blocking File::open or TlsSettings::build; data-plane CA loading
+            // is delegated to TlsRootsReloader.
+            (None, qwp_ws.normalized_for_discovery()?)
         } else {
             if tls_roots_password.is_some() && self.tls_roots.deref().is_none() {
                 return Err(error::fmt!(
@@ -4027,23 +4316,23 @@ impl SenderBuilder {
                 ));
             }
 
-            tls::TlsSettings::build(
+            let settings = tls::TlsSettings::build(
                 self.protocol.tls_enabled(),
                 #[cfg(feature = "insecure-skip-verify")]
                 tls_verify,
                 *self.tls_ca,
                 self.tls_roots.deref().as_deref(),
                 tls_roots_password,
-            )?
+            )?;
+            (settings, qwp_ws.clone())
         };
 
         let auth = self.build_auth()?;
-        reject_qwp_ws_token_provider_auth_conflict(qwp_ws, &auth)?;
+        reject_qwp_ws_token_provider_auth_conflict(&qwp_ws, &auth)?;
         let auth_header = qwp_ws_auth_header(&auth)?;
         if qwp_ws.token_provider.is_some() && !self.protocol.tls_enabled() {
             crate::token_provider::warn_once_if_cleartext(self.protocol.schema());
         }
-        let qwp_ws = qwp_ws.clone();
         reject_unsupported_qwp_ws_sf_config(&qwp_ws)?;
         if *qwp_ws.progress == QwpWsProgress::Manual
             && *qwp_ws.initial_connect_retry == conf::QwpWsInitialConnectMode::Async
@@ -4076,7 +4365,16 @@ impl SenderBuilder {
     #[cfg(feature = "sync-sender-qwp-ws")]
     pub(crate) fn build_qwp_ws_connector(&self) -> Result<QwpWsConnector> {
         let (use_tls, tls_settings, qwp_ws, auth_header) = self.resolve_qwp_ws_ingredients()?;
-        let is_discovery = self.is_discovery();
+        let discovery_config = self.resolve_discovery_config()?;
+        let is_discovery = discovery_config.is_some();
+        let tls_roots_password = if is_discovery {
+            self.tls_roots_password
+                .deref()
+                .as_deref()
+                .map(|pw| zeroize::Zeroizing::new(pw.to_owned()))
+        } else {
+            None
+        };
         let endpoints = if is_discovery {
             std::sync::Arc::from([])
         } else {
@@ -4091,6 +4389,8 @@ impl SenderBuilder {
             port: self.port.to_string(),
             endpoints,
             is_discovery,
+            discovery_config,
+            tls_roots_password,
             use_tls,
             tls_settings,
             qwp_ws,
@@ -4494,6 +4794,422 @@ impl Debug for DebugBytes<'_> {
 
 #[cfg(all(test, feature = "_sync-sender"))]
 mod tests;
+
+#[cfg(all(test, feature = "sync-sender-qwp-ws"))]
+mod discovery_write_tests {
+    use super::*;
+    use crate::ErrorCode;
+    use crate::discovery::{
+        Cursor, DiscoveryClient, DiscoveryOutcome, LookupAbortHandle, ObservedScopePins,
+        ReasonCode, WatchHandle, WatchListener,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SECRET: &str = "SUPER_SECRET_WRITE_TOKEN_876543";
+    const SECRET_PATH: &str = "/nonexistent/secret/write_dir/ca.pem";
+
+    struct StubDiscoveryClient {
+        outcome: fn() -> DiscoveryOutcome,
+        lookup_calls: AtomicUsize,
+        watch_calls: AtomicUsize,
+    }
+
+    impl StubDiscoveryClient {
+        fn new(outcome: fn() -> DiscoveryOutcome) -> Self {
+            Self {
+                outcome,
+                lookup_calls: AtomicUsize::new(0),
+                watch_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl DiscoveryClient for StubDiscoveryClient {
+        fn lookup_fresh(&self, _timeout: Duration, _abort: &LookupAbortHandle) -> DiscoveryOutcome {
+            self.lookup_calls.fetch_add(1, Ordering::SeqCst);
+            (self.outcome)()
+        }
+
+        fn watch(
+            &self,
+            _after_cursor: Option<Cursor>,
+            _attach_delay: Duration,
+            _listener: Arc<dyn WatchListener>,
+            _parent_stop: Option<LookupAbortHandle>,
+        ) -> Result<WatchHandle> {
+            self.watch_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(WatchHandle::noop())
+        }
+
+        fn pinned_scope(&self) -> ObservedScopePins {
+            ObservedScopePins::default()
+        }
+
+        fn close(&self) {}
+    }
+
+    fn assert_config_err_redacted<T>(res: Result<T>, context: &str) {
+        let err = match res {
+            Ok(_) => panic!("expected ConfigError for {context}"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.code(),
+            ErrorCode::ConfigError,
+            "{context}: {}",
+            err.msg()
+        );
+        assert!(
+            !err.msg().contains(SECRET),
+            "{context}: error leaked secret: {}",
+            err.msg()
+        );
+        assert!(
+            !err.msg().contains(SECRET_PATH),
+            "{context}: error leaked path: {}",
+            err.msg()
+        );
+    }
+
+    fn test_ca_pem_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("tls_certs")
+            .join("server_rootCA.pem")
+    }
+
+    fn unused_loopback_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        port
+    }
+
+    #[test]
+    fn discovery_durable_ack_normalization_and_rejection() {
+        // Omitted, "on", and "replicated" all normalize to LegacyReplicated ("true"/"enabled").
+        for extra in [
+            "",
+            "request_durable_ack=on;",
+            "request_durable_ack=replicated;",
+        ] {
+            let conf = format!("wss::discovery=coord1:9093;{extra}");
+            let builder = SenderBuilder::from_conf(&conf).expect(&conf);
+            let connector = builder.build_qwp_ws_connector().expect(&conf);
+            assert_eq!(
+                connector.request_durable_ack(),
+                conf::DurableAckTiers::LegacyReplicated,
+                "{conf}"
+            );
+            assert_eq!(
+                connector.request_durable_ack().request_header_value(),
+                Some("true")
+            );
+            assert_eq!(
+                connector.request_durable_ack().confirmation_value(),
+                Some("enabled")
+            );
+        }
+
+        // "off", "local", "local,replicated", "replicated,local", and malformed values fail closed.
+        for bad in [
+            "request_durable_ack=off;",
+            "request_durable_ack=local;",
+            "request_durable_ack=local,replicated;",
+            "request_durable_ack=replicated,local;",
+            &format!("request_durable_ack=offtoken={SECRET};"),
+        ] {
+            let conf = format!("wss::discovery=coord1:9093;{bad}");
+            assert_config_err_redacted(SenderBuilder::from_conf(&conf), &conf);
+        }
+    }
+
+    #[test]
+    fn discovery_keepalive_progress_and_timeout_guards() {
+        // Default connect_timeout in discovery mode is 15,000 ms; static mode keeps None.
+        let disc_default = SenderBuilder::from_conf("wss::discovery=coord1:9093;").unwrap();
+        assert_eq!(
+            *disc_default.qwp_ws.as_ref().unwrap().connect_timeout,
+            Some(conf::QWP_WS_DISCOVERY_DEFAULT_CONNECT_TIMEOUT)
+        );
+        let disc_custom =
+            SenderBuilder::from_conf("wss::discovery=coord1:9093;connect_timeout=4500;").unwrap();
+        assert_eq!(
+            *disc_custom.qwp_ws.as_ref().unwrap().connect_timeout,
+            Some(Duration::from_millis(4_500))
+        );
+        let static_default = SenderBuilder::from_conf("ws::addr=localhost:9000;").unwrap();
+        assert_eq!(
+            *static_default.qwp_ws.as_ref().unwrap().connect_timeout,
+            None
+        );
+        assert_eq!(
+            *static_default.qwp_ws.as_ref().unwrap().request_durable_ack,
+            conf::DurableAckTiers::Off
+        );
+
+        // Zero or invalid keepalive/timeouts and manual progress fail closed without leaking secrets.
+        for bad in [
+            "durable_ack_keepalive_interval_millis=0;",
+            "durable_ack_keepalive_interval_millis=-10;",
+            &format!("durable_ack_keepalive_interval_millis=0{SECRET};"),
+            "qwp_ws_progress=manual;",
+            &format!("qwp_ws_progress=manual{SECRET};"),
+            "connect_timeout=0;",
+            "auth_timeout=0;",
+            "auth_timeout_ms=0;",
+            "request_timeout=0;",
+        ] {
+            let conf = format!("wss::discovery=coord1:9093;{bad}");
+            assert_config_err_redacted(SenderBuilder::from_conf(&conf), &conf);
+        }
+
+        // Saturating huge keepalive interval does not panic or overflow.
+        let huge = SenderBuilder::from_conf(
+            "wss::discovery=coord1:9093;durable_ack_keepalive_interval_millis=999999999999999999999999;",
+        )
+        .expect("huge keepalive should saturate");
+        assert_eq!(
+            *huge.qwp_ws.as_ref().unwrap().durable_ack_keepalive_interval,
+            Duration::from_millis(u64::MAX)
+        );
+
+        // Programmatic Manual progress on discovery builder fails closed; Background succeeds.
+        let err = SenderBuilder::from_conf("wss::discovery=coord1:9093;")
+            .unwrap()
+            .qwp_ws_progress(QwpWsProgress::Manual)
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+        assert!(
+            SenderBuilder::from_conf("wss::discovery=coord1:9093;")
+                .unwrap()
+                .qwp_ws_progress(QwpWsProgress::Background)
+                .is_ok()
+        );
+
+        // Programmatic zero auth_timeout and request_timeout fail closed.
+        let err = SenderBuilder::from_conf("wss::discovery=coord1:9093;")
+            .unwrap()
+            .auth_timeout(Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+        let err = SenderBuilder::from_conf("wss::discovery=coord1:9093;")
+            .unwrap()
+            .request_timeout(Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+
+        // Static mode keeps allowing manual progress and zero keepalive interval.
+        let static_manual = SenderBuilder::from_conf(
+            "ws::addr=localhost:9000;qwp_ws_progress=manual;durable_ack_keepalive_interval_millis=0;",
+        )
+        .expect("static manual and zero keepalive stay allowed");
+        assert_eq!(
+            *static_manual.qwp_ws.as_ref().unwrap().progress,
+            QwpWsProgress::Manual
+        );
+        assert_eq!(
+            *static_manual
+                .qwp_ws
+                .as_ref()
+                .unwrap()
+                .durable_ack_keepalive_interval,
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn discovery_security_invariants_and_roots_password_pairing() {
+        // Plaintext scheme, custom path, combined addr, and tls_verify=unsafe_off fail closed.
+        for bad in [
+            format!("ws::discovery=coord1:9093;token={SECRET};"),
+            format!("wss::discovery=coord1:9093;path=/custom;token={SECRET};"),
+            format!("wss::discovery=coord1:9093;addr=localhost:9000;token={SECRET};"),
+            format!("wss::discovery=coord1:9093;tls_verify=unsafe_off;token={SECRET};"),
+            // tls_roots_password without both explicit root paths fails closed.
+            format!("wss::discovery=coord1:9093;tls_roots_password={SECRET};"),
+            format!(
+                "wss::discovery=coord1:9093;tls_roots={SECRET_PATH};tls_roots_password={SECRET};"
+            ),
+            format!(
+                "wss::discovery=coord1:9093;discovery_tls_roots={SECRET_PATH};tls_roots_password={SECRET};"
+            ),
+        ] {
+            assert_config_err_redacted(SenderBuilder::from_conf(&bad), &bad);
+        }
+
+        // Programmatic tls_roots_password with only tls_roots (no discovery_tls_roots) fails closed
+        // at final build/connect boundaries without leaking secrets or paths.
+        let only_dp = SenderBuilder::from_conf(format!(
+            "wss::discovery=coord1:9093;tls_roots={SECRET_PATH};"
+        ))
+        .unwrap()
+        .tls_roots_password(SECRET)
+        .unwrap();
+        assert_config_err_redacted(only_dp.resolve_discovery_config(), "only_dp resolve");
+        assert_config_err_redacted(only_dp.build_qwp_ws_connector(), "only_dp connector");
+        assert_config_err_redacted(only_dp.build(), "only_dp build");
+
+        // Pairing tls_roots_password with BOTH explicit tls_roots and discovery_tls_roots succeeds
+        // at builder and connector construction, and Debug redacts password/paths.
+        let paired = SenderBuilder::from_conf(format!(
+            "wss::discovery=coord1:9093;tls_roots={SECRET_PATH};discovery_tls_roots={SECRET_PATH};tls_roots_password={SECRET};"
+        ))
+        .expect("paired roots + password");
+        let connector = paired
+            .build_qwp_ws_connector()
+            .expect("paired roots + password connector");
+        let dbg = format!("{connector:?}");
+        assert!(
+            !dbg.contains(SECRET),
+            "connector Debug leaked secret: {dbg}"
+        );
+        assert!(
+            !dbg.contains(SECRET_PATH),
+            "connector Debug leaked path: {dbg}"
+        );
+
+        #[cfg(feature = "insecure-skip-verify")]
+        {
+            let err = SenderBuilder::from_conf("wss::discovery=coord1:9093;")
+                .unwrap()
+                .tls_verify(false)
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::ConfigError);
+        }
+    }
+
+    #[test]
+    fn standalone_sender_builder_build_lifts_feature_001_guard() {
+        // Non-existent tls_roots fails at TlsRootsReloader::new with redacted TlsError,
+        // proving Feature 001's ConfigError write guard is lifted.
+        let missing_roots = SenderBuilder::from_conf(format!(
+            "wss::discovery=127.0.0.1:1;tls_roots={SECRET_PATH};token={SECRET};"
+        ))
+        .unwrap();
+        let err = missing_roots.build().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::TlsError, "{}", err.msg());
+        assert!(!err.msg().contains(SECRET_PATH), "{}", err.msg());
+        assert!(!err.msg().contains(SECRET), "{}", err.msg());
+
+        // Valid CA file + unreachable coordinator port attempts managed lookup and returns
+        // DiscoveryUnavailable within connect_timeout.
+        let port = unused_loopback_port();
+        let ca = test_ca_pem_path();
+        let builder = SenderBuilder::from_conf(format!(
+            "wss::discovery=127.0.0.1:{port};tls_roots={};connect_timeout=200;",
+            ca.display()
+        ))
+        .unwrap();
+        let err = builder.build().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::DiscoveryUnavailable, "{}", err.msg());
+    }
+
+    #[test]
+    fn connector_managed_methods_enforce_mode_and_wire_discovery_client() {
+        let ca = test_ca_pem_path();
+        let roots = Arc::new(
+            crate::discovery::tls::TlsRootsReloader::new(
+                Some(ca.clone()),
+                None,
+                CertificateAuthority::PemFile,
+            )
+            .expect("test CA roots"),
+        );
+
+        // Managed connector methods fail closed on a static connector.
+        let static_conn = SenderBuilder::from_conf("ws::addr=127.0.0.1:9000;")
+            .unwrap()
+            .build_qwp_ws_connector()
+            .unwrap();
+        let stub_refused = Arc::new(StubDiscoveryClient::new(|| DiscoveryOutcome::Refused {
+            error_code: None,
+            reason: ReasonCode::IdentityConflict,
+            http_status: Some(403),
+            detail: "denied".to_owned(),
+        }));
+        let inputs = sender::qwp_ws::ManagedQwpWsInputs {
+            client: Arc::clone(&stub_refused) as Arc<dyn DiscoveryClient>,
+            roots: Arc::clone(&roots),
+            attach_delay: sender::qwp_ws::QWP_WS_DISCOVERY_WATCH_ATTACH_DELAY,
+        };
+        let abort = LookupAbortHandle::new();
+        assert_eq!(
+            static_conn
+                .connect_round_managed_standalone(None)
+                .err()
+                .expect("static standalone managed connect must fail")
+                .code(),
+            ErrorCode::ConfigError
+        );
+        assert_eq!(
+            static_conn
+                .connect_round_managed_pooled(&inputs, None, &abort, None)
+                .err()
+                .expect("static pooled managed connect must fail")
+                .code(),
+            ErrorCode::ConfigError
+        );
+        let conn_events = Arc::new(conn_events::ConnectionEventSource::disabled());
+        let rejection_sink = Arc::new(rejection_events::RejectionEventSource::logging_default());
+        assert_eq!(
+            static_conn
+                .connect_sfa_managed_background_with_pool_slot(
+                    inputs.clone(),
+                    None,
+                    &[],
+                    &[],
+                    Arc::clone(&conn_events),
+                    Arc::clone(&rejection_sink),
+                    false,
+                )
+                .err()
+                .expect("static sfa managed connect must fail")
+                .code(),
+            ErrorCode::ConfigError
+        );
+        assert_eq!(stub_refused.lookup_calls.load(Ordering::SeqCst), 0);
+
+        // Discovery connector wires ManagedQwpWsInputs through both pooled round and pooled SFA paths.
+        let disc_conn = SenderBuilder::from_conf(format!(
+            "wss::discovery=127.0.0.1:9093;tls_roots={};connect_timeout=500;",
+            ca.display()
+        ))
+        .unwrap()
+        .build_qwp_ws_connector()
+        .unwrap();
+        assert!(disc_conn.is_discovery());
+        assert_eq!(disc_conn.endpoint_count(), 0);
+        assert_eq!(
+            disc_conn.request_durable_ack(),
+            conf::DurableAckTiers::LegacyReplicated
+        );
+
+        let err = disc_conn
+            .connect_round_managed_pooled(&inputs, None, &abort, None)
+            .err()
+            .expect("refused lookup must fail fast");
+        assert_eq!(err.code(), ErrorCode::DiscoveryRefused);
+        assert_eq!(stub_refused.lookup_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stub_refused.watch_calls.load(Ordering::SeqCst), 1);
+
+        let err = disc_conn
+            .connect_sfa_managed_background_with_pool_slot(
+                inputs,
+                Some("pool-slot-0"),
+                &[],
+                &[],
+                conn_events,
+                rejection_sink,
+                false,
+            )
+            .err()
+            .expect("refused lookup must fail fast on sync pooled SFA connect");
+        assert_eq!(err.code(), ErrorCode::DiscoveryRefused);
+        assert_eq!(stub_refused.lookup_calls.load(Ordering::SeqCst), 2);
+    }
+}
 
 #[cfg(all(test, feature = "_sync-sender", not(feature = "_discovery")))]
 mod non_discovery_conf_tests {

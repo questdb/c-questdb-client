@@ -291,10 +291,10 @@ impl ColumnConn {
             durable_ack_tiers: raw.durable_ack_tiers,
             durable_ack_keepalive_interval: raw.durable_ack_keepalive_interval,
             last_durable_keepalive_ping: None,
-            discovered_endpoint: None,
-            bound_binding: None,
-            is_discovery: false,
-            close_flush_timeout: Duration::ZERO,
+            discovered_endpoint: raw.discovered_endpoint,
+            bound_binding: raw.bound_binding,
+            is_discovery: raw.is_discovery,
+            close_flush_timeout: raw.close_flush_timeout,
         })
     }
 
@@ -350,8 +350,6 @@ impl ColumnConn {
     }
 
     /// Discovered `(host, port)` for this connection in managed mode.
-    // Wired into `DirectSenderCore` and pool connection events in follow-up integration.
-    #[allow(dead_code)]
     pub(crate) fn discovered_endpoint(&self) -> Option<(&str, &str)> {
         self.discovered_endpoint
             .as_ref()
@@ -359,22 +357,18 @@ impl ColumnConn {
     }
 
     /// Coordinator binding verified during the managed HTTP 101 upgrade.
-    // Wired into `DirectSenderCore` and parked-writer invalidation in follow-up integration.
-    #[allow(dead_code)]
     pub(crate) fn bound_binding(&self) -> Option<&Arc<Binding>> {
         self.bound_binding.as_ref()
     }
 
     /// `true` when this connection was opened via coordinator discovery.
-    // Wired into `DirectSenderCore` and pool discovery handling in follow-up integration.
+    // Consumed by pooled discovery lifecycle handling in `db.rs`.
     #[allow(dead_code)]
     pub(crate) fn is_discovery(&self) -> bool {
         self.is_discovery
     }
 
     /// Configured close-time flush timeout for drop-time commit capping.
-    // Wired into `DirectSenderCore` and drop-time commit capping in follow-up integration.
-    #[allow(dead_code)]
     pub(crate) fn close_flush_timeout(&self) -> Duration {
         self.close_flush_timeout
     }
@@ -1165,7 +1159,12 @@ impl ColumnConn {
                 }
                 Err(FrameError::Incomplete) => {
                     self.arm_blocking_timeouts(deadline, None)?;
-                    self.fill_leftover()?;
+                    let map_timeout = deadline.is_some_and(|d| {
+                        self.is_discovery || matches!(d.kind, WaitTimeoutKind::SlotAck)
+                    });
+                    if !self.read_into_leftover(map_timeout)? {
+                        self.remaining_or_timeout(deadline)?;
+                    }
                 }
                 Err(FrameError::Protocol(msg)) => {
                     return Err(self.latch(error::fmt!(
@@ -1195,13 +1194,28 @@ impl ColumnConn {
                     )));
                 }
             };
-            let n = read_res.map_err(|e| {
-                self.latch(error::fmt!(
-                    SocketError,
-                    "QWP/WebSocket socket read failed: {}",
-                    e
-                ))
-            })?;
+            let map_timeout = deadline
+                .is_some_and(|d| self.is_discovery || matches!(d.kind, WaitTimeoutKind::SlotAck));
+            let n = match read_res {
+                Ok(n) => n,
+                Err(e)
+                    if map_timeout
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    self.remaining_or_timeout(deadline)?;
+                    continue;
+                }
+                Err(e) => {
+                    return Err(self.latch(error::fmt!(
+                        SocketError,
+                        "QWP/WebSocket socket read failed: {}",
+                        e
+                    )));
+                }
+            };
             if n == 0 {
                 return Err(self.latch(error::fmt!(
                     SocketError,
@@ -1243,11 +1257,6 @@ impl ColumnConn {
                 e
             ))),
         }
-    }
-
-    /// Read at least one more byte from the socket into `leftover`.
-    fn fill_leftover(&mut self) -> Result<()> {
-        self.read_into_leftover(false).map(|_| ())
     }
 
     /// Read at least one more byte from the socket into `leftover`. With
@@ -3750,5 +3759,84 @@ mod tests {
         assert!(matches!(chosen.kind, WaitTimeoutKind::SyncAckNoProgress));
 
         assert!(WaitDeadline::earlier(None, None).is_none());
+    }
+
+    #[test]
+    fn from_round_stream_wires_managed_metadata_and_preserves_static_defaults() {
+        let (client_static, _peer_static) = loopback_pair();
+        let static_raw = RawQwpWsRoundStream {
+            endpoint_idx: 2,
+            stream: WsStream::Plain(
+                crate::ws::nosigpipe::NoSigpipeTcp::new(client_static).expect("nosigpipe static"),
+            ),
+            leftover: Vec::new(),
+            max_buf_size: 1 << 20,
+            request_timeout: Duration::from_secs(30),
+            durable_ack_tiers: DurableAckTiers::Local,
+            durable_ack_keepalive_interval: Duration::from_millis(200),
+            discovered_endpoint: None,
+            bound_binding: None,
+            is_discovery: false,
+            close_flush_timeout: Duration::ZERO,
+        };
+        let static_conn = ColumnConn::from_round_stream(static_raw).expect("static conn");
+        assert_eq!(static_conn.endpoint_idx(), 2);
+        assert!(!static_conn.is_discovery());
+        assert_eq!(static_conn.discovered_endpoint(), None);
+        assert!(static_conn.bound_binding().is_none());
+        assert_eq!(static_conn.close_flush_timeout(), Duration::ZERO);
+        assert!(
+            static_conn
+                .validate_ack_level(AckLevel::LocalDurable)
+                .is_ok()
+        );
+
+        let (client_managed, _peer_managed) = loopback_pair();
+        let binding = Arc::new(test_binding());
+        let managed_raw = RawQwpWsRoundStream {
+            endpoint_idx: 0,
+            stream: WsStream::Plain(
+                crate::ws::nosigpipe::NoSigpipeTcp::new(client_managed).expect("nosigpipe managed"),
+            ),
+            leftover: Vec::new(),
+            max_buf_size: 512 * 1024,
+            request_timeout: Duration::from_secs(12),
+            durable_ack_tiers: DurableAckTiers::LegacyReplicated,
+            durable_ack_keepalive_interval: Duration::from_millis(250),
+            discovered_endpoint: Some(("primary.internal".to_owned(), "9000".to_owned())),
+            bound_binding: Some(Arc::clone(&binding)),
+            is_discovery: true,
+            close_flush_timeout: Duration::from_millis(750),
+        };
+        let managed_conn = ColumnConn::from_round_stream(managed_raw).expect("managed conn");
+        assert_eq!(managed_conn.endpoint_idx(), 0);
+        assert!(managed_conn.is_discovery());
+        assert_eq!(
+            managed_conn.discovered_endpoint(),
+            Some(("primary.internal", "9000"))
+        );
+        assert_eq!(managed_conn.bound_binding(), Some(&binding));
+        assert_eq!(
+            managed_conn.close_flush_timeout(),
+            Duration::from_millis(750)
+        );
+        let err = managed_conn
+            .validate_ack_level(AckLevel::LocalDurable)
+            .unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::InvalidApiCall);
+        assert!(managed_conn.validate_ack_level(AckLevel::Durable).is_ok());
+
+        let core = crate::ingress::column_sender::DirectSenderCore::new(
+            managed_conn,
+            crate::ingress::SymbolGlobalDict::new(),
+            crate::ingress::column_sender::encoder::EncodeScratch::new(),
+            false,
+        );
+        assert_eq!(core.close_flush_timeout(), Duration::from_millis(750));
+        assert_eq!(
+            core.discovered_endpoint(),
+            Some(("primary.internal", "9000"))
+        );
+        assert_eq!(core.bound_binding(), Some(&binding));
     }
 }

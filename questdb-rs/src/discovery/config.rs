@@ -1631,11 +1631,21 @@ mod tests {
         );
         assert!(dbg.contains("<redacted>"));
 
-        // Standalone writer fails closed with ConfigError.
-        let err = assert_config_err_redacted(builder.build());
+        // Standalone writer now enters managed discovery connect, failing closed
+        // on the non-existent tls_roots with a redacted TlsError (never echoing
+        // the raw path or secret token).
+        let err = builder
+            .build()
+            .expect_err("standalone discovery build must fail on non-existent tls_roots");
+        assert_eq!(err.code(), ErrorCode::TlsError, "msg: {}", err.msg());
         assert!(
-            err.msg().contains("sender_pool_min=0"),
-            "msg: {}",
+            !err.msg().contains(SECRET),
+            "TlsError leaked secret: {}",
+            err.msg()
+        );
+        assert!(
+            !err.msg().contains(SECRET_PATH),
+            "TlsError leaked path: {}",
             err.msg()
         );
 
