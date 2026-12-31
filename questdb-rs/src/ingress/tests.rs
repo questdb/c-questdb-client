@@ -2058,3 +2058,56 @@ fn qwp_ws_connector_rejects_static_auth_added_after_token_provider() {
     assert_eq!(err.code(), ErrorCode::ConfigError);
     assert!(err.msg().contains("qwp_ws_token_provider"));
 }
+
+#[cfg(feature = "sync-sender-qwp-ws")]
+#[test]
+fn qwpws_error_inbox_capacity_upper_bound_rejected() {
+    SenderBuilder::from_conf(format!(
+        "ws::addr=localhost:9000;error_inbox_capacity={};",
+        1usize << 20
+    ))
+    .unwrap();
+
+    for oversized in [
+        (1usize << 20) + 1,
+        1_000_000_000_000_000u64 as usize,
+        isize::MAX as usize,
+        (isize::MAX as usize) + 1,
+        usize::MAX,
+    ] {
+        let conf = format!(
+            "ws::addr=127.0.0.1:1;error_inbox_capacity={oversized};initial_connect_retry=async;"
+        );
+        let err = SenderBuilder::from_conf(&conf)
+            .expect_err(&format!("expected ConfigError for capacity {oversized}"));
+        assert_eq!(err.code(), ErrorCode::ConfigError, "capacity={oversized}");
+    }
+}
+
+#[cfg(feature = "sync-sender-qwp-ws")]
+#[test]
+fn qwpws_connection_listener_inbox_capacity_bounds() {
+    use std::sync::Arc;
+
+    let noop = || Arc::new(|_: &crate::ingress::ConnectionEvent| {});
+
+    for valid in [0usize, 1, 64, 1 << 20] {
+        SenderBuilder::from_conf("ws::addr=127.0.0.1:9000;")
+            .unwrap()
+            .connection_listener(noop(), valid)
+            .unwrap_or_else(|e| panic!("valid capacity {valid} rejected: {e}"));
+    }
+
+    for oversized in [
+        (1usize << 20) + 1,
+        isize::MAX as usize,
+        (isize::MAX as usize) + 1,
+        usize::MAX,
+    ] {
+        let err = SenderBuilder::from_conf("ws::addr=127.0.0.1:9000;")
+            .unwrap()
+            .connection_listener(noop(), oversized)
+            .expect_err(&format!("expected ConfigError for capacity {oversized}"));
+        assert_eq!(err.code(), ErrorCode::ConfigError, "capacity={oversized}");
+    }
+}

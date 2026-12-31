@@ -4265,7 +4265,9 @@ impl PendingDurableFrame {
 impl SenderErrorLog {
     fn new(capacity: usize) -> Self {
         Self {
-            errors: VecDeque::with_capacity(capacity),
+            // Grow lazily up to `capacity` so large configured bounds do not
+            // preallocate megabytes on healthy connections or risk overflow.
+            errors: VecDeque::new(),
             pending: Arc::new(AtomicBool::new(false)),
             capacity,
             dropped_total: 0,
@@ -4352,7 +4354,8 @@ fn sender_error_overlaps(error: &QwpWsSenderError, from_fsn: u64, to_fsn: u64) -
 impl DriverEventRing {
     fn new(capacity: usize) -> Self {
         Self {
-            events: VecDeque::with_capacity(capacity),
+            // Grow lazily up to `capacity` (same rationale as `SenderErrorLog`).
+            events: VecDeque::new(),
             capacity,
             dropped_total: 0,
         }
@@ -10500,6 +10503,26 @@ mod tests {
         assert_eq!(log.poll(), None);
         assert_eq!(log.poll_notification(), None);
         assert_eq!(log.dropped_total(), 1);
+    }
+
+    #[test]
+    fn event_ring_and_error_log_allocate_lazily_without_capacity_overflow() {
+        for cap in [1usize, 1 << 20, (isize::MAX as usize) + 1, usize::MAX] {
+            let mut ring = DriverEventRing::new(cap);
+            ring.push(DriverEvent::Published { fsn: 1 });
+            assert_eq!(
+                ring.pop(),
+                Some(DriverEvent::Published { fsn: 1 }),
+                "cap={cap}"
+            );
+            assert_eq!(ring.dropped_total(), 0, "cap={cap}");
+
+            let mut log = SenderErrorLog::new(cap);
+            log.push(sender_error(1));
+            assert_eq!(log.poll(), Some(sender_error(1)), "cap={cap}");
+            assert_eq!(log.poll_notification(), Some(sender_error(1)), "cap={cap}");
+            assert_eq!(log.dropped_total(), 0, "cap={cap}");
+        }
     }
 
     #[test]
