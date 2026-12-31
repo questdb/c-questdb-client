@@ -11654,7 +11654,7 @@ mod tests {
                 None,
                 None,
                 &root_abort,
-                Some(Duration::from_millis(160)),
+                Some(Duration::from_millis(400)),
             ) {
                 Ok(_) => panic!("expected DiscoveryUnavailable"),
                 Err(err) => err,

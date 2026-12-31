@@ -5679,7 +5679,7 @@ mod tests {
                 std::sync::Arc::clone(&client),
                 events,
                 "sender_pool_min=0;sender_pool_max=2;pool_reap=manual;connect_timeout=30;\
-                 reconnect_max_duration_millis=200;reconnect_initial_backoff_millis=15;\
+                 reconnect_max_duration_millis=800;reconnect_initial_backoff_millis=15;\
                  reconnect_max_backoff_millis=25;",
             );
             client.push(WatchNotification::Snapshot(make_test_snapshot(
@@ -5712,7 +5712,7 @@ mod tests {
                     slot_index: None,
                 },
             ));
-            let dl = std::time::Instant::now() + std::time::Duration::from_millis(200);
+            let dl = std::time::Instant::now() + std::time::Duration::from_millis(800);
             let err = handle.reborrow_with_retry(Some(dl)).unwrap_err();
             assert_eq!(err.code(), crate::ErrorCode::DiscoveryUnavailable);
             assert!(

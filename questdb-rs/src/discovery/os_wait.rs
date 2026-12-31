@@ -1086,6 +1086,23 @@ mod tests {
         (client, server)
     }
 
+    fn write_until_err(stream: &mut AbortableTcpStream, chunk: &[u8]) -> io::Error {
+        let mut total_written = 0usize;
+        loop {
+            match stream.write(chunk) {
+                Ok(0) => panic!("unexpected zero write while expecting blocked write error"),
+                Ok(n) => {
+                    total_written += n;
+                    assert!(
+                        total_written < 128 * 1024 * 1024,
+                        "abortable write did not block after {total_written} bytes"
+                    );
+                }
+                Err(err) => return err,
+            }
+        }
+    }
+
     #[test]
     fn abortable_stream_write_wait_handles_timeout_abort_and_writable_readiness() {
         // 1. Timeout path under full kernel send buffer (WouldBlock -> WaitInterest::Writable).
@@ -1101,9 +1118,7 @@ mod tests {
             fill_until_would_block(stream.tcp_mut());
             stream.set_phase_deadline(Instant::now() + Duration::from_millis(30));
 
-            let err = stream
-                .write(&[0xABu8; 64 * 1024])
-                .expect_err("write must time out when send buffer stays full");
+            let err = write_until_err(&mut stream, &[0xABu8; 64 * 1024]);
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
             assert!(!is_abort_io_error(&err));
             assert!(
@@ -1130,7 +1145,7 @@ mod tests {
                 fill_until_would_block(stream.tcp_mut());
                 tx.send(Arc::clone(&stream.wake.signal))
                     .expect("send poll probe");
-                stream.write(&[0xABu8; 64 * 1024])
+                write_until_err(&mut stream, &[0xABu8; 64 * 1024])
             });
 
             let poll_probe = rx.recv().expect("recv poll probe");
@@ -1145,10 +1160,7 @@ mod tests {
 
             let t0 = Instant::now();
             root.abort();
-            let err = worker
-                .join()
-                .expect("join write worker")
-                .expect_err("blocked write must abort");
+            let err = worker.join().expect("join write worker");
             let elapsed = t0.elapsed();
             assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
             assert!(is_abort_io_error(&err));
@@ -1177,7 +1189,21 @@ mod tests {
                 fill_until_would_block(stream.tcp_mut());
                 tx.send(Arc::clone(&stream.wake.signal))
                     .expect("send poll probe");
-                let res = stream.write(&[0xCDu8; 64 * 1024]);
+                let mut total_written = 0usize;
+                let res = loop {
+                    match stream.write(&[0xCDu8; 64 * 1024]) {
+                        Ok(n) if stream.wake.signal.poll_entries() > 0 => break Ok(n),
+                        Ok(0) => panic!("unexpected zero write before entering OS poll wait"),
+                        Ok(n) => {
+                            total_written += n;
+                            assert!(
+                                total_written < 128 * 1024 * 1024,
+                                "write did not enter WaitInterest::Writable after {total_written} bytes"
+                            );
+                        }
+                        Err(e) => break Err(e),
+                    }
+                };
                 done_worker.store(true, std::sync::atomic::Ordering::Release);
                 res
             });

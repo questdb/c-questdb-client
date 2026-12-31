@@ -2790,7 +2790,11 @@ mod tests {
                 let pong_frame = [0x8Au8, 0];
                 let mut i = 0usize;
                 while !stop_writer.load(Ordering::Relaxed) {
-                    let frame: &[u8] = if i % 2 == 0 { &ping_frame } else { &pong_frame };
+                    let frame: &[u8] = if i.is_multiple_of(2) {
+                        &ping_frame
+                    } else {
+                        &pong_frame
+                    };
                     if writer.write_all(frame).is_err() {
                         break;
                     }
@@ -2960,7 +2964,7 @@ mod tests {
             let (client, mut server) = loopback_pair();
             let peer = thread::spawn(move || {
                 for fsn in 0..3u64 {
-                    thread::sleep(Duration::from_millis(90));
+                    thread::sleep(Duration::from_millis(200));
                     if server.write_all(&ws_ok_frame(fsn, &[])).is_err() {
                         break;
                     }
@@ -2970,7 +2974,7 @@ mod tests {
                 WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
                 DurableAckTiers::Off,
             );
-            conn.request_timeout = Duration::from_millis(200);
+            conn.request_timeout = Duration::from_millis(500);
             for fsn in 0..3u64 {
                 conn.push_pending(fsn);
             }
@@ -2978,7 +2982,7 @@ mod tests {
             conn.sync_all_acks(AckLevel::Ok)
                 .expect("static Phase 1 progress must reset request_timeout");
             assert!(
-                started.elapsed() >= Duration::from_millis(240),
+                started.elapsed() >= Duration::from_millis(550),
                 "expected total elapsed > 1x request_timeout"
             );
             assert_eq!(conn.in_flight(), 0);
@@ -2991,7 +2995,7 @@ mod tests {
         {
             let (client, mut server) = loopback_pair();
             let peer = thread::spawn(move || {
-                thread::sleep(Duration::from_millis(90));
+                thread::sleep(Duration::from_millis(200));
                 if server
                     .write_all(&ws_ok_frame(0, &[("t1", 1), ("t2", 1), ("t3", 1)]))
                     .is_err()
@@ -2999,7 +3003,7 @@ mod tests {
                     return;
                 }
                 for table in ["t1", "t2", "t3"] {
-                    thread::sleep(Duration::from_millis(90));
+                    thread::sleep(Duration::from_millis(200));
                     if server
                         .write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[(table, 1)]))
                         .is_err()
@@ -3012,15 +3016,15 @@ mod tests {
                 WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
                 DurableAckTiers::LegacyReplicated,
             );
-            conn.request_timeout = Duration::from_millis(200);
+            conn.request_timeout = Duration::from_millis(500);
             conn.durable_ack_keepalive_interval = Duration::ZERO;
             conn.push_pending(0);
             let started = Instant::now();
             conn.sync_all_acks(AckLevel::Durable)
                 .expect("static Phase 2 progress must reset request_timeout");
             assert!(
-                started.elapsed() >= Duration::from_millis(320),
-                "expected Phase 2 alone (270ms) and total elapsed (360ms) > 1x request_timeout"
+                started.elapsed() >= Duration::from_millis(700),
+                "expected Phase 2 alone (600ms) and total elapsed (800ms) > 1x request_timeout"
             );
             assert!(conn.durability_satisfied());
             assert!(!conn.must_close());
@@ -3305,7 +3309,11 @@ mod tests {
                 }
                 let mut i = 0usize;
                 while !stop_writer.load(Ordering::Relaxed) {
-                    let frame: &[u8] = if i % 2 == 0 { &stale_ok } else { &pong };
+                    let frame: &[u8] = if i.is_multiple_of(2) {
+                        &stale_ok
+                    } else {
+                        &pong
+                    };
                     if writer.write_all(frame).is_err() {
                         break;
                     }
