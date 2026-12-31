@@ -1652,7 +1652,7 @@ pub(crate) fn connection_listener_from_c(
 pub unsafe extern "C" fn questdb_db_connect_with_event_handler(
     conf: *const c_char,
     conf_len: size_t,
-    callback: questdb_connection_event_cb,
+    callback: Option<questdb_connection_event_cb>,
     user_data: *mut c_void,
     inbox_capacity: size_t,
     err_out: *mut *mut questdb_error,
@@ -1660,6 +1660,18 @@ pub unsafe extern "C" fn questdb_db_connect_with_event_handler(
     let conf = match unsafe { name_str(conf, conf_len, err_out) } {
         Some(s) => s,
         None => return std::ptr::null_mut(),
+    };
+    let Some(callback) = callback else {
+        unsafe {
+            set_err_out_from_error(
+                err_out,
+                Error::new(
+                    ErrorCode::InvalidApiCall,
+                    "questdb_db_connect_with_event_handler requires non-NULL callback".to_string(),
+                ),
+            );
+        }
+        return std::ptr::null_mut();
     };
     let listener = connection_listener_from_c(callback, user_data);
     match QuestDb::connect_with_listener(conf, listener, inbox_capacity) {
@@ -6832,5 +6844,219 @@ mod tests {
         let retried = retried.expect("retry import struct");
         assert_eq!(retried.num_columns(), 1);
         assert_eq!(retried.num_rows(), 2);
+    }
+
+    #[test]
+    fn pool_and_direct_sender_guard_null_oversized_and_redacted_utf8() {
+        unsafe fn err_code_and_msg(err: *mut questdb_error) -> (u32, String) {
+            assert!(!err.is_null(), "expected non-NULL error");
+            let code = unsafe { crate::questdb_error_get_code(err) as u32 };
+            let mut len = 0;
+            let ptr = unsafe { crate::questdb_error_msg(err, &mut len) };
+            let msg = if len == 0 {
+                String::new()
+            } else {
+                unsafe {
+                    std::str::from_utf8(slice::from_raw_parts(ptr as *const u8, len))
+                        .unwrap()
+                        .to_string()
+                }
+            };
+            unsafe { crate::questdb_error_free(err) };
+            (code, msg)
+        }
+
+        unsafe {
+            // NULL pool reap/close safety
+            assert_eq!(questdb_db_reap_idle(std::ptr::null_mut()), 0);
+            questdb_db_close(std::ptr::null_mut());
+
+            // NULL opts on qwp_direct_sender_from_opts
+            let mut err = std::ptr::null_mut();
+            assert!(qwp_direct_sender_from_opts(std::ptr::null(), &mut err).is_null());
+            assert_eq!(
+                err_code_and_msg(err).0,
+                line_sender_error_code::line_sender_error_invalid_api_call as u32
+            );
+
+            // NULL callback on questdb_db_connect_with_event_handler -> InvalidApiCall
+            let valid_conf = b"wss::discovery=coord1.internal:9093;sender_pool_min=0;";
+            err = std::ptr::null_mut();
+            assert!(
+                questdb_db_connect_with_event_handler(
+                    valid_conf.as_ptr() as *const c_char,
+                    valid_conf.len(),
+                    None,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut err,
+                )
+                .is_null()
+            );
+            assert_eq!(
+                err_code_and_msg(err).0,
+                line_sender_error_code::line_sender_error_invalid_api_call as u32
+            );
+
+            unsafe extern "C" fn dummy_cb(
+                _user_data: *mut c_void,
+                _event: *const questdb_connection_event,
+            ) {
+            }
+
+            // (NULL, len>0) and len > isize::MAX across all connect* and direct_sender_from_conf
+            let oversized_ptr = b"x".as_ptr() as *const c_char;
+            let oversized_len = (isize::MAX as usize) + 1;
+            for (ptr, len) in [(std::ptr::null(), 4usize), (oversized_ptr, oversized_len)] {
+                err = std::ptr::null_mut();
+                assert!(questdb_db_connect(ptr, len, &mut err).is_null());
+                assert_eq!(
+                    err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                err = std::ptr::null_mut();
+                assert!(questdb_db_connect_ex(ptr, len, std::ptr::null(), &mut err).is_null());
+                assert_eq!(
+                    err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                err = std::ptr::null_mut();
+                assert!(
+                    questdb_db_connect_with_event_handler(
+                        ptr,
+                        len,
+                        Some(dummy_cb),
+                        std::ptr::null_mut(),
+                        0,
+                        &mut err,
+                    )
+                    .is_null()
+                );
+                assert_eq!(
+                    err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                err = std::ptr::null_mut();
+                assert!(
+                    questdb_db_connect_with_handlers(
+                        ptr,
+                        len,
+                        None,
+                        std::ptr::null_mut(),
+                        0,
+                        None,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut err,
+                    )
+                    .is_null()
+                );
+                assert_eq!(
+                    err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                err = std::ptr::null_mut();
+                assert!(qwp_direct_sender_from_conf(ptr, len, &mut err).is_null());
+                assert_eq!(
+                    err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+            }
+
+            // Invalid UTF-8 echoes zero raw secret bytes across connect* and direct_sender_from_conf
+            let secret_bad = b"wss::discovery=coord:9093;password=POOL_SECRET_654\xff";
+            let bad_ptr = secret_bad.as_ptr() as *const c_char;
+            let bad_len = secret_bad.len();
+
+            err = std::ptr::null_mut();
+            assert!(questdb_db_connect(bad_ptr, bad_len, &mut err).is_null());
+            let (code, msg) = err_code_and_msg(err);
+            assert_eq!(
+                code,
+                line_sender_error_code::line_sender_error_invalid_utf8 as u32
+            );
+            assert!(!msg.contains("POOL_SECRET_654"), "leaked secret: {msg}");
+
+            err = std::ptr::null_mut();
+            assert!(questdb_db_connect_ex(bad_ptr, bad_len, std::ptr::null(), &mut err).is_null());
+            let (code, msg) = err_code_and_msg(err);
+            assert_eq!(
+                code,
+                line_sender_error_code::line_sender_error_invalid_utf8 as u32
+            );
+            assert!(!msg.contains("POOL_SECRET_654"), "leaked secret: {msg}");
+
+            err = std::ptr::null_mut();
+            assert!(
+                questdb_db_connect_with_event_handler(
+                    bad_ptr,
+                    bad_len,
+                    Some(dummy_cb),
+                    std::ptr::null_mut(),
+                    0,
+                    &mut err,
+                )
+                .is_null()
+            );
+            let (code, msg) = err_code_and_msg(err);
+            assert_eq!(
+                code,
+                line_sender_error_code::line_sender_error_invalid_utf8 as u32
+            );
+            assert!(!msg.contains("POOL_SECRET_654"), "leaked secret: {msg}");
+
+            err = std::ptr::null_mut();
+            assert!(
+                questdb_db_connect_with_handlers(
+                    bad_ptr,
+                    bad_len,
+                    None,
+                    std::ptr::null_mut(),
+                    0,
+                    None,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut err,
+                )
+                .is_null()
+            );
+            let (code, msg) = err_code_and_msg(err);
+            assert_eq!(
+                code,
+                line_sender_error_code::line_sender_error_invalid_utf8 as u32
+            );
+            assert!(!msg.contains("POOL_SECRET_654"), "leaked secret: {msg}");
+
+            err = std::ptr::null_mut();
+            assert!(qwp_direct_sender_from_conf(bad_ptr, bad_len, &mut err).is_null());
+            let (code, msg) = err_code_and_msg(err);
+            assert_eq!(
+                code,
+                line_sender_error_code::line_sender_error_invalid_utf8 as u32
+            );
+            assert!(!msg.contains("POOL_SECRET_654"), "leaked secret: {msg}");
+
+            // Feature 001 standalone discovery direct sender fails closed with ConfigError
+            let disc_write = b"wss::discovery=coord1.internal:9093;token=DIRECT_SECRET_321;";
+            err = std::ptr::null_mut();
+            assert!(
+                qwp_direct_sender_from_conf(
+                    disc_write.as_ptr() as *const c_char,
+                    disc_write.len(),
+                    &mut err,
+                )
+                .is_null()
+            );
+            let (code, msg) = err_code_and_msg(err);
+            assert_eq!(
+                code,
+                line_sender_error_code::line_sender_error_config_error as u32
+            );
+            assert!(!msg.contains("DIRECT_SECRET_321"), "leaked secret: {msg}");
+        }
     }
 }

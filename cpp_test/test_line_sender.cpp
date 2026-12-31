@@ -4688,3 +4688,309 @@ TEST_CASE("line_sender c uuid+long256+ipv4 reject ilp buffer")
     ::line_sender_buffer_free(buffer);
     ::line_sender_close(sender);
 }
+
+TEST_CASE("line_sender c utf8_init and opts guards reject NULL and oversized")
+{
+    const size_t oversized_len =
+        static_cast<size_t>(std::numeric_limits<std::ptrdiff_t>::max()) + 1u;
+
+    auto expect_err_code = [](line_sender_error*& err,
+                              line_sender_error_code expected_code) {
+        REQUIRE(err != nullptr);
+        CHECK(::line_sender_error_get_code(err) == expected_code);
+        size_t len = 0;
+        const char* msg = ::line_sender_error_msg(err, &len);
+        REQUIRE(msg != nullptr);
+        CHECK(len > 0);
+        std::string copy(msg, len);
+        ::line_sender_error_free(err);
+        err = nullptr;
+        return copy;
+    };
+
+    line_sender_error* err = nullptr;
+    line_sender_utf8 view{99, nullptr};
+
+    // NULL output struct pointer -> InvalidApiCall
+    CHECK_FALSE(::line_sender_utf8_init(nullptr, 0, nullptr, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+
+    // (buf == NULL, len > 0) -> InvalidApiCall
+    CHECK_FALSE(::line_sender_utf8_init(&view, 4, nullptr, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+
+    // len > isize::MAX -> InvalidApiCall
+    const char ok_buf[] = "abc";
+    CHECK_FALSE(::line_sender_utf8_init(&view, oversized_len, ok_buf, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+
+    // (buf == NULL, len == 0) -> accepted as empty string
+    CHECK(::line_sender_utf8_init(&view, 0, nullptr, &err));
+    CHECK(err == nullptr);
+    CHECK(view.len == 0);
+    CHECK(view.buf == nullptr);
+
+    // NULL output pointer on table_name_init and column_name_init
+    CHECK_FALSE(::line_sender_table_name_init(nullptr, 1, "t", &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+
+    CHECK_FALSE(::line_sender_column_name_init(nullptr, 1, "c", &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+
+    // (buf == NULL, len > 0) and len > isize::MAX on conf entry points
+    const line_sender_utf8 null_nonzero{5, nullptr};
+    const line_sender_utf8 oversized{oversized_len, ok_buf};
+    for (const line_sender_utf8& bad : {null_nonzero, oversized})
+    {
+        CHECK(::line_sender_opts_from_conf(bad, &err) == nullptr);
+        expect_err_code(err, line_sender_error_invalid_api_call);
+
+        CHECK(::line_sender_from_conf(bad, &err) == nullptr);
+        expect_err_code(err, line_sender_error_invalid_api_call);
+    }
+
+    // Raw invalid UTF-8 on conf entry points echoes zero secret bytes
+    static const unsigned char bad_conf_bytes[] = {
+        'w', 's', 's', ':', ':', 'd', 'i', 's', 'c', 'o', 'v', 'e',
+        'r', 'y', '=', 'c', 'o', 'o', 'r', 'd', ':', '9', '0', '9',
+        '3', ';', 't', 'o', 'k', 'e', 'n', '=', 'S', 'E', 'C', 'R',
+        'E', 'T', '_', 'L', 'S', '_', '9', '1', 0xff};
+    const line_sender_utf8 bad_conf{
+        sizeof(bad_conf_bytes), reinterpret_cast<const char*>(bad_conf_bytes)};
+
+    CHECK(::line_sender_opts_from_conf(bad_conf, &err) == nullptr);
+    {
+        const std::string msg =
+            expect_err_code(err, line_sender_error_invalid_utf8);
+        CHECK(msg.find("SECRET_LS_91") == std::string::npos);
+    }
+
+    CHECK(::line_sender_from_conf(bad_conf, &err) == nullptr);
+    {
+        const std::string msg =
+            expect_err_code(err, line_sender_error_invalid_utf8);
+        CHECK(msg.find("SECRET_LS_91") == std::string::npos);
+    }
+
+    // NULL opts rejected cleanly across setters and build
+    const line_sender_utf8 val = QDB_UTF8_LITERAL("val");
+    CHECK(::line_sender_build(nullptr, &err) == nullptr);
+    expect_err_code(err, line_sender_error_invalid_api_call);
+
+    CHECK_FALSE(::line_sender_opts_username(nullptr, val, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+    CHECK_FALSE(::line_sender_opts_password(nullptr, val, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+    CHECK_FALSE(::line_sender_opts_token(nullptr, val, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+    CHECK_FALSE(::line_sender_opts_token_x(nullptr, val, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+    CHECK_FALSE(::line_sender_opts_token_y(nullptr, val, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+    CHECK_FALSE(::line_sender_opts_owned_by(nullptr, val, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+    CHECK_FALSE(::line_sender_opts_tls_verify(nullptr, true, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+    CHECK_FALSE(
+        ::line_sender_opts_tls_ca(nullptr, line_sender_ca_webpki_roots, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+    CHECK_FALSE(::line_sender_opts_tls_roots(nullptr, val, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+    CHECK_FALSE(::line_sender_opts_tls_roots_password(nullptr, val, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+    CHECK_FALSE(
+        ::line_sender_opts_qwpws_progress(
+            nullptr, LINE_SENDER_QWPWS_PROGRESS_MANUAL, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+    CHECK_FALSE(::line_sender_opts_auth_timeout(nullptr, 1000, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+    CHECK_FALSE(::line_sender_opts_request_timeout(nullptr, 1000, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+    CHECK_FALSE(
+        ::line_sender_opts_connection_event_handler(
+            nullptr, nullptr, nullptr, 0, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+
+    // Live opts: invalid UTF-8 on setters echoes zero raw secret bytes and
+    // leaves the live opts usable after error.
+    const line_sender_utf8 disc_conf =
+        QDB_UTF8_LITERAL("wss::discovery=coord1.internal:9093;");
+    line_sender_opts* opts = ::line_sender_opts_from_conf(disc_conf, &err);
+    REQUIRE(opts != nullptr);
+    CHECK(err == nullptr);
+
+    static const unsigned char bad_val_bytes[] = {
+        'T', 'O', 'K', '_', 'R', 'E', 'D', 'A', 'C', 'T', '_', '7', 0x80};
+    const line_sender_utf8 bad_val{
+        sizeof(bad_val_bytes), reinterpret_cast<const char*>(bad_val_bytes)};
+
+    auto check_redacted_setter = [&](bool ok) {
+        CHECK_FALSE(ok);
+        const std::string msg =
+            expect_err_code(err, line_sender_error_invalid_utf8);
+        CHECK(msg.find("TOK_REDACT_7") == std::string::npos);
+    };
+    check_redacted_setter(::line_sender_opts_token(opts, bad_val, &err));
+    check_redacted_setter(::line_sender_opts_password(opts, bad_val, &err));
+    check_redacted_setter(::line_sender_opts_tls_roots(opts, bad_val, &err));
+    check_redacted_setter(
+        ::line_sender_opts_tls_roots_password(opts, bad_val, &err));
+    check_redacted_setter(::line_sender_opts_owned_by(opts, bad_val, &err));
+
+    // (NULL, len>0) and oversized on live opts setter -> InvalidApiCall
+    CHECK_FALSE(::line_sender_opts_token(opts, null_nonzero, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+    CHECK_FALSE(::line_sender_opts_token(opts, oversized, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+
+    // NULL callback on live opts -> InvalidApiCall
+    CHECK_FALSE(
+        ::line_sender_opts_connection_event_handler(
+            opts, nullptr, nullptr, 0, &err));
+    expect_err_code(err, line_sender_error_invalid_api_call);
+
+    // Post-failure state: opts remains valid and accepts valid setters.
+    CHECK(::line_sender_opts_request_timeout(opts, 15000, &err));
+    CHECK(err == nullptr);
+
+    ::line_sender_opts_free(opts);
+}
+
+TEST_CASE("line_sender ws and wss request_timeout in C and C++")
+{
+    line_sender_error* err = nullptr;
+
+    // C API: ws::, wss::, and wss::discovery= accept non-zero request_timeout
+    // and reject 0 with ConfigError.
+    const char* qwp_confs[] = {
+        "ws::addr=127.0.0.1:9000;",
+        "wss::addr=127.0.0.1:9000;",
+        "wss::discovery=coord1.internal:9093;",
+    };
+    for (const char* conf_cstr : qwp_confs)
+    {
+        CAPTURE(conf_cstr);
+        const line_sender_utf8 conf{std::strlen(conf_cstr), conf_cstr};
+        line_sender_opts* opts = ::line_sender_opts_from_conf(conf, &err);
+        REQUIRE(opts != nullptr);
+        CHECK(err == nullptr);
+
+        // Zero rejected first so we prove the zero-timeout branch (not
+        // duplicate-set) fires and leaves opts unmodified for the valid call.
+        CHECK_FALSE(::line_sender_opts_request_timeout(opts, 0, &err));
+        REQUIRE(err != nullptr);
+        CHECK(
+            ::line_sender_error_get_code(err) ==
+            line_sender_error_config_error);
+        ::line_sender_error_free(err);
+        err = nullptr;
+
+        CHECK(::line_sender_opts_request_timeout(opts, 45000, &err));
+        CHECK(err == nullptr);
+
+        ::line_sender_opts_free(opts);
+    }
+
+    // C API: TCP still rejects request_timeout with ConfigError.
+    {
+        const line_sender_utf8 tcp_conf =
+            QDB_UTF8_LITERAL("tcp::addr=127.0.0.1:9009;");
+        line_sender_opts* opts = ::line_sender_opts_from_conf(tcp_conf, &err);
+        REQUIRE(opts != nullptr);
+        CHECK(err == nullptr);
+
+        CHECK_FALSE(::line_sender_opts_request_timeout(opts, 5000, &err));
+        REQUIRE(err != nullptr);
+        CHECK(
+            ::line_sender_error_get_code(err) ==
+            line_sender_error_config_error);
+        ::line_sender_error_free(err);
+        err = nullptr;
+
+        ::line_sender_opts_free(opts);
+    }
+
+    // C++ builder: ws::, wss::, and wss::discovery= accept request_timeout via
+    // connect string or setter, reject duplicate or 0, and keep TCP rejected.
+    {
+        auto ws_conf_opts = questdb::ingress::opts::from_conf(
+            "ws::addr=127.0.0.1:9000;request_timeout=45000;");
+        bool dup_threw = false;
+        try
+        {
+            ws_conf_opts.request_timeout(12000);
+        }
+        catch (const questdb::ingress::line_sender_error& e)
+        {
+            dup_threw = true;
+            CHECK(
+                e.code() ==
+                questdb::ingress::line_sender_error_code::config_error);
+        }
+        CHECK(dup_threw);
+
+        (void)questdb::ingress::opts::from_conf(
+            "wss::addr=127.0.0.1:9000;request_timeout=45000;");
+        (void)questdb::ingress::opts::from_conf(
+            "wss::discovery=coord1.internal:9093;request_timeout=45000;");
+
+        auto ws_opts =
+            questdb::ingress::opts::from_conf("ws::addr=127.0.0.1:9000;");
+        ws_opts.request_timeout(12000);
+
+        auto wss_opts =
+            questdb::ingress::opts::from_conf("wss::addr=127.0.0.1:9000;");
+        wss_opts.request_timeout(12000);
+
+        auto disc_opts = questdb::ingress::opts::from_conf(
+            "wss::discovery=coord1.internal:9093;");
+        disc_opts.request_timeout(12000);
+
+        auto ws_zero_opts =
+            questdb::ingress::opts::from_conf("ws::addr=127.0.0.1:9000;");
+        bool zero_threw = false;
+        try
+        {
+            ws_zero_opts.request_timeout(0);
+        }
+        catch (const questdb::ingress::line_sender_error& e)
+        {
+            zero_threw = true;
+            CHECK(
+                e.code() ==
+                questdb::ingress::line_sender_error_code::config_error);
+        }
+        CHECK(zero_threw);
+
+        bool zero_conf_threw = false;
+        try
+        {
+            (void)questdb::ingress::opts::from_conf(
+                "ws::addr=127.0.0.1:9000;request_timeout=0;");
+        }
+        catch (const questdb::ingress::line_sender_error& e)
+        {
+            zero_conf_threw = true;
+            CHECK(
+                e.code() ==
+                questdb::ingress::line_sender_error_code::config_error);
+        }
+        CHECK(zero_conf_threw);
+
+        auto tcp_opts =
+            questdb::ingress::opts::from_conf("tcp::addr=127.0.0.1:9009;");
+        bool tcp_threw = false;
+        try
+        {
+            tcp_opts.request_timeout(5000);
+        }
+        catch (const questdb::ingress::line_sender_error& e)
+        {
+            tcp_threw = true;
+            CHECK(
+                e.code() ==
+                questdb::ingress::line_sender_error_code::config_error);
+        }
+        CHECK(tcp_threw);
+    }
+}

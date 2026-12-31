@@ -91,6 +91,7 @@ def run_cpp_tests():
     exe_suffix = '.exe' if platform.system() == 'Windows' else ''
     cpp_tests = [
         'test_line_sender',
+        'test_discovery',
         'test_reader_offline',
         'test_reader_mock',
         'test_reader_static_exit',

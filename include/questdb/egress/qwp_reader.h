@@ -260,11 +260,13 @@ qwp_reader* qwp_reader_from_env(questdb_error** err_out);
  * to the reader that would otherwise dangle.
  *
  * As defense-in-depth, the library detects this via an atomic active-flag
- * compare-and-swap. On detection it prints a diagnostic to stderr and
- * **leaks the reader** (handle and underlying socket) rather than freeing
- * it — leaking is finite and safe; freeing here would let the next
- * allocation alias the live cursor's reference and cause silent memory
- * corruption. Free the cursor / query first to avoid the leak.
+ * compare-and-swap. On detection it aborts any standalone discovery watch,
+ * emits a `log::warn!` diagnostic (with zero raw `stderr` writes), releases
+ * any pool slot, and **leaks the reader** (handle and underlying socket)
+ * rather than freeing it — leaking is finite and safe; freeing here would
+ * let the next allocation alias the live cursor's reference and cause silent
+ * memory corruption. Subsequent closes on that leaked handle are safe
+ * no-ops. Free the cursor / query first to avoid the leak.
  */
 QUESTDB_CLIENT_API
 void qwp_reader_close(qwp_reader* reader);
