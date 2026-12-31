@@ -2834,7 +2834,8 @@ pub unsafe extern "C" fn line_sender_opts_qwpws_progress(
 /// Register a connection lifecycle listener on the sender being built.
 /// One `questdb_connection_event` per connection-state transition of the
 /// sender's QWP/WebSocket connection, delivered on a dedicated dispatcher
-/// thread through a bounded inbox (`inbox_capacity`; `0` = default 64)
+/// thread through a bounded inbox (`inbox_capacity`; `0` = default 64,
+/// max `1_048_576`; larger values fail with `ConfigError`)
 /// with a drop-oldest overflow policy. The caller guarantees `user_data`
 /// is safe to use from that thread. QWP/WebSocket only; at most one
 /// listener per builder.
@@ -8006,6 +8007,79 @@ mod tests {
             assert!(!line_sender_error_qwpws_get_view(raw, ptr::null_mut()));
 
             line_sender_error_free(raw);
+        }
+    }
+
+    unsafe extern "C" fn noop_ffi_conn_event_cb(
+        _: *mut libc::c_void,
+        _: *const crate::column_sender::questdb_connection_event,
+    ) {
+    }
+
+    #[test]
+    fn ffi_rejects_oversized_connection_and_error_inbox_capacities() {
+        use questdb::ingress::conn_events::MAX_EVENT_INBOX_CAPACITY;
+
+        unsafe {
+            let opts = line_sender_opts_new(
+                line_sender_protocol::line_sender_protocol_ws,
+                utf8(b"127.0.0.1"),
+                9000,
+            );
+            assert!(!opts.is_null());
+
+            for oversized in [
+                MAX_EVENT_INBOX_CAPACITY + 1,
+                (isize::MAX as usize) + 1,
+                usize::MAX,
+            ] {
+                let mut err = ptr::null_mut();
+                assert!(!line_sender_opts_connection_event_handler(
+                    opts,
+                    noop_ffi_conn_event_cb,
+                    ptr::null_mut(),
+                    oversized,
+                    &mut err,
+                ));
+                assert!(!err.is_null());
+                assert!(matches!(
+                    line_sender_error_get_code(err),
+                    line_sender_error_code::line_sender_error_config_error
+                ));
+                line_sender_error_free(err);
+            }
+
+            // Rejecting an oversized capacity leaves `opts` intact for a valid call.
+            let mut err = ptr::null_mut();
+            assert!(line_sender_opts_connection_event_handler(
+                opts,
+                noop_ffi_conn_event_cb,
+                ptr::null_mut(),
+                MAX_EVENT_INBOX_CAPACITY,
+                &mut err,
+            ));
+            assert!(err.is_null());
+            line_sender_opts_free(opts);
+
+            // Exact issue #232 follow-up route: `line_sender_from_conf` with
+            // oversized `error_inbox_capacity` + `initial_connect_retry=async`.
+            let conf = format!(
+                "ws::addr=127.0.0.1:1;error_inbox_capacity={};initial_connect_retry=async;",
+                usize::MAX
+            );
+            let conf_utf8 = line_sender_utf8 {
+                len: conf.len(),
+                buf: conf.as_ptr() as *const c_char,
+            };
+            let mut err = ptr::null_mut();
+            let sender = line_sender_from_conf(conf_utf8, &mut err);
+            assert!(sender.is_null());
+            assert!(!err.is_null());
+            assert!(matches!(
+                line_sender_error_get_code(err),
+                line_sender_error_code::line_sender_error_config_error
+            ));
+            line_sender_error_free(err);
         }
     }
 

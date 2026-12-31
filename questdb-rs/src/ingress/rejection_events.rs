@@ -33,19 +33,23 @@ impl std::fmt::Debug for RejectionEventSource {
 }
 
 impl RejectionEventSource {
-    pub(crate) fn with_handler(handler: QwpWsErrorHandler, inbox_capacity: usize) -> Self {
+    pub(crate) fn try_with_handler(
+        handler: QwpWsErrorHandler,
+        inbox_capacity: usize,
+    ) -> crate::Result<Self> {
         let listener = std::sync::Arc::new(move |error: &QwpWsSenderError| handler.handle(error));
-        Self {
-            dispatcher: Mutex::new(Some(EventDispatcher::named(
+        Ok(Self {
+            dispatcher: Mutex::new(Some(EventDispatcher::try_named(
                 "rejections",
+                "error_inbox_capacity",
                 listener,
                 inbox_capacity,
-            ))),
+            )?)),
             fallback: None,
             fallback_delivered: AtomicU64::new(0),
             closed_delivered: AtomicU64::new(0),
             closed_dropped: AtomicU64::new(0),
-        }
+        })
     }
 
     /// A source with no user handler: every rejection is logged inline at
@@ -163,13 +167,14 @@ mod tests {
         let seen: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
         let seen_in_handler = Arc::clone(&seen);
         let publishing_thread = std::thread::current().id();
-        let source = RejectionEventSource::with_handler(
+        let source = RejectionEventSource::try_with_handler(
             QwpWsErrorHandler::new(move |error: &QwpWsSenderError| {
                 assert_ne!(std::thread::current().id(), publishing_thread);
                 seen_in_handler.lock().unwrap().push(error.from_fsn);
             }),
             8,
-        );
+        )
+        .unwrap();
         source.publish(rejection(1));
         source.publish(rejection(2));
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -185,12 +190,13 @@ mod tests {
     fn close_fences_handler_and_keeps_counters() {
         let seen: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
         let seen_in_handler = Arc::clone(&seen);
-        let source = RejectionEventSource::with_handler(
+        let source = RejectionEventSource::try_with_handler(
             QwpWsErrorHandler::new(move |error: &QwpWsSenderError| {
                 seen_in_handler.lock().unwrap().push(error.from_fsn);
             }),
             8,
-        );
+        )
+        .unwrap();
         source.publish(rejection(1));
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while source.delivered() < 1 {
@@ -219,10 +225,11 @@ mod tests {
         let completed_in_thread = Arc::clone(&completed);
         std::thread::spawn(move || {
             for round in 0..ROUNDS {
-                let source = RejectionEventSource::with_handler(
+                let source = RejectionEventSource::try_with_handler(
                     QwpWsErrorHandler::new(|_: &QwpWsSenderError| {}),
                     4,
-                );
+                )
+                .unwrap();
                 // A failed spawn leaves nothing to join, which would make
                 // every close below trivially return; each round only
                 // exercises the join path once its worker is running.
@@ -261,5 +268,45 @@ mod tests {
         source.publish(rejection(2));
         assert_eq!(source.delivered(), 2);
         assert_eq!(source.dropped(), 0);
+    }
+
+    #[test]
+    fn try_with_handler_validates_capacity_bounds() {
+        use crate::ingress::conn_events::MAX_EVENT_INBOX_CAPACITY;
+
+        for valid_cap in [0usize, 1, 64, MAX_EVENT_INBOX_CAPACITY] {
+            let source = RejectionEventSource::try_with_handler(
+                QwpWsErrorHandler::new(|_: &QwpWsSenderError| {}),
+                valid_cap,
+            )
+            .unwrap_or_else(|e| panic!("valid cap {valid_cap} rejected: {e}"));
+            source.publish(rejection(1));
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while source.delivered() < 1 {
+                assert!(std::time::Instant::now() < deadline, "timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            source.close();
+        }
+
+        for oversized in [
+            MAX_EVENT_INBOX_CAPACITY + 1,
+            isize::MAX as usize,
+            (isize::MAX as usize) + 1,
+            usize::MAX,
+        ] {
+            let err = RejectionEventSource::try_with_handler(
+                QwpWsErrorHandler::new(|_: &QwpWsSenderError| {}),
+                oversized,
+            )
+            .expect_err(&format!("expected ConfigError for capacity {oversized}"));
+            assert_eq!(err.code(), crate::ErrorCode::ConfigError);
+            assert!(
+                err.msg()
+                    .contains(&format!("<= {MAX_EVENT_INBOX_CAPACITY}")),
+                "unexpected message for {oversized}: {}",
+                err.msg()
+            );
+        }
     }
 }

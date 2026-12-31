@@ -1634,7 +1634,8 @@ pub(crate) fn connection_listener_from_c(
 /// endpoint, credential rejections) and for transport deaths observed
 /// when a connection is returned.
 ///
-/// Delivery is via a bounded inbox (`inbox_capacity`; `0` = default 64)
+/// Delivery is via a bounded inbox (`inbox_capacity`; `0` = default 64,
+/// max `1_048_576`; larger values fail with `ConfigError`)
 /// drained by a dedicated dispatcher thread: a slow callback cannot
 /// stall connects or publishing, and on overflow the oldest undelivered
 /// event is dropped. Direct and store-and-forward senders share one source
@@ -1730,7 +1731,8 @@ fn connect_handlers_from_c(
 /// store-and-forward connections records — including rejections for frames
 /// whose sender was already returned to the pool — on a dedicated dispatcher
 /// thread through a bounded inbox (`rejection_inbox_capacity`; `0` = default
-/// 64; overflow drops the oldest event, counted by
+/// 64, max `1_048_576`; larger values for either inbox fail with
+/// `ConfigError`; overflow drops the oldest event, counted by
 /// `questdb_db_rejection_events_dropped`). The caller guarantees each
 /// `user_data` is safe to use from its dispatcher thread until
 /// `questdb_db_close` returns. A terminal rejection enters the handler inbox
@@ -5565,6 +5567,150 @@ mod tests {
         assert!(db.is_null());
         assert!(!err.is_null());
         unsafe { line_sender_error_free(err) };
+    }
+
+    unsafe extern "C" fn noop_conn_event_cb(_: *mut c_void, _: *const questdb_connection_event) {}
+    unsafe extern "C" fn noop_rejection_cb(
+        _: *mut c_void,
+        _: *const crate::line_sender_qwpws_error_view,
+    ) {
+    }
+
+    #[test]
+    fn connect_entry_points_reject_oversized_inbox_capacities_with_config_error() {
+        use crate::{line_sender_error_code, line_sender_error_get_code};
+        use questdb::ingress::conn_events::MAX_EVENT_INBOX_CAPACITY;
+
+        let valid_conf = b"ws::addr=127.0.0.1:1;lazy_connect=true;pool_reap=manual;";
+        let bad_conf = b"not-a-valid-conf";
+        let oversized_caps = [
+            MAX_EVENT_INBOX_CAPACITY + 1,
+            (isize::MAX as usize) + 1,
+            usize::MAX,
+        ];
+
+        for &cap in &oversized_caps {
+            // questdb_db_connect_with_event_handler (valid + invalid conf)
+            for conf in [valid_conf.as_slice(), bad_conf.as_slice()] {
+                let mut err = std::ptr::null_mut();
+                let db = unsafe {
+                    questdb_db_connect_with_event_handler(
+                        conf.as_ptr() as *const c_char,
+                        conf.len(),
+                        noop_conn_event_cb,
+                        std::ptr::null_mut(),
+                        cap,
+                        &mut err,
+                    )
+                };
+                assert!(db.is_null());
+                assert!(!err.is_null());
+                assert!(matches!(
+                    unsafe { line_sender_error_get_code(err) },
+                    line_sender_error_code::line_sender_error_config_error
+                ));
+                unsafe { line_sender_error_free(err) };
+            }
+
+            // questdb_db_connect_with_handlers (oversized event inbox)
+            let mut err = std::ptr::null_mut();
+            let db = unsafe {
+                questdb_db_connect_with_handlers(
+                    valid_conf.as_ptr() as *const c_char,
+                    valid_conf.len(),
+                    Some(noop_conn_event_cb),
+                    std::ptr::null_mut(),
+                    cap,
+                    None,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut err,
+                )
+            };
+            assert!(db.is_null());
+            assert!(!err.is_null());
+            assert!(matches!(
+                unsafe { line_sender_error_get_code(err) },
+                line_sender_error_code::line_sender_error_config_error
+            ));
+            unsafe { line_sender_error_free(err) };
+
+            // questdb_db_connect_with_handlers (oversized rejection inbox)
+            let mut err = std::ptr::null_mut();
+            let db = unsafe {
+                questdb_db_connect_with_handlers(
+                    valid_conf.as_ptr() as *const c_char,
+                    valid_conf.len(),
+                    None,
+                    std::ptr::null_mut(),
+                    0,
+                    Some(noop_rejection_cb),
+                    std::ptr::null_mut(),
+                    cap,
+                    &mut err,
+                )
+            };
+            assert!(db.is_null());
+            assert!(!err.is_null());
+            assert!(matches!(
+                unsafe { line_sender_error_get_code(err) },
+                line_sender_error_code::line_sender_error_config_error
+            ));
+            unsafe { line_sender_error_free(err) };
+
+            // questdb_db_connect_ex (oversized event + rejection inbox)
+            for set_rejection in [false, true] {
+                let mut options = unsafe { std::mem::zeroed::<questdb_db_connect_options>() };
+                unsafe {
+                    questdb_db_connect_options_init(
+                        &mut options,
+                        std::mem::size_of::<questdb_db_connect_options>(),
+                    );
+                }
+                if set_rejection {
+                    options.rejection_callback = Some(noop_rejection_cb);
+                    options.rejection_inbox_capacity = cap;
+                } else {
+                    options.event_callback = Some(noop_conn_event_cb);
+                    options.event_inbox_capacity = cap;
+                }
+                let mut err = std::ptr::null_mut();
+                let db = unsafe {
+                    questdb_db_connect_ex(
+                        valid_conf.as_ptr() as *const c_char,
+                        valid_conf.len(),
+                        &options,
+                        &mut err,
+                    )
+                };
+                assert!(db.is_null());
+                assert!(!err.is_null());
+                assert!(matches!(
+                    unsafe { line_sender_error_get_code(err) },
+                    line_sender_error_code::line_sender_error_config_error
+                ));
+                unsafe { line_sender_error_free(err) };
+            }
+        }
+
+        // NULL callbacks ignore capacity fields and succeed cleanly.
+        let mut err = std::ptr::null_mut();
+        let db = unsafe {
+            questdb_db_connect_with_handlers(
+                valid_conf.as_ptr() as *const c_char,
+                valid_conf.len(),
+                None,
+                std::ptr::null_mut(),
+                usize::MAX,
+                None,
+                std::ptr::null_mut(),
+                usize::MAX,
+                &mut err,
+            )
+        };
+        assert!(!db.is_null());
+        assert!(err.is_null());
+        unsafe { questdb_db_close(db) };
     }
 
     #[test]

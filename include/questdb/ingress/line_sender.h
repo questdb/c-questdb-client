@@ -2656,9 +2656,10 @@ typedef void (*questdb_connection_event_cb)(
 
 /** Register a connection lifecycle listener on the sender being built.
  * Events are delivered on a dedicated dispatcher thread through a bounded
- * inbox (`inbox_capacity`; 0 = default 64) with a drop-oldest overflow
- * policy. The caller guarantees `user_data` is safe to use from that
- * thread. QWP/WebSocket only; at most one listener per builder. */
+ * inbox (`inbox_capacity`; 0 = default 64, max 1048576; larger values fail with
+ * `line_sender_error_config_error`) with a drop-oldest overflow policy. The
+ * caller guarantees `user_data` is safe to use from that thread. QWP/WebSocket
+ * only; at most one listener per builder. */
 QUESTDB_CLIENT_API
 bool line_sender_opts_connection_event_handler(
     line_sender_opts* opts,

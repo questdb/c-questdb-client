@@ -22,6 +22,30 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Default bounded-inbox capacity, matching the Java dispatcher.
 pub const DEFAULT_CONNECTION_EVENT_INBOX_CAPACITY: usize = 64;
 
+/// Maximum bounded-inbox capacity accepted by [`EventDispatcher::try_new`] and
+/// the pool / sender event-handler APIs (`1_048_576`).
+///
+/// Bounding the inbox prevents an oversized capacity from triggering a
+/// `VecDeque` capacity overflow panic, OOM abort across the C FFI boundary, or
+/// unbounded queue growth under a stalled listener.
+pub const MAX_EVENT_INBOX_CAPACITY: usize = 1 << 20;
+
+/// Validate an event-dispatcher inbox capacity (where `0` selects the default)
+/// and return the effective capacity, or `ConfigError` above
+/// [`MAX_EVENT_INBOX_CAPACITY`].
+pub(crate) fn validate_inbox_capacity(setting: &str, capacity: usize) -> crate::Result<usize> {
+    if capacity == 0 {
+        Ok(DEFAULT_CONNECTION_EVENT_INBOX_CAPACITY)
+    } else if capacity > MAX_EVENT_INBOX_CAPACITY {
+        Err(crate::error::fmt!(
+            ConfigError,
+            "{setting} must be <= {MAX_EVENT_INBOX_CAPACITY}: {capacity}"
+        ))
+    } else {
+        Ok(capacity)
+    }
+}
+
 /// The set of connection-state transitions that fire as discrete events.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -270,22 +294,47 @@ pub struct EventDispatcher<T> {
 pub type ConnectionEventDispatcher = EventDispatcher<ConnectionEvent>;
 
 impl<T: std::fmt::Debug + Send + 'static> EventDispatcher<T> {
+    /// Construct a dispatcher with a bounded drop-oldest inbox (`0` selects
+    /// [`DEFAULT_CONNECTION_EVENT_INBOX_CAPACITY`]).
+    ///
+    /// Values above [`MAX_EVENT_INBOX_CAPACITY`] are clamped; use
+    /// [`Self::try_new`] to reject oversized capacities with a `ConfigError`.
     pub fn new(listener: Arc<dyn Fn(&T) + Send + Sync>, capacity: usize) -> Self {
-        Self::named("conn-events", listener, capacity)
-    }
-
-    pub(crate) fn named(
-        name: &'static str,
-        listener: Arc<dyn Fn(&T) + Send + Sync>,
-        capacity: usize,
-    ) -> Self {
         let capacity = if capacity == 0 {
             DEFAULT_CONNECTION_EVENT_INBOX_CAPACITY
         } else {
-            capacity
+            capacity.min(MAX_EVENT_INBOX_CAPACITY)
         };
+        Self::spawn("conn-events", listener, capacity)
+    }
+
+    /// Construct a dispatcher with a bounded drop-oldest inbox (`0` selects
+    /// [`DEFAULT_CONNECTION_EVENT_INBOX_CAPACITY`]), returning
+    /// [`ConfigError`](crate::ErrorCode::ConfigError) if `capacity` exceeds
+    /// [`MAX_EVENT_INBOX_CAPACITY`].
+    pub fn try_new(
+        listener: Arc<dyn Fn(&T) + Send + Sync>,
+        capacity: usize,
+    ) -> crate::Result<Self> {
+        Self::try_named("conn-events", "inbox_capacity", listener, capacity)
+    }
+
+    pub(crate) fn try_named(
+        name: &'static str,
+        setting: &str,
+        listener: Arc<dyn Fn(&T) + Send + Sync>,
+        capacity: usize,
+    ) -> crate::Result<Self> {
+        let capacity = validate_inbox_capacity(setting, capacity)?;
+        Ok(Self::spawn(name, listener, capacity))
+    }
+
+    fn spawn(name: &'static str, listener: Arc<dyn Fn(&T) + Send + Sync>, capacity: usize) -> Self {
+        // Grow lazily up to `capacity` rather than eagerly reserving the full
+        // bound upfront: a large valid capacity (up to 1 Mi entries) would
+        // otherwise allocate tens or hundreds of MiB for an idle dispatcher.
         let inner = Arc::new(DispatcherInner {
-            inbox: Mutex::new(VecDeque::with_capacity(capacity)),
+            inbox: Mutex::new(VecDeque::new()),
             available: Condvar::new(),
             capacity,
             listener,
@@ -460,10 +509,12 @@ pub(crate) struct ConnectionEventSource {
 }
 
 impl ConnectionEventSource {
-    pub(crate) fn new(listener: ConnectionListener, inbox_capacity: usize) -> Self {
-        Self::with_dispatcher(Some(ConnectionEventDispatcher::new(
-            listener,
-            inbox_capacity,
+    pub(crate) fn try_new(
+        listener: ConnectionListener,
+        inbox_capacity: usize,
+    ) -> crate::Result<Self> {
+        Ok(Self::with_dispatcher(Some(
+            ConnectionEventDispatcher::try_new(listener, inbox_capacity)?,
         )))
     }
 
@@ -830,12 +881,13 @@ mod tests {
     fn source_close_fences_listener() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_in_listener = Arc::clone(&seen);
-        let source = ConnectionEventSource::new(
+        let source = ConnectionEventSource::try_new(
             Arc::new(move |event: &ConnectionEvent| {
                 seen_in_listener.lock().unwrap().push(event.kind);
             }),
             8,
-        );
+        )
+        .unwrap();
 
         source.connect_succeeded("a", "1");
         source.disconnected("a", "1");
@@ -863,5 +915,65 @@ mod tests {
         source.disconnected("a", "1");
         assert_eq!(source.delivered(), 0);
         assert_eq!(source.dropped(), 0);
+    }
+
+    #[test]
+    fn dispatcher_new_handles_boundary_and_oversized_capacities_without_panic() {
+        for (cap, expected_cap) in [
+            (0usize, DEFAULT_CONNECTION_EVENT_INBOX_CAPACITY),
+            (1, 1),
+            (64, 64),
+            (MAX_EVENT_INBOX_CAPACITY, MAX_EVENT_INBOX_CAPACITY),
+            (MAX_EVENT_INBOX_CAPACITY + 1, MAX_EVENT_INBOX_CAPACITY),
+            ((isize::MAX as usize) + 1, MAX_EVENT_INBOX_CAPACITY),
+            (usize::MAX, MAX_EVENT_INBOX_CAPACITY),
+        ] {
+            let dispatcher =
+                ConnectionEventDispatcher::new(Arc::new(|_: &ConnectionEvent| {}), cap);
+            assert_eq!(dispatcher.inner.capacity, expected_cap, "cap={cap}");
+            dispatcher.offer(ConnectionEvent::new(ConnectionEventKind::Connected).at("a", "1"));
+            wait_for(|| dispatcher.delivered() == 1);
+            assert_eq!(dispatcher.dropped(), 0, "cap={cap}");
+        }
+    }
+
+    #[test]
+    fn dispatcher_try_new_validates_capacity_bounds() {
+        for (cap, expected_cap) in [
+            (0usize, DEFAULT_CONNECTION_EVENT_INBOX_CAPACITY),
+            (1, 1),
+            (64, 64),
+            (MAX_EVENT_INBOX_CAPACITY, MAX_EVENT_INBOX_CAPACITY),
+        ] {
+            let dispatcher =
+                ConnectionEventDispatcher::try_new(Arc::new(|_: &ConnectionEvent| {}), cap)
+                    .unwrap_or_else(|e| panic!("valid cap {cap} rejected: {e}"));
+            assert_eq!(dispatcher.inner.capacity, expected_cap, "cap={cap}");
+            dispatcher.offer(ConnectionEvent::new(ConnectionEventKind::Connected).at("a", "1"));
+            wait_for(|| dispatcher.delivered() == 1);
+            assert_eq!(dispatcher.dropped(), 0, "cap={cap}");
+        }
+
+        for oversized in [
+            MAX_EVENT_INBOX_CAPACITY + 1,
+            isize::MAX as usize,
+            (isize::MAX as usize) + 1,
+            usize::MAX,
+        ] {
+            let err = match ConnectionEventDispatcher::try_new(
+                Arc::new(|_: &ConnectionEvent| {}),
+                oversized,
+            ) {
+                Ok(_) => panic!("expected ConfigError for oversized capacity {oversized}"),
+                Err(err) => err,
+            };
+            assert_eq!(err.code(), crate::ErrorCode::ConfigError);
+            assert!(
+                err.msg()
+                    .contains(&format!("<= {MAX_EVENT_INBOX_CAPACITY}")),
+                "unexpected message for {oversized}: {}",
+                err.msg()
+            );
+        }
     }
 }

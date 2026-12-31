@@ -223,11 +223,15 @@ impl Drop for SenderSlotRelease<'_> {
 pub struct ConnectHandlers {
     /// Connection lifecycle listener; see [`QuestDb::connect_with_listener`].
     pub connection_listener: Option<crate::ingress::ConnectionListener>,
-    /// Listener inbox capacity; `0` selects the default (64).
+    /// Listener inbox capacity; `0` selects the default (64). Values above
+    /// [`conn_events::MAX_EVENT_INBOX_CAPACITY`](crate::ingress::conn_events::MAX_EVENT_INBOX_CAPACITY)
+    /// (1,048,576) fail with `ConfigError` when `connection_listener` is `Some`.
     pub connection_event_inbox_capacity: usize,
     /// Server-rejection handler; without one every rejection is logged.
     pub error_handler: Option<crate::ingress::QwpWsErrorHandler>,
-    /// Handler inbox capacity; `0` selects the default (64).
+    /// Handler inbox capacity; `0` selects the default (64). Values above
+    /// [`conn_events::MAX_EVENT_INBOX_CAPACITY`](crate::ingress::conn_events::MAX_EVENT_INBOX_CAPACITY)
+    /// (1,048,576) fail with `ConfigError` when `error_handler` is `Some`.
     pub error_inbox_capacity: usize,
 }
 
@@ -787,7 +791,9 @@ impl QuestDb {
     ///
     /// All direct and store-and-forward senders share this one source and
     /// inbox. Concurrent emitters are serialized into the inbox in emission
-    /// order. `inbox_capacity == 0` selects the default (64).
+    /// order. `inbox_capacity == 0` selects the default (64); values above
+    /// [`conn_events::MAX_EVENT_INBOX_CAPACITY`](crate::ingress::conn_events::MAX_EVENT_INBOX_CAPACITY)
+    /// (1,048,576) fail with `ConfigError`.
     ///
     /// The listener is registered before the pool opens anything, so it
     /// observes every transition — including the initial
@@ -890,29 +896,6 @@ impl QuestDb {
         handlers: ConnectHandlers,
         token_provider: Option<crate::token_provider::TokenProvider>,
     ) -> Result<Self> {
-        let conn_events = match handlers.connection_listener {
-            Some(listener) => conn_events::ConnectionEventSource::new(
-                listener,
-                handlers.connection_event_inbox_capacity,
-            ),
-            None => conn_events::ConnectionEventSource::disabled(),
-        };
-        let rejections = match handlers.error_handler {
-            Some(handler) => rejection_events::RejectionEventSource::with_handler(
-                handler,
-                handlers.error_inbox_capacity,
-            ),
-            None => rejection_events::RejectionEventSource::logging_default(),
-        };
-        Self::connect_impl(conf, conn_events, rejections, token_provider)
-    }
-
-    fn connect_impl(
-        conf: &str,
-        conn_events: conn_events::ConnectionEventSource,
-        rejections: rejection_events::RejectionEventSource,
-        token_provider: Option<crate::token_provider::TokenProvider>,
-    ) -> Result<Self> {
         let parsed = conf::parse(conf)?;
         // The public ingestion pool is always store-and-forward: in-memory
         // queues when no `sf_dir`, disk-backed pool-minted slots when set.
@@ -920,6 +903,29 @@ impl QuestDb {
         let pool_cfg = parsed.pool;
 
         let mut builder = SenderBuilder::from_conf(conf)?;
+        // Validate both inbox capacities before building the connector or
+        // spawning either dispatcher thread so bad config fails fast without
+        // allocating or leaking startup work.
+        let conn_event_cap = handlers
+            .connection_listener
+            .as_ref()
+            .map(|_| {
+                conn_events::validate_inbox_capacity(
+                    "connection_event_inbox_capacity",
+                    handlers.connection_event_inbox_capacity,
+                )
+            })
+            .transpose()?;
+        let error_inbox_cap = handlers
+            .error_handler
+            .as_ref()
+            .map(|_| {
+                conn_events::validate_inbox_capacity(
+                    "error_inbox_capacity",
+                    handlers.error_inbox_capacity,
+                )
+            })
+            .transpose()?;
         // Tolerated, not fatal: see `ReaderConfigSource`. The sender parser has
         // already accepted this string, so a query-side rejection here is a
         // value the ingest path passes through and never reads.
@@ -991,6 +997,22 @@ impl QuestDb {
         // Start empty; connect-time recovery may pre-open dirty disk-SF slots
         // after `inner` exists, otherwise the pools open on first borrow.
         let free = Vec::new();
+
+        // Spawn the dispatcher threads only after configuration and connector
+        // setup have succeeded, and before any prewarm or recovery connect so
+        // listeners still observe every connection transition.
+        let conn_events = match (handlers.connection_listener, conn_event_cap) {
+            (Some(listener), Some(cap)) => {
+                conn_events::ConnectionEventSource::try_new(listener, cap)?
+            }
+            _ => conn_events::ConnectionEventSource::disabled(),
+        };
+        let rejections = match (handlers.error_handler, error_inbox_cap) {
+            (Some(handler), Some(cap)) => {
+                rejection_events::RejectionEventSource::try_with_handler(handler, cap)?
+            }
+            _ => rejection_events::RejectionEventSource::logging_default(),
+        };
 
         let inner = Arc::new(DbInner {
             #[cfg(feature = "_egress")]
@@ -3641,5 +3663,137 @@ mod tests {
                 .check_ack_level(level)
                 .unwrap_or_else(|e| panic!("{tiers:?} refuses its own default: {}", e.msg()));
         }
+    }
+
+    #[test]
+    fn connect_with_listener_rejects_oversized_inbox_capacity_and_bad_conf() {
+        use std::sync::Arc;
+
+        let noop = || Arc::new(|_: &crate::ingress::ConnectionEvent| {});
+
+        // Invalid connect string must return its own config error rather than
+        // panicking on eager inbox allocation before conf parsing.
+        let err =
+            match crate::QuestDb::connect_with_listener("not-a-valid-conf", noop(), usize::MAX) {
+                Ok(_) => panic!("expected ConfigError for invalid connect string"),
+                Err(err) => err,
+            };
+        assert_eq!(err.code(), crate::ErrorCode::ConfigError);
+        assert!(
+            !err.msg().contains("inbox_capacity"),
+            "invalid connect string should fail conf parsing first, got: {}",
+            err.msg()
+        );
+
+        // Eager connect against an unreachable port with an oversized capacity
+        // must fail fast with ConfigError before attempting network I/O.
+        let err = match crate::QuestDb::connect_with_listener(
+            "ws::addr=127.0.0.1:1;pool_reap=manual;",
+            noop(),
+            usize::MAX,
+        ) {
+            Ok(_) => panic!("expected ConfigError before eager connect"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), crate::ErrorCode::ConfigError);
+        assert!(
+            err.msg().contains("connection_event_inbox_capacity"),
+            "unexpected error: {}",
+            err.msg()
+        );
+
+        let valid_conf = "ws::addr=127.0.0.1:1;lazy_connect=on;pool_reap=manual;";
+        for valid_cap in [0usize, 1, 64, 1 << 20] {
+            let db = crate::QuestDb::connect_with_listener(valid_conf, noop(), valid_cap)
+                .unwrap_or_else(|e| panic!("valid capacity {valid_cap} rejected: {e}"));
+            db.close();
+        }
+
+        for oversized in [
+            (1usize << 20) + 1,
+            isize::MAX as usize,
+            (isize::MAX as usize) + 1,
+            usize::MAX,
+        ] {
+            let err = match crate::QuestDb::connect_with_listener(valid_conf, noop(), oversized) {
+                Ok(_) => panic!("expected ConfigError for oversized capacity {oversized}"),
+                Err(err) => err,
+            };
+            assert_eq!(
+                err.code(),
+                crate::ErrorCode::ConfigError,
+                "capacity={oversized}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn connect_with_handlers_rejects_oversized_rejection_inbox_capacity() {
+        use crate::ConnectHandlers;
+        use crate::ingress::{QwpWsErrorHandler, QwpWsSenderError};
+
+        let make_handlers = |cap| ConnectHandlers {
+            error_handler: Some(QwpWsErrorHandler::new(|_: &QwpWsSenderError| {})),
+            error_inbox_capacity: cap,
+            ..ConnectHandlers::default()
+        };
+
+        let err = match crate::QuestDb::connect_with_handlers(
+            "not-a-valid-conf",
+            make_handlers(usize::MAX),
+        ) {
+            Ok(_) => panic!("expected ConfigError for invalid connect string"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), crate::ErrorCode::ConfigError);
+
+        let valid_conf = "ws::addr=127.0.0.1:1;lazy_connect=on;pool_reap=manual;";
+        for valid_cap in [0usize, 1, 64, 1 << 20] {
+            let db = crate::QuestDb::connect_with_handlers(valid_conf, make_handlers(valid_cap))
+                .unwrap_or_else(|e| panic!("valid capacity {valid_cap} rejected: {e}"));
+            db.close();
+        }
+
+        for oversized in [
+            (1usize << 20) + 1,
+            isize::MAX as usize,
+            (isize::MAX as usize) + 1,
+            usize::MAX,
+        ] {
+            let err =
+                match crate::QuestDb::connect_with_handlers(valid_conf, make_handlers(oversized)) {
+                    Ok(_) => panic!("expected ConfigError for oversized capacity {oversized}"),
+                    Err(err) => err,
+                };
+            assert_eq!(
+                err.code(),
+                crate::ErrorCode::ConfigError,
+                "capacity={oversized}: {err}"
+            );
+        }
+
+        // Capacities are ignored when no callback is registered.
+        let ignored = ConnectHandlers {
+            connection_listener: None,
+            connection_event_inbox_capacity: usize::MAX,
+            error_handler: None,
+            error_inbox_capacity: usize::MAX,
+        };
+        let db = crate::QuestDb::connect_with_handlers(valid_conf, ignored)
+            .expect("capacities without handlers must be ignored");
+        db.close();
+    }
+
+    #[test]
+    fn connect_rejects_oversized_error_inbox_capacity_conf_key() {
+        let conf = format!(
+            "ws::addr=127.0.0.1:1;lazy_connect=on;pool_reap=manual;error_inbox_capacity={};",
+            usize::MAX
+        );
+        let err = match crate::QuestDb::connect(&conf) {
+            Ok(_) => panic!("expected ConfigError for oversized error_inbox_capacity"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), crate::ErrorCode::ConfigError);
     }
 }

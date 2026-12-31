@@ -2071,8 +2071,9 @@ impl SenderBuilder {
     /// connection (initial connect, per-endpoint attempt failures,
     /// disconnect, reconnect/failover, credential rejections).
     /// Delivered on a dedicated dispatcher thread through a bounded inbox
-    /// (`inbox_capacity`; `0` selects the default of 64) with a
-    /// drop-oldest overflow policy. At most one listener per sender.
+    /// (`inbox_capacity`; `0` selects the default of 64; values above
+    /// [`conn_events::MAX_EVENT_INBOX_CAPACITY`] fail with `ConfigError`)
+    /// with a drop-oldest overflow policy. At most one listener per sender.
     pub fn connection_listener(
         mut self,
         listener: crate::ingress::ConnectionListener,
@@ -2091,7 +2092,7 @@ impl SenderBuilder {
             ));
         }
         qwp_ws.conn_events = Some(std::sync::Arc::new(
-            conn_events::ConnectionEventSource::new(listener, inbox_capacity),
+            conn_events::ConnectionEventSource::try_new(listener, inbox_capacity)?,
         ));
         Ok(self)
     }
@@ -2637,6 +2638,13 @@ impl SenderBuilder {
                 ConfigError,
                 "error_inbox_capacity must be >= {}: {value}",
                 conf::QWP_WS_MIN_ERROR_INBOX_CAPACITY
+            ));
+        }
+        if value > conf::QWP_WS_MAX_ERROR_INBOX_CAPACITY {
+            return Err(error::fmt!(
+                ConfigError,
+                "error_inbox_capacity must be <= {}: {value}",
+                conf::QWP_WS_MAX_ERROR_INBOX_CAPACITY
             ));
         }
         qwp_ws
