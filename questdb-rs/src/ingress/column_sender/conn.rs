@@ -40,8 +40,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::discovery::Binding;
 use crate::ingress::RawQwpWsRoundStream;
 use crate::ingress::conf::DurableAckTiers;
 use crate::ingress::sender::qwp_ws::WsStream;
@@ -70,6 +72,7 @@ const QWP_STATUS_PARSE_ERROR: u8 = 0x05;
 const QWP_STATUS_INTERNAL_ERROR: u8 = 0x06;
 const QWP_STATUS_SECURITY_ERROR: u8 = 0x08;
 const QWP_STATUS_WRITE_ERROR: u8 = 0x09;
+const QWP_STATUS_NOT_WRITABLE: u8 = 0x0C;
 
 /// Cap on a single inbound WS frame. Well above QWP's 16 MiB batch limit
 /// but small enough to refuse obviously bogus declared lengths early.
@@ -100,7 +103,11 @@ struct PendingAck {
 /// One pipelined QWP/WebSocket connection owned by the column-major
 /// sender. See module docs.
 pub(crate) struct ColumnConn {
-    stream: WsStream,
+    /// Underlying TCP/TLS WebSocket transport. Stored as `Option` so transport
+    /// failures (`0x0C` demotion, timeouts, socket errors, peer `Close`) can
+    /// drop the socket immediately before any reconnect sleep or coordinator
+    /// lookup rather than holding the demoted peer open until `Drop`.
+    stream: Option<WsStream>,
     /// Bytes the WS handshake read past the upgrade response, plus any
     /// bytes from inbound WS frames already consumed past their header.
     /// Drained before reading more from the socket.
@@ -169,6 +176,90 @@ pub(crate) struct ColumnConn {
     /// disables them. See [`Self::recv_durable_response`].
     durable_ack_keepalive_interval: Duration,
     last_durable_keepalive_ping: Option<Instant>,
+    /// Discovered `(host, port)` for connection events in managed mode without
+    /// indexing static endpoints.
+    discovered_endpoint: Option<(String, String)>,
+    /// Active coordinator binding verified during the managed HTTP 101 upgrade,
+    /// used to invalidate parked pooled connections on primary change.
+    bound_binding: Option<Arc<Binding>>,
+    /// `true` for coordinator-discovered managed connections. Enforces
+    /// replicated-only durable ACKs and prevents recycling while durable
+    /// targets remain unconfirmed.
+    is_discovery: bool,
+    /// Close-time flush budget used to cap drop commits by
+    /// `min(request_timeout, close_flush_timeout)` when non-zero.
+    close_flush_timeout: Duration,
+}
+
+#[derive(Clone, Copy)]
+enum WaitTimeoutKind {
+    SlotAck,
+    SyncAck,
+    SyncAckNoProgress,
+    DurableSync,
+    DurableSyncNoProgress,
+}
+
+#[derive(Clone, Copy)]
+struct WaitDeadline {
+    deadline: Instant,
+    budget: Duration,
+    kind: WaitTimeoutKind,
+}
+
+impl WaitDeadline {
+    fn from_budget(budget: Option<Duration>, kind: WaitTimeoutKind) -> Option<Self> {
+        let budget = budget?;
+        let deadline = Instant::now().checked_add(budget)?;
+        Some(Self {
+            deadline,
+            budget,
+            kind,
+        })
+    }
+
+    fn with_kind(self, kind: WaitTimeoutKind) -> Self {
+        Self { kind, ..self }
+    }
+
+    fn earlier(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(x), Some(y)) => {
+                if x.deadline <= y.deadline {
+                    Some(x)
+                } else {
+                    Some(y)
+                }
+            }
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+}
+
+fn socket_timeout_opt(timeout: Duration) -> Option<Duration> {
+    (!timeout.is_zero()).then_some(timeout)
+}
+
+fn effective_sync_timeout(
+    request_timeout: Duration,
+    max_wait: Option<Duration>,
+) -> Option<Duration> {
+    match (
+        socket_timeout_opt(request_timeout),
+        max_wait.and_then(socket_timeout_opt),
+    ) {
+        (Some(req), Some(cap)) => Some(req.min(cap)),
+        (Some(req), None) => Some(req),
+        (None, Some(cap)) => Some(cap),
+        (None, None) => None,
+    }
+}
+
+fn remaining_until_deadline(deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
 }
 
 impl ColumnConn {
@@ -181,7 +272,7 @@ impl ColumnConn {
         let mask_keys = MaskKeySource::new()
             .map_err(|e| error::fmt!(SocketError, "MaskKeySource init failed: {}", e.0))?;
         Ok(Self {
-            stream: raw.stream,
+            stream: Some(raw.stream),
             leftover: raw.leftover,
             write_buf: Vec::with_capacity(64 * 1024),
             read_buf: Vec::with_capacity(4 * 1024),
@@ -200,6 +291,10 @@ impl ColumnConn {
             durable_ack_tiers: raw.durable_ack_tiers,
             durable_ack_keepalive_interval: raw.durable_ack_keepalive_interval,
             last_durable_keepalive_ping: None,
+            discovered_endpoint: None,
+            bound_binding: None,
+            is_discovery: false,
+            close_flush_timeout: Duration::ZERO,
         })
     }
 
@@ -210,7 +305,7 @@ impl ColumnConn {
     #[cfg(test)]
     pub(crate) fn for_test(stream: WsStream, durable_ack_tiers: DurableAckTiers) -> Self {
         Self {
-            stream,
+            stream: Some(stream),
             leftover: Vec::new(),
             write_buf: Vec::new(),
             read_buf: Vec::new(),
@@ -229,6 +324,10 @@ impl ColumnConn {
             durable_ack_tiers,
             durable_ack_keepalive_interval: Duration::from_millis(200),
             last_durable_keepalive_ping: None,
+            discovered_endpoint: None,
+            bound_binding: None,
+            is_discovery: false,
+            close_flush_timeout: Duration::ZERO,
         }
     }
 
@@ -239,12 +338,45 @@ impl ColumnConn {
 
     /// `true` when the connection must be retired on return rather than
     /// recycled — either hard-latched (`must_close`, e.g. a transport death or a
-    /// pool-driven discard) or logically [`spent`](Self::mark_spent) (a full
-    /// symbol dictionary). Both make `reborrow_from_pool` swap it out and the
-    /// pool drop it; they differ only in whether the in-flight tail may still be
-    /// committed first (see [`can_drain_in_flight`](Self::can_drain_in_flight)).
+    /// pool-driven discard), logically [`spent`](Self::mark_spent) (a full
+    /// symbol dictionary), or a managed discovery connection with unconfirmed
+    /// durable targets. All three make `reborrow_from_pool` swap it out and the
+    /// pool drop it; only a hard latch blocks committing the in-flight tail
+    /// first (see [`can_drain_in_flight`](Self::can_drain_in_flight)).
     pub(crate) fn must_close(&self) -> bool {
-        self.must_close || self.spent
+        self.must_close
+            || self.spent
+            || (self.is_discovery && !self.pending_durable_targets.is_empty())
+    }
+
+    /// Discovered `(host, port)` for this connection in managed mode.
+    // Wired into `DirectSenderCore` and pool connection events in follow-up integration.
+    #[allow(dead_code)]
+    pub(crate) fn discovered_endpoint(&self) -> Option<(&str, &str)> {
+        self.discovered_endpoint
+            .as_ref()
+            .map(|(host, port)| (host.as_str(), port.as_str()))
+    }
+
+    /// Coordinator binding verified during the managed HTTP 101 upgrade.
+    // Wired into `DirectSenderCore` and parked-writer invalidation in follow-up integration.
+    #[allow(dead_code)]
+    pub(crate) fn bound_binding(&self) -> Option<&Arc<Binding>> {
+        self.bound_binding.as_ref()
+    }
+
+    /// `true` when this connection was opened via coordinator discovery.
+    // Wired into `DirectSenderCore` and pool discovery handling in follow-up integration.
+    #[allow(dead_code)]
+    pub(crate) fn is_discovery(&self) -> bool {
+        self.is_discovery
+    }
+
+    /// Configured close-time flush timeout for drop-time commit capping.
+    // Wired into `DirectSenderCore` and drop-time commit capping in follow-up integration.
+    #[allow(dead_code)]
+    pub(crate) fn close_flush_timeout(&self) -> Duration {
+        self.close_flush_timeout
     }
 
     /// `true` when `must_close` was latched by a transport-level failure (the
@@ -260,7 +392,7 @@ impl ColumnConn {
     /// drop-time commit (`commit_in_flight_on_drop`) and an explicit `commit()`
     /// both preserve the tail instead of discarding it.
     pub(crate) fn can_drain_in_flight(&self) -> bool {
-        !self.must_close && !self.transport_dead
+        !self.must_close && !self.transport_dead && self.stream.is_some()
     }
 
     /// Mark the connection logically spent (dictionary full) so the pool retires
@@ -304,7 +436,7 @@ impl ColumnConn {
     where
         F: FnOnce(&mut Vec<u8>) -> Result<()>,
     {
-        if self.must_close {
+        if self.must_close || self.stream.is_none() {
             return Err(PublishError::BeforeWrite(error::fmt!(
                 SocketError,
                 "QWP/WebSocket connection latched as terminal; \
@@ -358,17 +490,36 @@ impl ColumnConn {
         );
 
         // Arming the write timeout still precedes any byte hitting the wire.
-        if let Err(e) = self.set_timeouts(Some(self.request_timeout), Some(self.request_timeout)) {
+        let io_timeout = socket_timeout_opt(self.request_timeout);
+        if let Err(e) = self.set_timeouts(io_timeout, io_timeout) {
             return Err(PublishError::BeforeWrite(e));
         }
-        if let Err(e) = self.stream.write_all(&self.write_buf[header_offset..]) {
+        let write_res = match self.stream.as_mut() {
+            Some(stream) => stream.write_all(&self.write_buf[header_offset..]),
+            None => {
+                return Err(PublishError::BeforeWrite(self.latch(error::fmt!(
+                    SocketError,
+                    "QWP/WebSocket connection transport is closed"
+                ))));
+            }
+        };
+        if let Err(e) = write_res {
             return Err(PublishError::DuringWrite(self.latch(error::fmt!(
                 SocketError,
                 "QWP/WebSocket socket write failed: {}",
                 e
             ))));
         }
-        if let Err(e) = self.stream.flush() {
+        let flush_res = match self.stream.as_mut() {
+            Some(stream) => stream.flush(),
+            None => {
+                return Err(PublishError::DuringWrite(self.latch(error::fmt!(
+                    SocketError,
+                    "QWP/WebSocket connection transport is closed"
+                ))));
+            }
+        };
+        if let Err(e) = flush_res {
             return Err(PublishError::DuringWrite(self.latch(error::fmt!(
                 SocketError,
                 "QWP/WebSocket socket flush failed: {}",
@@ -404,13 +555,26 @@ impl ColumnConn {
     }
 
     pub(crate) fn validate_ack_level(&self, ack_level: AckLevel) -> Result<()> {
+        if self.is_discovery && ack_level == AckLevel::LocalDurable {
+            return Err(error::fmt!(
+                InvalidApiCall,
+                "AckLevel::LocalDurable is not supported in managed discovery mode; \
+                 wait for AckLevel::Durable instead."
+            ));
+        }
         self.durable_ack_tiers.check_ack_level(ack_level)
     }
 
     /// Drain any QWP responses available without blocking, processing each
     /// (OK acks, durable acks, etc.) into the in-flight bookkeeping.
     pub(crate) fn try_drain_acks(&mut self) -> Result<()> {
-        while let Some(response) = self.try_recv_qwp_response()? {
+        if self.must_close || self.stream.is_none() {
+            return Err(error::fmt!(
+                SocketError,
+                "QWP/WebSocket connection latched as terminal."
+            ));
+        }
+        while let Some(response) = self.try_recv_qwp_response(None)? {
             self.process_response(response)?;
         }
         Ok(())
@@ -422,26 +586,31 @@ impl ColumnConn {
     /// "Saw an OK frame" is not the same as "freed a slot": a cumulative OK
     /// that advances no pending frame (handled as a no-op by `process_response`)
     /// frees nothing, so the loop waits for `in_flight` to actually fall rather
-    /// than for the first OK. A no-progress deadline bounds the wait so a peer
-    /// that stays alive yet never advances cannot block the caller forever.
+    /// than for the first OK. One monotonic deadline bounds the wait across
+    /// every inbound frame including Ping/Pong chatter.
     pub(crate) fn drain_one_ack_blocking(&mut self) -> Result<()> {
-        self.set_timeouts(Some(self.request_timeout), Some(self.request_timeout))?;
+        if self.must_close || self.stream.is_none() {
+            return Err(error::fmt!(
+                SocketError,
+                "QWP/WebSocket connection latched as terminal."
+            ));
+        }
         let target = self.in_flight;
-        let deadline_anchor = Instant::now();
+        if target == 0 {
+            return Ok(());
+        }
+        let base_timeout = socket_timeout_opt(self.request_timeout);
+        let overall_deadline = WaitDeadline::from_budget(base_timeout, WaitTimeoutKind::SlotAck);
         loop {
-            let response = self.recv_qwp_response()?;
+            let response = self.recv_qwp_response(overall_deadline)?;
             self.process_response(response)?;
             if self.in_flight < target {
+                if overall_deadline.is_some() {
+                    self.set_timeouts(base_timeout, base_timeout)?;
+                }
                 return Ok(());
             }
-            if !self.request_timeout.is_zero() && deadline_anchor.elapsed() >= self.request_timeout
-            {
-                return Err(self.latch(error::fmt!(
-                    SocketError,
-                    "QWP/WebSocket connection received no slot-freeing ack within {:?}",
-                    self.request_timeout
-                )));
-            }
+            self.remaining_or_timeout(overall_deadline)?;
         }
     }
 
@@ -449,7 +618,25 @@ impl ColumnConn {
     /// also wait for durable watermarks to reach every pending frame's
     /// seq_txn.
     pub(crate) fn sync_all_acks(&mut self, ack_level: AckLevel) -> Result<()> {
-        if self.must_close {
+        self.sync_all_acks_capped(ack_level, None)
+    }
+
+    /// Block until all in-flight frames are OK-acked (and durable watermarks
+    /// satisfy every pending target for durable levels).
+    ///
+    /// In managed discovery mode, one un-resettable monotonic deadline of
+    /// `min(request_timeout, max_wait)` (when non-zero) bounds both the OK and
+    /// durable phases together. In static mode, `request_timeout` resets on
+    /// every real progress advance (in-flight frame acked or durable watermark
+    /// advanced) while still bounding Ping/Pong chatter per window, and any
+    /// non-zero `max_wait` acts as an overall monotonic ceiling across both
+    /// phases.
+    pub(crate) fn sync_all_acks_capped(
+        &mut self,
+        ack_level: AckLevel,
+        max_wait: Option<Duration>,
+    ) -> Result<()> {
+        if self.must_close || self.stream.is_none() {
             return Err(error::fmt!(
                 SocketError,
                 "QWP/WebSocket connection latched as terminal."
@@ -457,72 +644,99 @@ impl ColumnConn {
         }
         self.validate_ack_level(ack_level)?;
 
-        // Arm the blocking-read timeout explicitly rather than relying on a
-        // prior `publish_qwp` having set it on this socket; a sync with no
-        // preceding publish must not block forever on a dead peer.
-        self.set_timeouts(Some(self.request_timeout), Some(self.request_timeout))?;
+        let needs_durable_wait = matches!(ack_level, AckLevel::Durable | AckLevel::LocalDurable)
+            && !self.durability_satisfied();
+        if self.in_flight == 0 && !needs_durable_wait {
+            self.drop_satisfied_durable_targets();
+            return Ok(());
+        }
 
-        // No-progress deadline. The per-read `request_timeout` only bounds
-        // waiting for *any* frame; a peer that keeps the socket live with
-        // non-advancing OK/durable frames would never trip it and the loop
-        // would spin forever. Reset the anchor on every real advance (in-flight
-        // drops, or a durable watermark moves) and fail over once neither moves
-        // for one `request_timeout` window. `request_timeout == 0` (no socket
-        // timeout configured) preserves the legacy unbounded behaviour.
-        let bounded = !self.request_timeout.is_zero();
+        let base_timeout = socket_timeout_opt(self.request_timeout);
+        let effective_timeout = effective_sync_timeout(self.request_timeout, max_wait);
+        let cap_budget = max_wait.and_then(socket_timeout_opt);
 
-        let mut deadline_anchor = Instant::now();
-        let mut last_in_flight = self.in_flight;
-        while self.in_flight > 0 {
-            let response = self.recv_qwp_response()?;
-            self.process_response(response)?;
-            if self.in_flight < last_in_flight {
-                last_in_flight = self.in_flight;
-                deadline_anchor = Instant::now();
-            } else if bounded && deadline_anchor.elapsed() >= self.request_timeout {
-                return Err(self.latch(error::fmt!(
-                    SocketError,
-                    "QWP/WebSocket sync stalled: {} frame(s) unacked with no progress for {:?}",
-                    self.in_flight,
-                    self.request_timeout
-                )));
+        let overall_deadline = if self.is_discovery {
+            WaitDeadline::from_budget(effective_timeout, WaitTimeoutKind::SyncAck)
+        } else {
+            WaitDeadline::from_budget(cap_budget, WaitTimeoutKind::SyncAck)
+        };
+
+        if self.in_flight > 0 {
+            if self.is_discovery {
+                while self.in_flight > 0 {
+                    let response = self.recv_qwp_response(overall_deadline)?;
+                    self.process_response(response)?;
+                    if self.in_flight > 0 {
+                        self.remaining_or_timeout(overall_deadline)?;
+                    }
+                }
+            } else {
+                let mut progress_deadline =
+                    WaitDeadline::from_budget(base_timeout, WaitTimeoutKind::SyncAckNoProgress);
+                let mut last_in_flight = self.in_flight;
+                while self.in_flight > 0 {
+                    let active_deadline =
+                        WaitDeadline::earlier(overall_deadline, progress_deadline);
+                    let response = self.recv_qwp_response(active_deadline)?;
+                    self.process_response(response)?;
+                    if self.in_flight < last_in_flight {
+                        last_in_flight = self.in_flight;
+                        progress_deadline = WaitDeadline::from_budget(
+                            base_timeout,
+                            WaitTimeoutKind::SyncAckNoProgress,
+                        );
+                    }
+                    if self.in_flight > 0 {
+                        let active_deadline =
+                            WaitDeadline::earlier(overall_deadline, progress_deadline);
+                        self.remaining_or_timeout(active_deadline)?;
+                    }
+                }
             }
         }
 
         if matches!(ack_level, AckLevel::Durable | AckLevel::LocalDurable)
             && !self.durability_satisfied()
         {
-            // Cap each read at one keepalive interval; see
-            // `recv_durable_response`. Every error in the loop latches the
-            // connection, so only the success path restores `request_timeout`.
-            let keepalive = self.durable_ack_keepalive_interval;
-            if !keepalive.is_zero() {
-                self.set_timeouts(
-                    Some(keepalive.min(self.request_timeout)),
-                    Some(self.request_timeout),
-                )?;
-            }
-            let mut deadline_anchor = Instant::now();
-            let mut last_mark = self.durable_progress_mark();
-            while !self.durability_satisfied() {
-                if let Some(response) = self.recv_durable_response()? {
-                    self.process_response(response)?;
+            let durable_overall =
+                overall_deadline.map(|d| d.with_kind(WaitTimeoutKind::DurableSync));
+            if self.is_discovery {
+                while !self.durability_satisfied() {
+                    if let Some(response) = self.recv_durable_response(durable_overall)? {
+                        self.process_response(response)?;
+                    }
+                    if !self.durability_satisfied() {
+                        self.remaining_or_timeout(durable_overall)?;
+                    }
                 }
-                let mark = self.durable_progress_mark();
-                if mark != last_mark {
-                    last_mark = mark;
-                    deadline_anchor = Instant::now();
-                } else if bounded && deadline_anchor.elapsed() >= self.request_timeout {
-                    return Err(self.latch(error::fmt!(
-                        SocketError,
-                        "QWP/WebSocket durable sync stalled: no watermark progress for {:?}",
-                        self.request_timeout
-                    )));
+            } else {
+                let mut progress_deadline =
+                    WaitDeadline::from_budget(base_timeout, WaitTimeoutKind::DurableSyncNoProgress);
+                let mut last_mark = self.durable_progress_mark();
+                while !self.durability_satisfied() {
+                    let active_deadline = WaitDeadline::earlier(durable_overall, progress_deadline);
+                    if let Some(response) = self.recv_durable_response(active_deadline)? {
+                        self.process_response(response)?;
+                    }
+                    let mark = self.durable_progress_mark();
+                    if mark != last_mark {
+                        last_mark = mark;
+                        progress_deadline = WaitDeadline::from_budget(
+                            base_timeout,
+                            WaitTimeoutKind::DurableSyncNoProgress,
+                        );
+                    }
+                    if !self.durability_satisfied() {
+                        let active_deadline =
+                            WaitDeadline::earlier(durable_overall, progress_deadline);
+                        self.remaining_or_timeout(active_deadline)?;
+                    }
                 }
             }
-            if !keepalive.is_zero() {
-                self.set_timeouts(Some(self.request_timeout), Some(self.request_timeout))?;
-            }
+        }
+
+        if effective_timeout.is_some() || !self.durable_ack_keepalive_interval.is_zero() {
+            self.set_timeouts(base_timeout, base_timeout)?;
         }
 
         // Prune on every sync: without this a durable-ack connection driven
@@ -538,12 +752,24 @@ impl ColumnConn {
         })
     }
 
+    fn unconfirmed_durable_target_count(&self) -> usize {
+        self.pending_durable_targets
+            .iter()
+            .filter(|(t, target)| {
+                self.durable_watermarks.get(*t).copied().unwrap_or(i64::MIN) < **target
+            })
+            .count()
+    }
+
     /// Fingerprint of durable progress: table count plus the sum of per-table
     /// watermarks. Durable acks only ever add tables or raise watermarks, so
-    /// any genuine advance changes this, letting the sync loop distinguish a
-    /// peer that is progressing from one that is idle-chattering.
+    /// any genuine advance changes this, letting the static sync loop
+    /// distinguish a peer that is progressing from one that is idle-chattering.
     fn durable_progress_mark(&self) -> (usize, i128) {
-        let sum: i128 = self.durable_watermarks.values().map(|&v| v as i128).sum();
+        let sum = self
+            .durable_watermarks
+            .values()
+            .fold(0i128, |acc, &v| acc.saturating_add(v as i128));
         (self.durable_watermarks.len(), sum)
     }
 
@@ -587,32 +813,35 @@ impl ColumnConn {
                 }
                 // Only a progress-advancing OK contributes durable targets — it
                 // is the wire event paired with a following DurableAck. Opt-in
-                // only; otherwise the durable levels are rejected up front and
-                // the targets map is never pruned, so accumulating would leak
-                // one entry per table for the connection's life.
-                if self.durable_ack_tiers.is_enabled() {
+                // only (or always in managed discovery mode); otherwise durable
+                // levels are rejected up front and the targets map is never
+                // pruned, so accumulating would leak one entry per table.
+                if self.is_discovery || self.durable_ack_tiers.is_enabled() {
                     for (t, seq_txn) in tables {
-                        self.pending_durable_targets
-                            .entry(t)
-                            .and_modify(|w| {
-                                if seq_txn > *w {
-                                    *w = seq_txn;
-                                }
-                            })
-                            .or_insert(seq_txn);
+                        let already_durable =
+                            self.durable_watermarks.get(&t).copied().unwrap_or(i64::MIN) >= seq_txn;
+                        if !already_durable {
+                            self.pending_durable_targets
+                                .entry(t)
+                                .and_modify(|w| {
+                                    if seq_txn > *w {
+                                        *w = seq_txn;
+                                    }
+                                })
+                                .or_insert(seq_txn);
+                        }
                     }
                 }
                 // Invariant: `pending_acks.len() + popped == in_flight_before`.
                 // A future refactor that desynchronises the two would
                 // otherwise silently wrap in release builds.
                 self.in_flight = self.in_flight.checked_sub(popped).ok_or_else(|| {
-                    self.must_close = true;
-                    error::fmt!(
+                    self.latch(error::fmt!(
                         SocketError,
                         "QWP in-flight accounting underflow: {} acked, {} tracked",
                         popped,
                         self.in_flight
-                    )
+                    ))
                 })?;
                 Ok(())
             }
@@ -638,7 +867,8 @@ impl ColumnConn {
     }
 
     fn apply_durable_watermarks(&mut self, tables: Vec<(String, i64)>, local: bool) {
-        if local != self.durable_ack_tiers.trims_on_local() {
+        let expect_local = !self.is_discovery && self.durable_ack_tiers.trims_on_local();
+        if local != expect_local {
             return;
         }
         for (table, seq_txn) in tables {
@@ -651,6 +881,7 @@ impl ColumnConn {
                 })
                 .or_insert(seq_txn);
         }
+        self.drop_satisfied_durable_targets();
     }
 
     /// `true` when the in-flight count has hit the protocol cap and a
@@ -659,21 +890,35 @@ impl ColumnConn {
         self.in_flight >= MAX_IN_FLIGHT
     }
 
+    /// Immediately drops the underlying TCP/TLS socket so a demoted or dead
+    /// peer observes closure before any reconnect sleep or coordinator lookup.
+    fn drop_transport(&mut self) {
+        let _ = self.stream.take();
+    }
+
     /// Latches the connection as terminal and returns the originating
     /// error. Used by every socket-side failure path. A `SocketError` is a
     /// transport death (reconnectable), so it also flags `transport_dead` for
-    /// the pool's endpoint-health bookkeeping; server-data rejections
-    /// (`ServerFlushError` / schema) latch without that flag.
+    /// the pool's endpoint-health bookkeeping and drops the socket immediately;
+    /// server-data rejections (`ServerFlushError` / schema) latch without that
+    /// flag.
     fn latch(&mut self, err: crate::Error) -> crate::Error {
         self.must_close = true;
         if err.code() == crate::ErrorCode::SocketError {
             self.transport_dead = true;
+            self.drop_transport();
         }
         err
     }
 
     fn set_timeouts(&mut self, read: Option<Duration>, write: Option<Duration>) -> Result<()> {
-        self.stream.set_timeouts(read, write).map_err(|e| {
+        let Some(stream) = self.stream.as_mut() else {
+            return Err(self.latch(error::fmt!(
+                SocketError,
+                "QWP/WebSocket connection transport is closed"
+            )));
+        };
+        stream.set_timeouts(read, write).map_err(|e| {
             self.latch(error::fmt!(
                 SocketError,
                 "QWP/WebSocket socket set_timeouts failed: {}",
@@ -682,10 +927,74 @@ impl ColumnConn {
         })
     }
 
+    fn timeout_error(&mut self, kind: WaitTimeoutKind, budget: Duration) -> crate::Error {
+        let err = match kind {
+            WaitTimeoutKind::SlotAck => error::fmt!(
+                SocketError,
+                "QWP/WebSocket connection received no slot-freeing ack within {:?}",
+                budget
+            ),
+            WaitTimeoutKind::SyncAck => error::fmt!(
+                SocketError,
+                "QWP/WebSocket sync stalled: {} frame(s) unacked within {:?}",
+                self.in_flight,
+                budget
+            ),
+            WaitTimeoutKind::SyncAckNoProgress => error::fmt!(
+                SocketError,
+                "QWP/WebSocket sync stalled: {} frame(s) unacked with no progress for {:?}",
+                self.in_flight,
+                budget
+            ),
+            WaitTimeoutKind::DurableSync => error::fmt!(
+                SocketError,
+                "QWP/WebSocket durable sync stalled: {} table target(s) unconfirmed within {:?}",
+                self.unconfirmed_durable_target_count(),
+                budget
+            ),
+            WaitTimeoutKind::DurableSyncNoProgress => error::fmt!(
+                SocketError,
+                "QWP/WebSocket durable sync stalled: no watermark progress within {:?}",
+                budget
+            ),
+        };
+        self.latch(err)
+    }
+
+    fn remaining_or_timeout(&mut self, deadline: Option<WaitDeadline>) -> Result<Option<Duration>> {
+        let Some(wait) = deadline else {
+            return Ok(None);
+        };
+        match remaining_until_deadline(wait.deadline) {
+            Some(remaining) => Ok(Some(remaining)),
+            None => Err(self.timeout_error(wait.kind, wait.budget)),
+        }
+    }
+
+    fn arm_blocking_timeouts(
+        &mut self,
+        deadline: Option<WaitDeadline>,
+        read_cap: Option<Duration>,
+    ) -> Result<()> {
+        let remaining = self.remaining_or_timeout(deadline)?;
+        let read_timeout = match (remaining, read_cap.and_then(socket_timeout_opt)) {
+            (Some(rem), Some(cap)) => Some(rem.min(cap)),
+            (Some(rem), None) => Some(rem),
+            (None, Some(cap)) => Some(cap),
+            (None, None) => socket_timeout_opt(self.request_timeout),
+        };
+        let write_timeout = remaining.or_else(|| socket_timeout_opt(self.request_timeout));
+        self.set_timeouts(read_timeout, write_timeout)
+    }
+
     /// Non-blocking attempt to read one QWP/WS data frame. Returns
     /// `Ok(None)` if no complete frame is available yet (WouldBlock).
-    fn try_recv_qwp_response(&mut self) -> Result<Option<QwpResponse>> {
+    fn try_recv_qwp_response(
+        &mut self,
+        deadline: Option<WaitDeadline>,
+    ) -> Result<Option<QwpResponse>> {
         loop {
+            self.remaining_or_timeout(deadline)?;
             match FrameHeader::parse(&self.leftover) {
                 Ok(h) => {
                     if !h.fin {
@@ -740,17 +1049,22 @@ impl ColumnConn {
                             )));
                         }
                         Opcode::Ping => {
+                            if deadline.is_some() {
+                                self.arm_blocking_timeouts(deadline, None)?;
+                            }
                             self.send_pong(payload_len)?;
+                            self.remaining_or_timeout(deadline)?;
                             continue;
                         }
-                        Opcode::Pong => continue,
+                        Opcode::Pong => {
+                            self.remaining_or_timeout(deadline)?;
+                            continue;
+                        }
                         Opcode::Close => {
-                            self.must_close = true;
-                            self.transport_dead = true;
-                            return Err(error::fmt!(
+                            return Err(self.latch(error::fmt!(
                                 SocketError,
                                 "QWP/WebSocket server closed the connection"
-                            ));
+                            )));
                         }
                     }
                 }
@@ -772,10 +1086,12 @@ impl ColumnConn {
 
     /// Read one QWP/WS data frame's payload and decode the QWP response.
     /// Ping frames are answered transparently; pong frames are dropped;
-    /// close frames latch the connection.
-    fn recv_qwp_response(&mut self) -> Result<QwpResponse> {
+    /// close frames latch the connection. Enforces `deadline` across every
+    /// inbound frame and partial read without resetting on Ping/Pong chatter.
+    fn recv_qwp_response(&mut self, deadline: Option<WaitDeadline>) -> Result<QwpResponse> {
         loop {
-            let header = self.read_ws_frame_header()?;
+            self.remaining_or_timeout(deadline)?;
+            let header = self.read_ws_frame_header(deadline)?;
             if !header.fin {
                 return Err(self.latch(error::fmt!(
                     SocketError,
@@ -799,7 +1115,7 @@ impl ColumnConn {
                 )));
             }
             self.read_buf.resize(payload_len, 0);
-            self.read_exact_into_buf(payload_len)?;
+            self.read_exact_into_buf(payload_len, deadline)?;
             match header.opcode {
                 Opcode::Binary => {
                     return parse_qwp_response(&self.read_buf).inspect_err(|_| {
@@ -816,26 +1132,27 @@ impl ColumnConn {
                     )));
                 }
                 Opcode::Ping => {
+                    self.arm_blocking_timeouts(deadline, None)?;
                     self.send_pong(payload_len)?;
+                    self.remaining_or_timeout(deadline)?;
                     continue;
                 }
                 Opcode::Pong => {
+                    self.remaining_or_timeout(deadline)?;
                     continue;
                 }
                 Opcode::Close => {
-                    self.must_close = true;
-                    self.transport_dead = true;
-                    return Err(error::fmt!(
+                    return Err(self.latch(error::fmt!(
                         SocketError,
                         "QWP/WebSocket server closed the connection"
-                    ));
+                    )));
                 }
             }
         }
     }
 
     /// Read a complete WS frame header from `leftover` / the socket.
-    fn read_ws_frame_header(&mut self) -> Result<FrameHeader> {
+    fn read_ws_frame_header(&mut self, deadline: Option<WaitDeadline>) -> Result<FrameHeader> {
         // Need at most 10 bytes for any header we'd parse (server frames
         // are unmasked).
         loop {
@@ -847,6 +1164,7 @@ impl ColumnConn {
                     return Ok(h);
                 }
                 Err(FrameError::Incomplete) => {
+                    self.arm_blocking_timeouts(deadline, None)?;
                     self.fill_leftover()?;
                 }
                 Err(FrameError::Protocol(msg)) => {
@@ -861,22 +1179,29 @@ impl ColumnConn {
     }
 
     /// Fill `read_buf[..len]` from `leftover` + the socket.
-    fn read_exact_into_buf(&mut self, len: usize) -> Result<()> {
+    fn read_exact_into_buf(&mut self, len: usize, deadline: Option<WaitDeadline>) -> Result<()> {
         let from_leftover = self.leftover.len().min(len);
         self.read_buf[..from_leftover].copy_from_slice(&self.leftover[..from_leftover]);
         self.leftover.drain(..from_leftover);
         let mut filled = from_leftover;
         while filled < len {
-            let n = self
-                .stream
-                .read(&mut self.read_buf[filled..])
-                .map_err(|e| {
-                    self.latch(error::fmt!(
+            self.arm_blocking_timeouts(deadline, None)?;
+            let read_res = match self.stream.as_mut() {
+                Some(stream) => stream.read(&mut self.read_buf[filled..]),
+                None => {
+                    return Err(self.latch(error::fmt!(
                         SocketError,
-                        "QWP/WebSocket socket read failed: {}",
-                        e
-                    ))
-                })?;
+                        "QWP/WebSocket connection transport is closed"
+                    )));
+                }
+            };
+            let n = read_res.map_err(|e| {
+                self.latch(error::fmt!(
+                    SocketError,
+                    "QWP/WebSocket socket read failed: {}",
+                    e
+                ))
+            })?;
             if n == 0 {
                 return Err(self.latch(error::fmt!(
                     SocketError,
@@ -893,7 +1218,16 @@ impl ColumnConn {
     /// WouldBlock.
     fn try_fill_leftover(&mut self) -> Result<bool> {
         let mut chunk = [0u8; 4096];
-        match self.stream.read_nonblocking_once(&mut chunk) {
+        let read_res = match self.stream.as_mut() {
+            Some(stream) => stream.read_nonblocking_once(&mut chunk),
+            None => {
+                return Err(self.latch(error::fmt!(
+                    SocketError,
+                    "QWP/WebSocket connection transport is closed"
+                )));
+            }
+        };
+        match read_res {
             Ok(0) => Err(self.latch(error::fmt!(
                 SocketError,
                 "QWP/WebSocket socket closed unexpectedly"
@@ -921,7 +1255,16 @@ impl ColumnConn {
     /// latching the connection.
     fn read_into_leftover(&mut self, timeout_is_idle: bool) -> Result<bool> {
         let mut chunk = [0u8; 1024];
-        let n = match self.stream.read(&mut chunk) {
+        let read_res = match self.stream.as_mut() {
+            Some(stream) => stream.read(&mut chunk),
+            None => {
+                return Err(self.latch(error::fmt!(
+                    SocketError,
+                    "QWP/WebSocket connection transport is closed"
+                )));
+            }
+        };
+        let n = match read_res {
             Ok(n) => n,
             Err(e)
                 if timeout_is_idle
@@ -953,31 +1296,49 @@ impl ColumnConn {
     /// Wait for the next QWP response during a durable sync.
     ///
     /// The server flushes durable ACKs only on inbound events, so a client
-    /// that just blocks on the socket waits out the no-progress deadline
-    /// even when its data is already durable. Like the row sender, send an
-    /// empty PING once per `durable_ack_keepalive_interval`; `sync_all_acks`
-    /// caps each read at that interval. Returns `None` when a read ends
-    /// without a complete QWP frame so the caller can check its deadline. A
-    /// zero interval keeps the plain blocking read.
-    fn recv_durable_response(&mut self) -> Result<Option<QwpResponse>> {
+    /// that just blocks on the socket waits out the deadline even when its
+    /// data is already durable. Like the row sender, send an empty PING once
+    /// per `durable_ack_keepalive_interval` and cap each read at the remaining
+    /// keepalive slice and overall monotonic deadline. Returns `None` when a
+    /// read ends without a complete QWP frame so the caller can check its
+    /// deadline. A zero interval keeps the plain blocking read.
+    fn recv_durable_response(
+        &mut self,
+        deadline: Option<WaitDeadline>,
+    ) -> Result<Option<QwpResponse>> {
         let interval = self.durable_ack_keepalive_interval;
         if interval.is_zero() {
-            return self.recv_qwp_response().map(Some);
+            return self.recv_qwp_response(deadline).map(Some);
         }
-        if let Some(response) = self.try_recv_qwp_response()? {
+        if let Some(response) = self.try_recv_qwp_response(deadline)? {
             return Ok(Some(response));
         }
-        if self
-            .last_durable_keepalive_ping
-            .is_none_or(|sent_at| sent_at.elapsed() >= interval)
-        {
-            self.send_control_frame(Opcode::Ping, 0)?;
-            self.last_durable_keepalive_ping = Some(Instant::now());
-        }
+        let until_next_ping = match self.last_durable_keepalive_ping {
+            Some(sent_at) => {
+                let elapsed = sent_at.elapsed();
+                if elapsed >= interval {
+                    self.arm_blocking_timeouts(deadline, None)?;
+                    self.send_control_frame(Opcode::Ping, 0)?;
+                    self.last_durable_keepalive_ping = Some(Instant::now());
+                    interval
+                } else {
+                    interval
+                        .saturating_sub(elapsed)
+                        .max(Duration::from_nanos(1))
+                }
+            }
+            None => {
+                self.arm_blocking_timeouts(deadline, None)?;
+                self.send_control_frame(Opcode::Ping, 0)?;
+                self.last_durable_keepalive_ping = Some(Instant::now());
+                interval
+            }
+        };
+        self.arm_blocking_timeouts(deadline, Some(until_next_ping))?;
         if !self.read_into_leftover(true)? {
             return Ok(None);
         }
-        self.try_recv_qwp_response()
+        self.try_recv_qwp_response(deadline)
     }
 
     fn send_pong(&mut self, payload_len: usize) -> Result<()> {
@@ -1000,32 +1361,52 @@ impl ColumnConn {
             mask_key,
             &self.read_buf[..payload_len],
         );
-        self.stream.write_all(&control).map_err(|e| {
-            self.latch(error::fmt!(
+        let write_res = match self.stream.as_mut() {
+            Some(stream) => stream.write_all(&control),
+            None => {
+                return Err(self.latch(error::fmt!(
+                    SocketError,
+                    "QWP/WebSocket connection transport is closed"
+                )));
+            }
+        };
+        if let Err(e) = write_res {
+            return Err(self.latch(error::fmt!(
                 SocketError,
                 "QWP/WebSocket {:?} write failed: {}",
                 opcode,
                 e
-            ))
-        })?;
-        self.stream.flush().map_err(|e| {
-            self.latch(error::fmt!(
+            )));
+        }
+        let flush_res = match self.stream.as_mut() {
+            Some(stream) => stream.flush(),
+            None => {
+                return Err(self.latch(error::fmt!(
+                    SocketError,
+                    "QWP/WebSocket connection transport is closed"
+                )));
+            }
+        };
+        if let Err(e) = flush_res {
+            return Err(self.latch(error::fmt!(
                 SocketError,
                 "QWP/WebSocket {:?} flush failed: {}",
                 opcode,
                 e
-            ))
-        })?;
+            )));
+        }
         Ok(())
     }
 }
 
 impl Drop for ColumnConn {
     fn drop(&mut self) {
+        let Some(mut stream) = self.stream.take() else {
+            return;
+        };
         // Skip the Close frame unless the write timeout pins — a hung peer
         // would otherwise block deallocation for the OS default.
-        if self
-            .stream
+        if stream
             .set_timeouts(Some(CLOSE_TIMEOUT), Some(CLOSE_TIMEOUT))
             .is_ok()
             && let Ok(mask_key) = self.mask_keys.next_key()
@@ -1037,10 +1418,10 @@ impl Drop for ColumnConn {
                 mask_key,
                 &WS_CLOSE_STATUS_NORMAL,
             );
-            let _ = self.stream.write_all(&self.write_buf);
-            let _ = self.stream.flush();
+            let _ = stream.write_all(&self.write_buf);
+            let _ = stream.flush();
         }
-        self.stream.shutdown_tls();
+        stream.shutdown_tls();
     }
 }
 
@@ -1235,6 +1616,7 @@ fn map_error_status(status: u8, msg: &str) -> crate::Error {
         QWP_STATUS_INTERNAL_ERROR => error::fmt!(ServerFlushError, "QWP internal error: {}", msg),
         QWP_STATUS_SECURITY_ERROR => error::fmt!(AuthError, "QWP security error: {}", msg),
         QWP_STATUS_WRITE_ERROR => error::fmt!(ServerFlushError, "QWP write error: {}", msg),
+        QWP_STATUS_NOT_WRITABLE => error::fmt!(SocketError, "QWP primary not writable: {}", msg),
         _ => error::fmt!(
             ServerFlushError,
             "QWP unrecognised error status 0x{:02x}: {}",
@@ -1940,7 +2322,7 @@ mod tests {
 
         let mut conn_try = ColumnConn::for_test(dummy_ws_stream(), DurableAckTiers::Off);
         conn_try.leftover.extend_from_slice(&probe_frame);
-        let err = conn_try.try_recv_qwp_response().unwrap_err();
+        let err = conn_try.try_recv_qwp_response(None).unwrap_err();
         assert_eq!(err.code(), crate::ErrorCode::SocketError);
         assert!(
             err.msg().contains("max"),
@@ -1951,7 +2333,7 @@ mod tests {
 
         let mut conn_block = ColumnConn::for_test(dummy_ws_stream(), DurableAckTiers::Off);
         conn_block.leftover.extend_from_slice(&probe_frame);
-        let err = conn_block.recv_qwp_response().unwrap_err();
+        let err = conn_block.recv_qwp_response(None).unwrap_err();
         assert_eq!(err.code(), crate::ErrorCode::SocketError);
         assert!(
             err.msg().contains("max"),
@@ -1959,5 +2341,1414 @@ mod tests {
             err.msg()
         );
         assert!(conn_block.must_close());
+    }
+
+    fn test_binding() -> Binding {
+        use crate::discovery::{
+            GrantRef, Incarnation, IntentRef, ParsedQwpOrigin, Scope, TlsPeerName,
+        };
+        use std::num::NonZeroU64;
+
+        Binding {
+            scope: Scope {
+                authority_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+                cluster: "prod".to_owned(),
+                storage_namespace:
+                    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        .to_owned(),
+            },
+            database_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+            active_intent: IntentRef {
+                operation_id: "op-intent-1".to_owned(),
+                intent_digest:
+                    "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+                        .to_owned(),
+            },
+            epoch: NonZeroU64::new(7).expect("non-zero"),
+            grant: GrantRef {
+                operation_id: "op-grant-1".to_owned(),
+                order: NonZeroU64::new(11).expect("non-zero"),
+                owner: Incarnation {
+                    node_id: "33333333-3333-4333-8333-333333333333".to_owned(),
+                    generation: NonZeroU64::new(3).expect("non-zero"),
+                },
+            },
+            endpoint_revision: NonZeroU64::new(2).expect("non-zero"),
+            qwp_origin: ParsedQwpOrigin::parse("https://primary.example:9000/api/v4/write")
+                .expect("valid origin"),
+            tls_identity: TlsPeerName::parse("primary.example").expect("valid tls identity"),
+        }
+    }
+
+    fn build_qwp_error_payload(status: u8, sequence: u64, msg: &str) -> Vec<u8> {
+        let mut payload = vec![status];
+        payload.extend_from_slice(&sequence.to_le_bytes());
+        payload.extend_from_slice(&(msg.len() as u16).to_le_bytes());
+        payload.extend_from_slice(msg.as_bytes());
+        payload
+    }
+
+    fn loopback_pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        (client, server)
+    }
+
+    fn ws_binary_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(2 + payload.len());
+        frame.push(0x82u8);
+        assert!(payload.len() <= 125, "test helper supports short frames");
+        frame.push(payload.len() as u8);
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn ws_ok_frame(sequence: u64, tables: &[(&str, i64)]) -> Vec<u8> {
+        let mut payload = vec![QWP_STATUS_OK];
+        payload.extend_from_slice(&sequence.to_le_bytes());
+        payload.extend_from_slice(&(tables.len() as u16).to_le_bytes());
+        for (name, seq_txn) in tables {
+            payload.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            payload.extend_from_slice(name.as_bytes());
+            payload.extend_from_slice(&seq_txn.to_le_bytes());
+        }
+        ws_binary_frame(&payload)
+    }
+
+    fn ws_durable_ack_frame(status: u8, tables: &[(&str, i64)]) -> Vec<u8> {
+        let mut payload = vec![status];
+        payload.extend_from_slice(&(tables.len() as u16).to_le_bytes());
+        for (name, seq_txn) in tables {
+            payload.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            payload.extend_from_slice(name.as_bytes());
+            payload.extend_from_slice(&seq_txn.to_le_bytes());
+        }
+        ws_binary_frame(&payload)
+    }
+
+    #[test]
+    fn not_writable_status_latches_transport_dead_and_preserves_pending_state() {
+        use crate::ws::nosigpipe::NoSigpipeTcp;
+
+        for is_discovery in [false, true] {
+            let (client, mut server) = loopback_pair();
+            server
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("server read timeout");
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::LegacyReplicated,
+            );
+            conn.is_discovery = is_discovery;
+            conn.push_pending(0);
+            conn.pending_durable_targets.insert("trades".to_owned(), 5);
+
+            let raw = build_qwp_error_payload(QWP_STATUS_NOT_WRITABLE, 0, "primary demoted");
+            let parsed = parse_qwp_response(&raw).expect("valid 0x0C error payload");
+            let err = conn
+                .process_response(parsed)
+                .expect_err("0x0C must fail with SocketError");
+            assert_eq!(err.code(), crate::ErrorCode::SocketError);
+            assert!(
+                err.msg().contains("0x0c") && err.msg().contains("primary demoted"),
+                "unexpected 0x0C error message: {}",
+                err.msg()
+            );
+            assert!(conn.must_close(), "0x0C must latch must_close");
+            assert!(conn.transport_dead(), "0x0C must latch transport_dead");
+            assert!(
+                !conn.can_drain_in_flight(),
+                "0x0C must mark connection non-drainable"
+            );
+            assert!(
+                conn.stream.is_none(),
+                "0x0C must drop transport immediately before reconnect"
+            );
+            assert_eq!(conn.in_flight(), 1, "unacked frame must remain tracked");
+            assert_eq!(
+                conn.pending_durable_target_count(),
+                1,
+                "unconfirmed durable target must not be pruned on 0x0C"
+            );
+
+            // Peer must observe EOF immediately while `conn` is still alive.
+            let mut eof_buf = [0u8; 8];
+            let n = server
+                .read(&mut eof_buf)
+                .expect("peer read after 0x0C must return EOF, not timeout");
+            assert_eq!(
+                n, 0,
+                "demoted peer must observe immediate EOF while ColumnConn is alive"
+            );
+
+            match conn.publish_qwp(|_| Ok(())) {
+                Err(PublishError::BeforeWrite(pub_err)) => {
+                    assert_eq!(pub_err.code(), crate::ErrorCode::SocketError);
+                }
+                Err(PublishError::DuringWrite(pub_err)) => {
+                    panic!("expected BeforeWrite after latch, got DuringWrite({pub_err:?})");
+                }
+                Ok(_) => panic!("publish_qwp must fail after 0x0C latch"),
+            }
+            let sync_err = conn
+                .sync_all_acks(AckLevel::Ok)
+                .expect_err("sync_all_acks must fail after 0x0C latch");
+            assert_eq!(sync_err.code(), crate::ErrorCode::SocketError);
+            let try_drain_err = conn
+                .try_drain_acks()
+                .expect_err("try_drain_acks must fail immediately after 0x0C latch");
+            assert_eq!(try_drain_err.code(), crate::ErrorCode::SocketError);
+            let drain_one_err = conn
+                .drain_one_ack_blocking()
+                .expect_err("drain_one_ack_blocking must fail immediately after 0x0C latch");
+            assert_eq!(drain_one_err.code(), crate::ErrorCode::SocketError);
+        }
+
+        // Peer Opcode::Close must also drop the socket immediately while ColumnConn is alive.
+        for use_blocking in [false, true] {
+            let (client, mut server) = loopback_pair();
+            server
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("server read timeout");
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::LegacyReplicated,
+            );
+            conn.push_pending(0);
+
+            let err = if use_blocking {
+                server.write_all(&[0x88u8, 0]).expect("send close frame");
+                conn.sync_all_acks(AckLevel::Ok)
+                    .expect_err("Close must fail blocking sync")
+            } else {
+                // Feed the Close frame via leftover so no unread kernel bytes remain on client.
+                conn.leftover.extend_from_slice(&[0x88u8, 0]);
+                conn.try_drain_acks()
+                    .expect_err("Close must fail try_drain_acks")
+            };
+            assert_eq!(err.code(), crate::ErrorCode::SocketError);
+            assert!(conn.must_close());
+            assert!(conn.transport_dead());
+            assert!(conn.stream.is_none());
+
+            let mut eof_buf = [0u8; 8];
+            let n = server
+                .read(&mut eof_buf)
+                .expect("peer read after Close must observe EOF while conn is alive");
+            assert_eq!(n, 0);
+        }
+
+        // Contrast: a server-data write error latches must_close without transport_dead,
+        // and still guards try_drain_acks / drain_one_ack_blocking without blocking on I/O.
+        let (client, _server) = loopback_pair();
+        let mut conn = ColumnConn::for_test(
+            WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+            DurableAckTiers::LegacyReplicated,
+        );
+        conn.request_timeout = Duration::from_secs(10);
+        conn.push_pending(0);
+        let raw = build_qwp_error_payload(QWP_STATUS_WRITE_ERROR, 0, "write error");
+        let parsed = parse_qwp_response(&raw).expect("valid 0x09 error payload");
+        let err = conn
+            .process_response(parsed)
+            .expect_err("0x09 must fail with ServerFlushError");
+        assert_eq!(err.code(), crate::ErrorCode::ServerFlushError);
+        assert!(conn.must_close());
+        assert!(
+            !conn.transport_dead(),
+            "non-transport write error must not latch transport_dead"
+        );
+        let started = Instant::now();
+        let try_err = conn
+            .try_drain_acks()
+            .expect_err("try_drain_acks must fail immediately on latched conn");
+        assert_eq!(try_err.code(), crate::ErrorCode::SocketError);
+        let block_err = conn
+            .drain_one_ack_blocking()
+            .expect_err("drain_one_ack_blocking must fail immediately on latched conn");
+        assert_eq!(block_err.code(), crate::ErrorCode::SocketError);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "latched drain calls must not block on the socket"
+        );
+        assert!(
+            !conn.transport_dead(),
+            "latched early-return guards must preserve transport_dead == false"
+        );
+    }
+
+    #[test]
+    fn discovery_mode_rejects_local_durable_while_static_preserves_it() {
+        let mut managed =
+            ColumnConn::for_test(dummy_ws_stream(), DurableAckTiers::LegacyReplicated);
+        managed.is_discovery = true;
+
+        assert!(managed.validate_ack_level(AckLevel::Ok).is_ok());
+        assert!(managed.validate_ack_level(AckLevel::Durable).is_ok());
+        let err = managed
+            .validate_ack_level(AckLevel::LocalDurable)
+            .expect_err("discovery mode must reject LocalDurable");
+        assert_eq!(err.code(), crate::ErrorCode::InvalidApiCall);
+        assert!(!managed.must_close());
+        assert!(!managed.transport_dead());
+
+        let sync_err = managed
+            .sync_all_acks(AckLevel::LocalDurable)
+            .expect_err("sync_all_acks(LocalDurable) must fail in discovery mode");
+        assert_eq!(sync_err.code(), crate::ErrorCode::InvalidApiCall);
+        assert!(
+            !managed.must_close(),
+            "preflight InvalidApiCall must not latch connection"
+        );
+        assert!(!managed.transport_dead());
+
+        // Defense-in-depth: even with DurableAckTiers::Local, discovery mode rejects LocalDurable.
+        let mut misconfigured = ColumnConn::for_test(dummy_ws_stream(), DurableAckTiers::Local);
+        misconfigured.is_discovery = true;
+        let err = misconfigured
+            .validate_ack_level(AckLevel::LocalDurable)
+            .expect_err("discovery mode must reject LocalDurable regardless of tiers");
+        assert_eq!(err.code(), crate::ErrorCode::InvalidApiCall);
+
+        // Static mode keeps LocalDurable working unchanged.
+        let static_local = ColumnConn::for_test(dummy_ws_stream(), DurableAckTiers::Local);
+        assert!(!static_local.is_discovery());
+        assert!(
+            static_local
+                .validate_ack_level(AckLevel::LocalDurable)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn discovery_must_close_tracks_pending_durable_targets_and_prunes_only_on_0x02() {
+        let mut managed =
+            ColumnConn::for_test(dummy_ws_stream(), DurableAckTiers::LegacyReplicated);
+        managed.is_discovery = true;
+        assert!(!managed.must_close());
+        assert!(!managed.transport_dead());
+
+        // Advancing OK (0x00) adds pending durable target and forces must_close() == true.
+        managed.push_pending(0);
+        managed
+            .process_response(QwpResponse::Ok {
+                sequence: 0,
+                tables: vec![("trades".to_owned(), 7)],
+            })
+            .expect("matching ok");
+        assert_eq!(managed.in_flight(), 0);
+        assert_eq!(managed.pending_durable_target_count(), 1);
+        assert!(
+            managed.must_close(),
+            "discovery connection with pending durable target must not be recycled"
+        );
+        assert!(!managed.transport_dead());
+        assert!(
+            managed.can_drain_in_flight(),
+            "pending durable target must not block draining/syncing"
+        );
+
+        // Local durable ACK (0x0E) must never prune retained durable targets in discovery mode.
+        managed
+            .process_response(QwpResponse::DurableAck {
+                tables: vec![("trades".to_owned(), 7)],
+                local: true,
+            })
+            .expect("0x0E ignored");
+        assert_eq!(managed.pending_durable_target_count(), 1);
+        assert!(!managed.durability_satisfied());
+        assert!(managed.must_close());
+
+        // Replicated durable ACK (0x02) below target keeps it pending.
+        managed
+            .process_response(QwpResponse::DurableAck {
+                tables: vec![("trades".to_owned(), 6)],
+                local: false,
+            })
+            .expect("partial 0x02");
+        assert_eq!(managed.pending_durable_target_count(), 1);
+        assert!(!managed.durability_satisfied());
+        assert!(managed.must_close());
+
+        // Replicated durable ACK (0x02) reaching target prunes it and clears must_close().
+        managed
+            .process_response(QwpResponse::DurableAck {
+                tables: vec![("trades".to_owned(), 7)],
+                local: false,
+            })
+            .expect("satisfying 0x02");
+        assert_eq!(managed.pending_durable_target_count(), 0);
+        assert!(managed.durability_satisfied());
+        assert!(!managed.must_close());
+        assert!(!managed.transport_dead());
+
+        // Contrast: static connection with pending durable target keeps existing must_close() == false.
+        let mut static_conn =
+            ColumnConn::for_test(dummy_ws_stream(), DurableAckTiers::LegacyReplicated);
+        static_conn.push_pending(0);
+        static_conn
+            .process_response(QwpResponse::Ok {
+                sequence: 0,
+                tables: vec![("trades".to_owned(), 7)],
+            })
+            .expect("static ok");
+        assert_eq!(static_conn.pending_durable_target_count(), 1);
+        assert!(
+            !static_conn.must_close(),
+            "static connection must_close behavior must remain unchanged"
+        );
+    }
+
+    #[test]
+    fn monotonic_request_timeout_expires_under_continuous_ping_pong_chatter() {
+        use crate::ws::nosigpipe::NoSigpipeTcp;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::thread;
+
+        // Exercise all three paths:
+        // 1. Phase 1 (AckLevel::Ok, recv_qwp_response) with peer sending Ping/Pong every 15ms.
+        // 2. Phase 2 (AckLevel::Durable, keepalive = 0 -> recv_qwp_response) under Ping/Pong chatter.
+        // 3. Phase 2 (AckLevel::Durable, keepalive = 35ms -> recv_durable_response + empty PINGs)
+        //    under Ping/Pong chatter.
+        for (send_ok, ack_level, keepalive) in [
+            (false, AckLevel::Ok, Duration::ZERO),
+            (true, AckLevel::Durable, Duration::ZERO),
+            (true, AckLevel::Durable, Duration::from_millis(35)),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+            let (server, _) = listener.accept().expect("accept");
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let sent_controls = Arc::new(AtomicUsize::new(0));
+            let client_pings = Arc::new(AtomicUsize::new(0));
+
+            let reader_sock = server.try_clone().expect("clone server");
+            let stop_reader = Arc::clone(&stop);
+            let client_pings_reader = Arc::clone(&client_pings);
+            let reader_thread = thread::spawn(move || {
+                let mut reader = reader_sock;
+                let _ = reader.set_read_timeout(Some(Duration::from_millis(50)));
+                let mut hdr = [0u8; 2];
+                while !stop_reader.load(Ordering::Relaxed) {
+                    match reader.read_exact(&mut hdr) {
+                        Ok(()) => {
+                            let len = (hdr[1] & 0x7f) as usize;
+                            let mut rest = vec![0u8; 4 + len];
+                            if reader.read_exact(&mut rest).is_err() {
+                                break;
+                            }
+                            if hdr[0] & 0x0f == 0x9 {
+                                client_pings_reader.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let stop_writer = Arc::clone(&stop);
+            let sent_controls_writer = Arc::clone(&sent_controls);
+            let writer_thread = thread::spawn(move || {
+                let mut writer = server;
+                if send_ok {
+                    let mut ok = vec![QWP_STATUS_OK];
+                    ok.extend_from_slice(&0u64.to_le_bytes());
+                    ok.extend_from_slice(&1u16.to_le_bytes());
+                    ok.extend_from_slice(&1u16.to_le_bytes());
+                    ok.push(b't');
+                    ok.extend_from_slice(&1i64.to_le_bytes());
+                    let mut frame = vec![0x82u8, ok.len() as u8];
+                    frame.extend_from_slice(&ok);
+                    if writer.write_all(&frame).is_err() {
+                        return;
+                    }
+                }
+                let ping_frame = [0x89u8, 2, b'h', b'b'];
+                let pong_frame = [0x8Au8, 0];
+                let mut i = 0usize;
+                while !stop_writer.load(Ordering::Relaxed) {
+                    let frame: &[u8] = if i % 2 == 0 { &ping_frame } else { &pong_frame };
+                    if writer.write_all(frame).is_err() {
+                        break;
+                    }
+                    sent_controls_writer.fetch_add(1, Ordering::Relaxed);
+                    i += 1;
+                    thread::sleep(Duration::from_millis(15));
+                }
+            });
+
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::LegacyReplicated,
+            );
+            conn.is_discovery = true;
+            conn.request_timeout = Duration::from_millis(180);
+            conn.durable_ack_keepalive_interval = keepalive;
+            conn.push_pending(0);
+
+            let (tx, rx) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let started = Instant::now();
+                let res = conn.sync_all_acks(ack_level);
+                let elapsed = started.elapsed();
+                let must_close = conn.must_close();
+                let transport_dead = conn.transport_dead();
+                let stream_dropped = conn.stream.is_none();
+                let _ = tx.send((
+                    res.err().map(|e| (e.code(), e.msg().to_owned())),
+                    elapsed,
+                    must_close,
+                    transport_dead,
+                    stream_dropped,
+                ));
+            });
+
+            let outcome = rx.recv_timeout(Duration::from_secs(5));
+            stop.store(true, Ordering::Relaxed);
+            let _ = worker.join();
+            let _ = writer_thread.join();
+            let _ = reader_thread.join();
+
+            let (err_opt, elapsed, must_close, transport_dead, stream_dropped) =
+                outcome.expect("sync_all_acks hung under continuous Ping/Pong chatter");
+
+            let (code, msg) = err_opt.expect("sync_all_acks must time out under Ping/Pong chatter");
+            assert_eq!(code, crate::ErrorCode::SocketError, "got: {msg}");
+            assert!(
+                !msg.contains("set_timeouts failed"),
+                "Duration::ZERO must never reach set_timeouts: {msg}"
+            );
+            assert!(must_close, "timeout must latch must_close");
+            assert!(transport_dead, "timeout must latch transport_dead");
+            assert!(stream_dropped, "timeout must drop transport immediately");
+            assert!(
+                elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(3),
+                "unexpected timeout elapsed {elapsed:?} (send_ok={send_ok}, keepalive={keepalive:?})"
+            );
+            assert!(
+                sent_controls.load(Ordering::Relaxed) >= 3,
+                "peer must have sent multiple Ping/Pong frames to exercise chatter path"
+            );
+            if !keepalive.is_zero() {
+                assert!(
+                    client_pings.load(Ordering::Relaxed) >= 1,
+                    "empty keepalive PINGs must stay active during durable wait"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sync_all_acks_capped_honors_min_of_request_and_close_flush_timeout() {
+        use crate::ws::nosigpipe::NoSigpipeTcp;
+        use std::sync::mpsc;
+        use std::thread;
+
+        for (request_timeout, close_flush_timeout, label) in [
+            (
+                Duration::from_secs(10),
+                Duration::from_millis(180),
+                "close_flush_timeout caps request_timeout",
+            ),
+            (
+                Duration::from_millis(180),
+                Duration::from_secs(10),
+                "request_timeout caps close_flush_timeout",
+            ),
+            (
+                Duration::from_millis(180),
+                Duration::ZERO,
+                "zero close_flush_timeout falls back to request_timeout",
+            ),
+        ] {
+            let (client, server) = loopback_pair();
+            // Peer sends OK immediately and answers keepalive PINGs with Pong + local ACK (ignored).
+            let peer = spawn_durable_ack_on_ping_peer(
+                server,
+                QWP_STATUS_LOCAL_DURABLE_ACK,
+                Duration::ZERO,
+            );
+
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::LegacyReplicated,
+            );
+            conn.is_discovery = true;
+            conn.request_timeout = request_timeout;
+            conn.close_flush_timeout = close_flush_timeout;
+            conn.durable_ack_keepalive_interval = Duration::from_millis(30);
+            conn.push_pending(0);
+
+            let (tx, rx) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let started = Instant::now();
+                let cap = conn.close_flush_timeout();
+                let res = conn.sync_all_acks_capped(AckLevel::Durable, Some(cap));
+                let elapsed = started.elapsed();
+                let must_close = conn.must_close();
+                let transport_dead = conn.transport_dead();
+                let stream_dropped = conn.stream.is_none();
+                let pending = conn.pending_durable_target_count();
+                let _ = tx.send((
+                    res.err().map(|e| (e.code(), e.msg().to_owned())),
+                    elapsed,
+                    must_close,
+                    transport_dead,
+                    stream_dropped,
+                    pending,
+                ));
+            });
+
+            let outcome = rx.recv_timeout(Duration::from_secs(5));
+            let _ = worker.join();
+            let pings = peer.join().unwrap_or(0);
+
+            let (err_opt, elapsed, must_close, transport_dead, stream_dropped, pending) =
+                outcome.unwrap_or_else(|_| panic!("{label}: sync_all_acks_capped hung"));
+
+            let (code, msg) = err_opt.unwrap_or_else(|| panic!("{label}: expected timeout error"));
+            assert_eq!(code, crate::ErrorCode::SocketError, "{label}: {msg}");
+            assert!(
+                msg.contains("durable sync stalled")
+                    && msg.contains("1 table target(s) unconfirmed"),
+                "{label}: expected durable sync stalled target count message, got: {msg}"
+            );
+            assert!(must_close, "{label}: must_close");
+            assert!(transport_dead, "{label}: transport_dead");
+            assert!(stream_dropped, "{label}: transport dropped immediately");
+            assert_eq!(pending, 1, "{label}: pending target preserved on timeout");
+            assert!(
+                elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(3),
+                "{label}: unexpected elapsed {elapsed:?}"
+            );
+            assert!(pings >= 1, "{label}: expected keepalive PINGs");
+        }
+    }
+
+    #[test]
+    fn static_sync_resets_progress_deadline_while_discovery_enforces_single_overall_budget() {
+        use crate::ws::nosigpipe::NoSigpipeTcp;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::thread;
+
+        // 1. Static Phase 1: steadily-progressing multi-frame sync exceeding 1x request_timeout succeeds.
+        {
+            let (client, mut server) = loopback_pair();
+            let peer = thread::spawn(move || {
+                for fsn in 0..3u64 {
+                    thread::sleep(Duration::from_millis(90));
+                    if server.write_all(&ws_ok_frame(fsn, &[])).is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::Off,
+            );
+            conn.request_timeout = Duration::from_millis(200);
+            for fsn in 0..3u64 {
+                conn.push_pending(fsn);
+            }
+            let started = Instant::now();
+            conn.sync_all_acks(AckLevel::Ok)
+                .expect("static Phase 1 progress must reset request_timeout");
+            assert!(
+                started.elapsed() >= Duration::from_millis(240),
+                "expected total elapsed > 1x request_timeout"
+            );
+            assert_eq!(conn.in_flight(), 0);
+            assert!(!conn.must_close());
+            drop(conn);
+            peer.join().expect("peer");
+        }
+
+        // 2. Static Phase 1 + Phase 2: fresh Phase 2 anchor and durable watermark progress reset succeed.
+        {
+            let (client, mut server) = loopback_pair();
+            let peer = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(90));
+                if server
+                    .write_all(&ws_ok_frame(0, &[("t1", 1), ("t2", 1), ("t3", 1)]))
+                    .is_err()
+                {
+                    return;
+                }
+                for table in ["t1", "t2", "t3"] {
+                    thread::sleep(Duration::from_millis(90));
+                    if server
+                        .write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[(table, 1)]))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::LegacyReplicated,
+            );
+            conn.request_timeout = Duration::from_millis(200);
+            conn.durable_ack_keepalive_interval = Duration::ZERO;
+            conn.push_pending(0);
+            let started = Instant::now();
+            conn.sync_all_acks(AckLevel::Durable)
+                .expect("static Phase 2 progress must reset request_timeout");
+            assert!(
+                started.elapsed() >= Duration::from_millis(320),
+                "expected Phase 2 alone (270ms) and total elapsed (360ms) > 1x request_timeout"
+            );
+            assert!(conn.durability_satisfied());
+            assert!(!conn.must_close());
+            drop(conn);
+            peer.join().expect("peer");
+        }
+
+        // 3. Static with explicit max_wait cap still enforces the overall ceiling despite progress
+        // in both Phase 1 (Ok) and Phase 2 (Durable).
+        {
+            let (client, mut server) = loopback_pair();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_peer = Arc::clone(&stop);
+            let peer = thread::spawn(move || {
+                for fsn in 0..4u64 {
+                    if stop_peer.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(75));
+                    if server.write_all(&ws_ok_frame(fsn, &[])).is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::Off,
+            );
+            conn.request_timeout = Duration::from_millis(500);
+            for fsn in 0..4u64 {
+                conn.push_pending(fsn);
+            }
+            let err = conn
+                .sync_all_acks_capped(AckLevel::Ok, Some(Duration::from_millis(160)))
+                .expect_err("explicit max_wait must cap static progressing sync");
+            stop.store(true, Ordering::Relaxed);
+            drop(conn);
+            peer.join().expect("peer");
+            assert_eq!(err.code(), crate::ErrorCode::SocketError);
+            assert!(
+                !err.msg().contains("with no progress"),
+                "overall cap error should not report no-progress: {}",
+                err.msg()
+            );
+        }
+        {
+            let (client, mut server) = loopback_pair();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_peer = Arc::clone(&stop);
+            let peer = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(75));
+                if stop_peer.load(Ordering::Relaxed)
+                    || server
+                        .write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t1", 1)]))
+                        .is_err()
+                {
+                    return;
+                }
+                let t1_sent = Instant::now();
+                while t1_sent.elapsed() < Duration::from_millis(160) {
+                    if stop_peer.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                let _ =
+                    server.write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t2", 1)]));
+            });
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::LegacyReplicated,
+            );
+            conn.request_timeout = Duration::from_millis(500);
+            conn.durable_ack_keepalive_interval = Duration::from_millis(20);
+            conn.pending_durable_targets.insert("t1".to_owned(), 1);
+            conn.pending_durable_targets.insert("t2".to_owned(), 1);
+            let err = conn
+                .sync_all_acks_capped(AckLevel::Durable, Some(Duration::from_millis(160)))
+                .expect_err(
+                    "explicit max_wait must cap static Phase 2 durable sync despite progress",
+                );
+            stop.store(true, Ordering::Relaxed);
+            drop(conn);
+            peer.join().expect("peer");
+            assert_eq!(err.code(), crate::ErrorCode::SocketError);
+            assert!(
+                err.msg().contains("durable sync stalled")
+                    && err.msg().contains("1 table target(s) unconfirmed")
+                    && !err.msg().contains("no watermark progress"),
+                "overall Phase 2 cap should report DurableSync, got: {}",
+                err.msg()
+            );
+        }
+
+        // 4. Static Ping/Pong chatter still times out without hanging.
+        {
+            let (client, mut server) = loopback_pair();
+            let _ = server.set_write_timeout(Some(Duration::from_millis(100)));
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_peer = Arc::clone(&stop);
+            let peer = thread::spawn(move || {
+                while !stop_peer.load(Ordering::Relaxed) {
+                    if server.write_all(&[0x8Au8, 0]).is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::Off,
+            );
+            conn.request_timeout = Duration::from_millis(150);
+            conn.push_pending(0);
+            let (tx, rx) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let res = conn
+                    .sync_all_acks(AckLevel::Ok)
+                    .map_err(|e| (e.code(), e.msg().to_owned()));
+                let _ = tx.send(res);
+            });
+            let outcome = rx.recv_timeout(Duration::from_secs(5));
+            stop.store(true, Ordering::Relaxed);
+            let _ = worker.join();
+            let _ = peer.join();
+            let (code, msg) = outcome
+                .expect("static Ping/Pong chatter hung")
+                .expect_err("static Ping/Pong chatter must fail");
+            assert_eq!(code, crate::ErrorCode::SocketError);
+            assert!(msg.contains("with no progress"), "got: {msg}");
+        }
+
+        // 5. Contrast: discovery mode enforces ONE un-resettable budget across Phase 1 + Phase 2.
+        // The peer delivers t2 past the single cross-phase budget (300ms) but well within a
+        // fresh Phase 2 re-anchor (130+300=430ms) or a t1 progress reset (210+300=510ms), so
+        // only a shared cross-phase deadline rejects the sync.
+        {
+            let (client, mut server) = loopback_pair();
+            let _ = server.set_write_timeout(Some(Duration::from_millis(100)));
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_peer = Arc::clone(&stop);
+            let peer = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(130));
+                if server
+                    .write_all(&ws_ok_frame(0, &[("t1", 1), ("t2", 1)]))
+                    .is_err()
+                {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(80));
+                if server
+                    .write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t1", 1)]))
+                    .is_err()
+                {
+                    return;
+                }
+                let t1_sent = Instant::now();
+                while t1_sent.elapsed() < Duration::from_millis(150) {
+                    if stop_peer.load(Ordering::Relaxed) || server.write_all(&[0x8Au8, 0]).is_err()
+                    {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                if !stop_peer.load(Ordering::Relaxed) {
+                    let _ = server
+                        .write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t2", 1)]));
+                }
+            });
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::LegacyReplicated,
+            );
+            conn.is_discovery = true;
+            conn.request_timeout = Duration::from_millis(300);
+            conn.durable_ack_keepalive_interval = Duration::from_millis(20);
+            conn.push_pending(0);
+            let started = Instant::now();
+            let err = conn
+                .sync_all_acks(AckLevel::Durable)
+                .expect_err("discovery mode must enforce single overall budget across phases");
+            let elapsed = started.elapsed();
+            stop.store(true, Ordering::Relaxed);
+            assert!(conn.must_close());
+            assert!(conn.transport_dead());
+            assert!(conn.stream.is_none());
+            drop(conn);
+            peer.join().expect("peer");
+            assert_eq!(err.code(), crate::ErrorCode::SocketError);
+            assert!(
+                err.msg().contains("durable sync stalled")
+                    && err.msg().contains("1 table target(s) unconfirmed"),
+                "expected 1 unconfirmed table target diagnostic, got: {}",
+                err.msg()
+            );
+            assert!(
+                elapsed >= Duration::from_millis(260) && elapsed < Duration::from_secs(3),
+                "unexpected discovery timeout elapsed {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_and_phase2_only_sync_all_acks_capped_behave_cleanly() {
+        // 1. Already-idle, already-durable connection with a tiny max_wait returns Ok(())
+        // without latching or doing socket I/O, and prunes satisfied targets.
+        let mut conn = ColumnConn::for_test(dummy_ws_stream(), DurableAckTiers::LegacyReplicated);
+        conn.is_discovery = true;
+        conn.durable_watermarks.insert("trades".to_owned(), 7);
+        conn.pending_durable_targets.insert("trades".to_owned(), 7);
+
+        conn.sync_all_acks_capped(AckLevel::Ok, Some(Duration::from_nanos(1)))
+            .expect("idle Ok sync with tiny max_wait must succeed without latching");
+        assert!(!conn.must_close());
+        assert!(!conn.transport_dead());
+        assert_eq!(conn.pending_durable_target_count(), 0);
+
+        conn.sync_all_acks_capped(AckLevel::Durable, Some(Duration::from_nanos(1)))
+            .expect("idle Durable sync with tiny max_wait must succeed without latching");
+        assert!(!conn.must_close());
+        assert!(!conn.transport_dead());
+
+        // 2. Phase-2-only (in_flight == 0, unconfirmed durable target) times out as DurableSync,
+        // never SyncAck ("0 frame(s) unacked").
+        let (client, _server) = loopback_pair();
+        let mut conn = ColumnConn::for_test(
+            WsStream::Plain(crate::ws::nosigpipe::NoSigpipeTcp::new(client).expect("nosigpipe")),
+            DurableAckTiers::LegacyReplicated,
+        );
+        conn.is_discovery = true;
+        conn.durable_ack_keepalive_interval = Duration::from_millis(10);
+        conn.pending_durable_targets.insert("trades".to_owned(), 5);
+
+        let err = conn
+            .sync_all_acks_capped(AckLevel::Durable, Some(Duration::from_millis(40)))
+            .expect_err("phase-2-only wait must time out");
+        assert_eq!(err.code(), crate::ErrorCode::SocketError);
+        assert!(
+            err.msg().contains("durable sync stalled")
+                && err.msg().contains("1 table target(s) unconfirmed"),
+            "phase-2-only timeout must report DurableSync, got: {}",
+            err.msg()
+        );
+        assert!(
+            !err.msg().contains("0 frame(s) unacked"),
+            "phase-2-only timeout must not report SyncAck: {}",
+            err.msg()
+        );
+        assert!(conn.must_close());
+        assert!(conn.transport_dead());
+        assert!(conn.stream.is_none());
+    }
+
+    #[test]
+    fn drain_one_ack_blocking_enforces_slot_timeout_and_restores_base_timeout() {
+        use crate::ws::nosigpipe::NoSigpipeTcp;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::thread;
+
+        // 1. Ping/Pong chatter + non-advancing OK frames expire at request_timeout with SlotAck
+        // diagnostic and drop the socket immediately while conn is still alive.
+        {
+            let (client, server) = loopback_pair();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_writer = Arc::clone(&stop);
+            let mut reader_peer = server.try_clone().expect("clone server");
+            reader_peer
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("peer read timeout");
+            let writer_peer = thread::spawn(move || {
+                let mut writer = server;
+                let _ = writer.set_write_timeout(Some(Duration::from_millis(100)));
+                let stale_ok = ws_ok_frame(0, &[]);
+                let ping = [0x89u8, 1, b'p'];
+                let pong = [0x8Au8, 0];
+                // Send a few Pings upfront so Ping->Pong handling is exercised, then flood
+                // non-advancing OK + Pong frames continuously so remaining_or_timeout always fires.
+                for _ in 0..3 {
+                    if writer.write_all(&ping).is_err() {
+                        return;
+                    }
+                }
+                let mut i = 0usize;
+                while !stop_writer.load(Ordering::Relaxed) {
+                    let frame: &[u8] = if i % 2 == 0 { &stale_ok } else { &pong };
+                    if writer.write_all(frame).is_err() {
+                        break;
+                    }
+                    i += 1;
+                }
+            });
+
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::Off,
+            );
+            conn.request_timeout = Duration::from_millis(160);
+            conn.push_pending(5);
+
+            let (tx, rx) = mpsc::channel();
+            let (hold_tx, hold_rx) = mpsc::channel::<()>();
+            let worker = thread::spawn(move || {
+                let started = Instant::now();
+                let res = conn
+                    .drain_one_ack_blocking()
+                    .map_err(|e| (e.code(), e.msg().to_owned()));
+                let elapsed = started.elapsed();
+                let must_close = conn.must_close();
+                let transport_dead = conn.transport_dead();
+                let stream_dropped = conn.stream.is_none();
+                let _ = tx.send((res, elapsed, must_close, transport_dead, stream_dropped));
+                // Keep `conn` alive until the test verifies peer EOF.
+                let _ = hold_rx.recv_timeout(Duration::from_secs(3));
+            });
+
+            let outcome = rx.recv_timeout(Duration::from_secs(5));
+            // Drain any client PONGs on reader_peer until EOF/reset while worker still holds `conn`.
+            let mut peer_closed = false;
+            let mut buf = [0u8; 64];
+            if outcome.is_ok() {
+                loop {
+                    match reader_peer.read(&mut buf) {
+                        Ok(0) => {
+                            peer_closed = true;
+                            break;
+                        }
+                        Ok(_) => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::BrokenPipe
+                                    | io::ErrorKind::ConnectionAborted
+                            ) =>
+                        {
+                            // Flood writer may leave unread bytes in client recv buf -> TCP RST.
+                            peer_closed = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            let _ = hold_tx.send(());
+            let _ = worker.join();
+            let _ = writer_peer.join();
+
+            let (res, elapsed, must_close, transport_dead, stream_dropped) =
+                outcome.expect("drain_one_ack_blocking hung under chatter");
+            let (code, msg) = res.expect_err("drain_one_ack_blocking must time out");
+            assert_eq!(code, crate::ErrorCode::SocketError);
+            assert!(
+                msg.contains("no slot-freeing ack"),
+                "expected SlotAck diagnostic, got: {msg}"
+            );
+            assert!(must_close);
+            assert!(transport_dead);
+            assert!(stream_dropped);
+            assert!(
+                peer_closed,
+                "peer must observe closure while conn is still alive"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(130) && elapsed < Duration::from_secs(3),
+                "unexpected SlotAck elapsed {elapsed:?}"
+            );
+        }
+
+        // 2. Slot-freeing OK after a non-advancing OK + Pong succeeds and restores base_timeout.
+        {
+            let (client, mut server) = loopback_pair();
+            let client_probe = client.try_clone().expect("clone client");
+            let peer = thread::spawn(move || {
+                let _ = server.write_all(&ws_ok_frame(0, &[]));
+                let _ = server.write_all(&[0x8Au8, 0]);
+                thread::sleep(Duration::from_millis(40));
+                let _ = server.write_all(&ws_ok_frame(5, &[]));
+            });
+
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::Off,
+            );
+            conn.request_timeout = Duration::from_secs(5);
+            conn.push_pending(5);
+            conn.push_pending(6);
+
+            conn.drain_one_ack_blocking()
+                .expect("advancing OK must free a slot");
+            assert_eq!(conn.in_flight(), 1);
+            assert!(!conn.must_close());
+            assert_eq!(
+                client_probe.read_timeout().expect("read_timeout"),
+                Some(Duration::from_secs(5)),
+                "base read timeout must be restored after slot release"
+            );
+            assert_eq!(
+                client_probe.write_timeout().expect("write_timeout"),
+                Some(Duration::from_secs(5)),
+                "base write timeout must be restored after slot release"
+            );
+            drop(conn);
+            peer.join().expect("peer");
+        }
+    }
+
+    #[test]
+    fn sync_all_acks_capped_phase1_cap_zero_request_timeout_and_timeout_restoration() {
+        use crate::ws::nosigpipe::NoSigpipeTcp;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::thread;
+
+        // 1. Phase 1 (SyncAck) capped by max_wait when request_timeout is large or ZERO.
+        for (request_timeout, label) in [
+            (Duration::from_secs(10), "large request_timeout"),
+            (Duration::ZERO, "zero request_timeout"),
+        ] {
+            let (client, mut server) = loopback_pair();
+            let _ = server.set_write_timeout(Some(Duration::from_millis(100)));
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_peer = Arc::clone(&stop);
+            let peer = thread::spawn(move || {
+                while !stop_peer.load(Ordering::Relaxed) {
+                    if server.write_all(&[0x8Au8, 0]).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::LegacyReplicated,
+            );
+            conn.is_discovery = true;
+            conn.request_timeout = request_timeout;
+            conn.push_pending(0);
+
+            let (tx, rx) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let started = Instant::now();
+                let res = conn
+                    .sync_all_acks_capped(AckLevel::Ok, Some(Duration::from_millis(150)))
+                    .map_err(|e| (e.code(), e.msg().to_owned()));
+                let _ = tx.send((res, started.elapsed()));
+            });
+
+            let outcome = rx.recv_timeout(Duration::from_secs(5));
+            stop.store(true, Ordering::Relaxed);
+            let _ = worker.join();
+            let _ = peer.join();
+
+            let (res, elapsed) = outcome.unwrap_or_else(|_| panic!("{label}: Phase 1 cap hung"));
+            let (code, msg) = res.expect_err("Phase 1 cap must time out");
+            assert_eq!(code, crate::ErrorCode::SocketError, "{label}: {msg}");
+            assert!(
+                msg.contains("1 frame(s) unacked within"),
+                "{label}: expected Phase 1 SyncAck diagnostic, got: {msg}"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(120) && elapsed < Duration::from_secs(3),
+                "{label}: unexpected elapsed {elapsed:?}"
+            );
+        }
+
+        // 2. Successful sync_all_acks_capped restores base_timeout (both finite and None/ZERO).
+        for (request_timeout, expected_restored) in [
+            (Duration::from_secs(5), Some(Duration::from_secs(5))),
+            (Duration::ZERO, None),
+        ] {
+            let (client, mut server) = loopback_pair();
+            let client_probe = client.try_clone().expect("clone client");
+            let peer = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(25));
+                let _ = server.write_all(&ws_ok_frame(0, &[("t", 1)]));
+                let _ =
+                    server.write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t", 1)]));
+            });
+
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::LegacyReplicated,
+            );
+            conn.is_discovery = true;
+            conn.request_timeout = request_timeout;
+            conn.durable_ack_keepalive_interval = Duration::ZERO;
+            conn.push_pending(0);
+
+            conn.sync_all_acks_capped(AckLevel::Durable, Some(Duration::from_millis(500)))
+                .expect("capped sync must succeed");
+            assert_eq!(
+                client_probe.read_timeout().expect("read_timeout"),
+                expected_restored,
+                "base read timeout must be restored on success"
+            );
+            assert_eq!(
+                client_probe.write_timeout().expect("write_timeout"),
+                expected_restored,
+                "base write timeout must be restored on success"
+            );
+            drop(conn);
+            peer.join().expect("peer");
+        }
+    }
+
+    #[test]
+    fn discovery_durable_tracking_and_watermark_guards_are_load_bearing() {
+        // 1. Even with DurableAckTiers::Off, discovery mode still tracks pending durable targets
+        // on advancing OK frames (exercises `self.is_discovery ||` guard).
+        let mut off_managed = ColumnConn::for_test(dummy_ws_stream(), DurableAckTiers::Off);
+        off_managed.is_discovery = true;
+        off_managed.push_pending(0);
+        off_managed
+            .process_response(QwpResponse::Ok {
+                sequence: 0,
+                tables: vec![("trades".to_owned(), 4)],
+            })
+            .expect("ok");
+        assert_eq!(
+            off_managed.pending_durable_target_count(),
+            1,
+            "discovery mode must track durable targets even when tiers == Off"
+        );
+        assert!(off_managed.must_close());
+
+        // 2. Even with DurableAckTiers::Local, discovery mode ignores local 0x0E and accepts only
+        // replicated 0x02 (exercises `!self.is_discovery &&` guard).
+        let mut local_managed = ColumnConn::for_test(dummy_ws_stream(), DurableAckTiers::Local);
+        local_managed.is_discovery = true;
+        local_managed.push_pending(0);
+        local_managed
+            .process_response(QwpResponse::Ok {
+                sequence: 0,
+                tables: vec![("trades".to_owned(), 4)],
+            })
+            .expect("ok");
+        local_managed
+            .process_response(QwpResponse::DurableAck {
+                tables: vec![("trades".to_owned(), 4)],
+                local: true,
+            })
+            .expect("local durable ack ignored");
+        assert_eq!(local_managed.pending_durable_target_count(), 1);
+        assert!(local_managed.must_close());
+
+        local_managed
+            .process_response(QwpResponse::DurableAck {
+                tables: vec![("trades".to_owned(), 4)],
+                local: false,
+            })
+            .expect("replicated durable ack accepted");
+        assert_eq!(local_managed.pending_durable_target_count(), 0);
+        assert!(!local_managed.must_close());
+
+        // 3. Advancing OK (`popped > 0`) reporting a `(table, seq_txn)` already satisfied by
+        // `durable_watermarks` must NOT re-insert into `pending_durable_targets`
+        // (exercises `if !already_durable` guard).
+        local_managed.push_pending(1);
+        local_managed
+            .process_response(QwpResponse::Ok {
+                sequence: 1,
+                tables: vec![("trades".to_owned(), 4)],
+            })
+            .expect("advancing ok already covered by durable watermark");
+        assert_eq!(local_managed.in_flight(), 0);
+        assert_eq!(
+            local_managed.pending_durable_target_count(),
+            0,
+            "already-durable seq_txn in advancing OK must not re-insert pending target"
+        );
+        assert!(
+            !local_managed.must_close(),
+            "discovery connection must stay recyclable when advancing OK is already durable"
+        );
+    }
+
+    #[test]
+    fn split_chunk_ws_reads_respect_monotonic_deadline() {
+        use crate::ws::nosigpipe::NoSigpipeTcp;
+        use std::thread;
+
+        // 1. Trickled 1-byte-at-a-time WS frame (splits both 2-byte header and 11-byte payload)
+        // completes cleanly within the monotonic deadline.
+        {
+            let (client, mut server) = loopback_pair();
+            let frame = ws_ok_frame(0, &[]);
+            assert_eq!(frame.len(), 13);
+            let peer = thread::spawn(move || {
+                for byte in frame {
+                    if server.write_all(&[byte]).is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(8));
+                }
+            });
+
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::Off,
+            );
+            conn.is_discovery = true;
+            conn.request_timeout = Duration::from_secs(2);
+            conn.push_pending(0);
+
+            conn.sync_all_acks(AckLevel::Ok)
+                .expect("trickled multi-chunk frame must succeed within deadline");
+            assert_eq!(conn.in_flight(), 0);
+            assert!(!conn.must_close());
+            drop(conn);
+            peer.join().expect("peer");
+        }
+
+        // 2. Partial payload that stalls mid-frame expires at the monotonic deadline and drops
+        // the socket immediately.
+        {
+            let (client, mut server) = loopback_pair();
+            let frame = ws_ok_frame(0, &[]);
+            // Send complete 2-byte header + only 3 bytes of the 11-byte payload, then stall.
+            server.write_all(&frame[..5]).expect("write partial frame");
+
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::Off,
+            );
+            conn.is_discovery = true;
+            conn.request_timeout = Duration::from_millis(150);
+            conn.push_pending(0);
+
+            let started = Instant::now();
+            let err = conn
+                .sync_all_acks(AckLevel::Ok)
+                .expect_err("stalled mid-payload read must time out");
+            let elapsed = started.elapsed();
+            assert_eq!(err.code(), crate::ErrorCode::SocketError);
+            assert!(conn.must_close());
+            assert!(conn.transport_dead());
+            assert!(conn.stream.is_none());
+            assert!(
+                elapsed >= Duration::from_millis(120) && elapsed < Duration::from_secs(3),
+                "unexpected partial-frame timeout elapsed {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_metadata_accessors_and_effective_timeout_math() {
+        let mut conn = ColumnConn::for_test(dummy_ws_stream(), DurableAckTiers::LegacyReplicated);
+        assert_eq!(conn.discovered_endpoint(), None);
+        assert_eq!(conn.bound_binding(), None);
+        assert!(!conn.is_discovery());
+        assert_eq!(conn.close_flush_timeout(), Duration::ZERO);
+
+        let binding = Arc::new(test_binding());
+        conn.discovered_endpoint = Some(("primary.example".to_owned(), "9000".to_owned()));
+        conn.bound_binding = Some(Arc::clone(&binding));
+        conn.is_discovery = true;
+        conn.close_flush_timeout = Duration::from_secs(5);
+
+        assert_eq!(
+            conn.discovered_endpoint(),
+            Some(("primary.example", "9000"))
+        );
+        assert_eq!(conn.bound_binding(), Some(&binding));
+        assert!(conn.is_discovery());
+        assert_eq!(conn.close_flush_timeout(), Duration::from_secs(5));
+
+        // Pure boundary checks for effective_sync_timeout and WaitDeadline overflow safety.
+        assert_eq!(
+            effective_sync_timeout(Duration::from_secs(30), None),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            effective_sync_timeout(Duration::from_secs(30), Some(Duration::from_secs(5))),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            effective_sync_timeout(Duration::from_secs(3), Some(Duration::from_secs(5))),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            effective_sync_timeout(Duration::from_secs(30), Some(Duration::ZERO)),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(effective_sync_timeout(Duration::ZERO, None), None);
+        assert_eq!(
+            effective_sync_timeout(Duration::ZERO, Some(Duration::from_secs(5))),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            effective_sync_timeout(Duration::ZERO, Some(Duration::ZERO)),
+            None
+        );
+        // Duration::MAX must never panic in checked_add.
+        assert!(WaitDeadline::from_budget(Some(Duration::MAX), WaitTimeoutKind::SyncAck).is_none());
+
+        // Pure boundary checks for WaitDeadline::earlier (x < y, y < x, tie, and None pairs).
+        let base = Instant::now();
+        let early = WaitDeadline {
+            deadline: base + Duration::from_secs(1),
+            budget: Duration::from_secs(1),
+            kind: WaitTimeoutKind::SyncAck,
+        };
+        let late = WaitDeadline {
+            deadline: base + Duration::from_secs(5),
+            budget: Duration::from_secs(5),
+            kind: WaitTimeoutKind::SyncAckNoProgress,
+        };
+        let tie_second = WaitDeadline {
+            deadline: early.deadline,
+            budget: Duration::from_secs(9),
+            kind: WaitTimeoutKind::DurableSyncNoProgress,
+        };
+
+        let chosen = WaitDeadline::earlier(Some(early), Some(late)).expect("x < y");
+        assert_eq!(chosen.deadline, early.deadline);
+        assert_eq!(chosen.budget, early.budget);
+        assert!(matches!(chosen.kind, WaitTimeoutKind::SyncAck));
+
+        let chosen = WaitDeadline::earlier(Some(late), Some(early)).expect("y < x");
+        assert_eq!(chosen.deadline, early.deadline);
+        assert_eq!(chosen.budget, early.budget);
+        assert!(matches!(chosen.kind, WaitTimeoutKind::SyncAck));
+
+        let chosen = WaitDeadline::earlier(Some(early), Some(tie_second)).expect("tie picks a");
+        assert_eq!(chosen.deadline, early.deadline);
+        assert_eq!(chosen.budget, early.budget);
+        assert!(matches!(chosen.kind, WaitTimeoutKind::SyncAck));
+
+        let chosen = WaitDeadline::earlier(Some(early), None).expect("(Some, None)");
+        assert_eq!(chosen.deadline, early.deadline);
+        assert!(matches!(chosen.kind, WaitTimeoutKind::SyncAck));
+
+        let chosen = WaitDeadline::earlier(None, Some(late)).expect("(None, Some)");
+        assert_eq!(chosen.deadline, late.deadline);
+        assert!(matches!(chosen.kind, WaitTimeoutKind::SyncAckNoProgress));
+
+        assert!(WaitDeadline::earlier(None, None).is_none());
     }
 }
