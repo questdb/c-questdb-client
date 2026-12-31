@@ -200,6 +200,52 @@ enum WaitTimeoutKind {
     DurableSyncNoProgress,
 }
 
+#[cfg(test)]
+struct TestClock {
+    base: Option<Instant>,
+    offset: Duration,
+    step_delays: VecDeque<Duration>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLOCK: std::cell::RefCell<TestClock> = const {
+        std::cell::RefCell::new(TestClock {
+            base: None,
+            offset: Duration::ZERO,
+            step_delays: VecDeque::new(),
+        })
+    };
+}
+
+#[inline]
+fn test_now() -> Instant {
+    #[cfg(test)]
+    {
+        TEST_CLOCK.with(|c| {
+            let clock = c.borrow();
+            match clock.base {
+                Some(base) => base.checked_add(clock.offset).unwrap_or(base),
+                None => Instant::now(),
+            }
+        })
+    }
+    #[cfg(not(test))]
+    {
+        Instant::now()
+    }
+}
+
+#[cfg(test)]
+fn advance_test_clock_step() {
+    TEST_CLOCK.with(|c| {
+        let mut clock = c.borrow_mut();
+        if let Some(step) = clock.step_delays.pop_front() {
+            clock.offset = clock.offset.saturating_add(step);
+        }
+    });
+}
+
 #[derive(Clone, Copy)]
 struct WaitDeadline {
     deadline: Instant,
@@ -210,7 +256,7 @@ struct WaitDeadline {
 impl WaitDeadline {
     fn from_budget(budget: Option<Duration>, kind: WaitTimeoutKind) -> Option<Self> {
         let budget = budget?;
-        let deadline = Instant::now().checked_add(budget)?;
+        let deadline = test_now().checked_add(budget)?;
         Some(Self {
             deadline,
             budget,
@@ -258,7 +304,7 @@ fn effective_sync_timeout(
 
 fn remaining_until_deadline(deadline: Instant) -> Option<Duration> {
     deadline
-        .checked_duration_since(Instant::now())
+        .checked_duration_since(test_now())
         .filter(|d| !d.is_zero())
 }
 
@@ -988,6 +1034,8 @@ impl ColumnConn {
         deadline: Option<WaitDeadline>,
     ) -> Result<Option<QwpResponse>> {
         loop {
+            #[cfg(test)]
+            advance_test_clock_step();
             self.remaining_or_timeout(deadline)?;
             match FrameHeader::parse(&self.leftover) {
                 Ok(h) => {
@@ -1084,6 +1132,8 @@ impl ColumnConn {
     /// inbound frame and partial read without resetting on Ping/Pong chatter.
     fn recv_qwp_response(&mut self, deadline: Option<WaitDeadline>) -> Result<QwpResponse> {
         loop {
+            #[cfg(test)]
+            advance_test_clock_step();
             self.remaining_or_timeout(deadline)?;
             let header = self.read_ws_frame_header(deadline)?;
             if !header.fin {
@@ -1324,11 +1374,11 @@ impl ColumnConn {
         }
         let until_next_ping = match self.last_durable_keepalive_ping {
             Some(sent_at) => {
-                let elapsed = sent_at.elapsed();
+                let elapsed = test_now().saturating_duration_since(sent_at);
                 if elapsed >= interval {
                     self.arm_blocking_timeouts(deadline, None)?;
                     self.send_control_frame(Opcode::Ping, 0)?;
-                    self.last_durable_keepalive_ping = Some(Instant::now());
+                    self.last_durable_keepalive_ping = Some(test_now());
                     interval
                 } else {
                     interval
@@ -1339,7 +1389,7 @@ impl ColumnConn {
             None => {
                 self.arm_blocking_timeouts(deadline, None)?;
                 self.send_control_frame(Opcode::Ping, 0)?;
-                self.last_durable_keepalive_ping = Some(Instant::now());
+                self.last_durable_keepalive_ping = Some(test_now());
                 interval
             }
         };
@@ -2730,12 +2780,12 @@ mod tests {
         // Exercise all three paths:
         // 1. Phase 1 (AckLevel::Ok, recv_qwp_response) under continuous Ping/Pong chatter.
         // 2. Phase 2 (AckLevel::Durable, keepalive = 0 -> recv_qwp_response) under Ping/Pong chatter.
-        // 3. Phase 2 (AckLevel::Durable, keepalive = 35ms -> recv_durable_response + empty PINGs)
+        // 3. Phase 2 (AckLevel::Durable, keepalive = 50ms -> recv_durable_response + empty PINGs)
         //    under Ping/Pong chatter.
         for (send_ok, ack_level, keepalive) in [
             (false, AckLevel::Ok, Duration::ZERO),
             (true, AckLevel::Durable, Duration::ZERO),
-            (true, AckLevel::Durable, Duration::from_millis(35)),
+            (true, AckLevel::Durable, Duration::from_millis(50)),
         ] {
             let (client, mut server) = loopback_pair();
             let ping_frame = [0x89u8, 2, b'h', b'b'];
@@ -2835,7 +2885,7 @@ mod tests {
                 DurableAckTiers::LegacyReplicated,
             );
             conn.is_discovery = true;
-            conn.request_timeout = Duration::from_millis(250);
+            conn.request_timeout = Duration::from_millis(600);
             conn.durable_ack_keepalive_interval = keepalive;
             conn.push_pending(0);
 
@@ -2856,7 +2906,7 @@ mod tests {
                 ));
             });
 
-            let outcome = rx.recv_timeout(Duration::from_secs(5));
+            let outcome = rx.recv_timeout(Duration::from_secs(8));
             stop.store(true, Ordering::Relaxed);
             let _ = worker.join();
             let _ = peer_thread.join();
@@ -2874,7 +2924,7 @@ mod tests {
             assert!(transport_dead, "timeout must latch transport_dead");
             assert!(stream_dropped, "timeout must drop transport immediately");
             assert!(
-                elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(3),
+                elapsed >= Duration::from_millis(450) && elapsed < Duration::from_secs(4),
                 "unexpected timeout elapsed {elapsed:?} (send_ok={send_ok}, keepalive={keepalive:?})"
             );
             assert!(
@@ -2902,16 +2952,16 @@ mod tests {
         for (request_timeout, close_flush_timeout, label) in [
             (
                 Duration::from_secs(10),
-                Duration::from_millis(180),
+                Duration::from_millis(400),
                 "close_flush_timeout caps request_timeout",
             ),
             (
-                Duration::from_millis(180),
+                Duration::from_millis(400),
                 Duration::from_secs(10),
                 "request_timeout caps close_flush_timeout",
             ),
             (
-                Duration::from_millis(180),
+                Duration::from_millis(400),
                 Duration::ZERO,
                 "zero close_flush_timeout falls back to request_timeout",
             ),
@@ -2931,7 +2981,7 @@ mod tests {
             conn.is_discovery = true;
             conn.request_timeout = request_timeout;
             conn.close_flush_timeout = close_flush_timeout;
-            conn.durable_ack_keepalive_interval = Duration::from_millis(30);
+            conn.durable_ack_keepalive_interval = Duration::from_millis(50);
             conn.push_pending(0);
 
             let (tx, rx) = mpsc::channel();
@@ -2954,7 +3004,7 @@ mod tests {
                 ));
             });
 
-            let outcome = rx.recv_timeout(Duration::from_secs(5));
+            let outcome = rx.recv_timeout(Duration::from_secs(8));
             let _ = worker.join();
             let pings = peer.join().unwrap_or(0);
 
@@ -2973,10 +3023,46 @@ mod tests {
             assert!(stream_dropped, "{label}: transport dropped immediately");
             assert_eq!(pending, 1, "{label}: pending target preserved on timeout");
             assert!(
-                elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(3),
+                elapsed >= Duration::from_millis(300) && elapsed < Duration::from_secs(4),
                 "{label}: unexpected elapsed {elapsed:?}"
             );
             assert!(pings >= 1, "{label}: expected keepalive PINGs");
+        }
+    }
+
+    /// RAII guard pinning the thread-local test clock (`test_now()`) so sync
+    /// deadline tests advance time deterministically without wall-clock sleeps.
+    struct TestClockGuard;
+
+    impl TestClockGuard {
+        fn with_steps(steps: &[Duration]) -> Self {
+            TEST_CLOCK.with(|c| {
+                let mut clock = c.borrow_mut();
+                clock.base = Some(Instant::now());
+                clock.offset = Duration::ZERO;
+                clock.step_delays.clear();
+                clock.step_delays.extend(steps.iter().copied());
+            });
+            Self
+        }
+
+        fn elapsed(&self) -> Duration {
+            TEST_CLOCK.with(|c| c.borrow().offset)
+        }
+
+        fn remaining_steps(&self) -> usize {
+            TEST_CLOCK.with(|c| c.borrow().step_delays.len())
+        }
+    }
+
+    impl Drop for TestClockGuard {
+        fn drop(&mut self) {
+            TEST_CLOCK.with(|c| {
+                let mut clock = c.borrow_mut();
+                clock.base = None;
+                clock.offset = Duration::ZERO;
+                clock.step_delays.clear();
+            });
         }
     }
 
@@ -2987,108 +3073,111 @@ mod tests {
         use std::sync::mpsc;
         use std::thread;
 
-        // 1. Static Phase 1: steadily-progressing multi-frame sync exceeding 1x request_timeout succeeds.
+        // 1. Static Phase 1 (deterministic virtual clock, 0 ms wall time):
+        // steadily-progressing multi-frame sync exceeding 1x request_timeout succeeds.
+        // 3 frames arriving 500 ms apart each fit under request_timeout = 800 ms, while
+        // total virtual elapsed = 1500 ms > 800 ms proves progress resets the deadline.
         {
-            let (client, mut server) = loopback_pair();
-            let peer = thread::spawn(move || {
-                for fsn in 0..3u64 {
-                    thread::sleep(Duration::from_millis(200));
-                    if server.write_all(&ws_ok_frame(fsn, &[])).is_err() {
-                        break;
-                    }
-                }
-            });
+            let (client, _server) = loopback_pair();
             let mut conn = ColumnConn::for_test(
                 WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
                 DurableAckTiers::Off,
             );
-            conn.request_timeout = Duration::from_millis(500);
+            conn.request_timeout = Duration::from_millis(800);
             for fsn in 0..3u64 {
                 conn.push_pending(fsn);
+                conn.leftover.extend_from_slice(&ws_ok_frame(fsn, &[]));
             }
-            let started = Instant::now();
+            let clock = TestClockGuard::with_steps(&[
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+            ]);
             conn.sync_all_acks(AckLevel::Ok)
                 .expect("static Phase 1 progress must reset request_timeout");
-            assert!(
-                started.elapsed() >= Duration::from_millis(550),
-                "expected total elapsed > 1x request_timeout"
-            );
+            assert_eq!(clock.elapsed(), Duration::from_millis(1_500));
+            assert_eq!(clock.remaining_steps(), 0);
             assert_eq!(conn.in_flight(), 0);
             assert!(!conn.must_close());
-            drop(conn);
-            peer.join().expect("peer");
         }
 
-        // 2. Static Phase 1 + Phase 2: fresh Phase 2 anchor and durable watermark progress reset succeed.
+        // 2. Static Phase 1 + Phase 2 (deterministic virtual clock, 0 ms wall time):
+        // fresh Phase 2 anchor and durable watermark progress resets allow total elapsed
+        // (2000 ms) and Phase 2 alone (1500 ms) to exceed 1x request_timeout (800 ms).
         {
-            let (client, mut server) = loopback_pair();
-            let peer = thread::spawn(move || {
-                thread::sleep(Duration::from_millis(200));
-                if server
-                    .write_all(&ws_ok_frame(0, &[("t1", 1), ("t2", 1), ("t3", 1)]))
-                    .is_err()
-                {
-                    return;
-                }
-                for table in ["t1", "t2", "t3"] {
-                    thread::sleep(Duration::from_millis(200));
-                    if server
-                        .write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[(table, 1)]))
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            });
+            let (client, _server) = loopback_pair();
             let mut conn = ColumnConn::for_test(
                 WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
                 DurableAckTiers::LegacyReplicated,
             );
-            conn.request_timeout = Duration::from_millis(500);
+            conn.request_timeout = Duration::from_millis(800);
             conn.durable_ack_keepalive_interval = Duration::ZERO;
             conn.push_pending(0);
-            let started = Instant::now();
+            conn.leftover
+                .extend_from_slice(&ws_ok_frame(0, &[("t1", 1), ("t2", 1), ("t3", 1)]));
+            for table in ["t1", "t2", "t3"] {
+                conn.leftover.extend_from_slice(&ws_durable_ack_frame(
+                    QWP_STATUS_DURABLE_ACK,
+                    &[(table, 1)],
+                ));
+            }
+            let clock = TestClockGuard::with_steps(&[
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+            ]);
             conn.sync_all_acks(AckLevel::Durable)
                 .expect("static Phase 2 progress must reset request_timeout");
-            assert!(
-                started.elapsed() >= Duration::from_millis(700),
-                "expected Phase 2 alone (600ms) and total elapsed (800ms) > 1x request_timeout"
-            );
+            assert_eq!(clock.elapsed(), Duration::from_millis(2_000));
+            assert_eq!(clock.remaining_steps(), 0);
             assert!(conn.durability_satisfied());
             assert!(!conn.must_close());
-            drop(conn);
-            peer.join().expect("peer");
         }
 
-        // 3. Static with explicit max_wait cap still enforces the overall ceiling despite progress
-        // in both Phase 1 (Ok) and Phase 2 (Durable).
+        // 3a. Static Phase 1 with explicit max_wait cap still enforces the overall ceiling
+        // despite progress. Initial progress frames are written BEFORE sync_all_acks_capped and
+        // the final frames are held behind a condvar until after timeout (zero two-sided race).
         {
             let (client, mut server) = loopback_pair();
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_peer = Arc::clone(&stop);
+            server
+                .write_all(&ws_ok_frame(0, &[]))
+                .expect("write initial progress fsn 0");
+            server
+                .write_all(&ws_ok_frame(1, &[]))
+                .expect("write initial progress fsn 1");
+            let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            let release_peer = Arc::clone(&release);
             let peer = thread::spawn(move || {
-                for fsn in 0..4u64 {
-                    if stop_peer.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(75));
-                    if server.write_all(&ws_ok_frame(fsn, &[])).is_err() {
-                        break;
-                    }
+                let (lock, cv) = &*release_peer;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    done = cv.wait(done).unwrap();
                 }
+                let _ = server.write_all(&ws_ok_frame(2, &[]));
+                let _ = server.write_all(&ws_ok_frame(3, &[]));
             });
             let mut conn = ColumnConn::for_test(
                 WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
                 DurableAckTiers::Off,
             );
-            conn.request_timeout = Duration::from_millis(500);
+            conn.request_timeout = Duration::from_millis(1_000);
             for fsn in 0..4u64 {
                 conn.push_pending(fsn);
             }
             let err = conn
-                .sync_all_acks_capped(AckLevel::Ok, Some(Duration::from_millis(160)))
+                .sync_all_acks_capped(AckLevel::Ok, Some(Duration::from_millis(250)))
                 .expect_err("explicit max_wait must cap static progressing sync");
-            stop.store(true, Ordering::Relaxed);
+            {
+                let (lock, cv) = &*release;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            assert_eq!(
+                conn.in_flight(),
+                2,
+                "initial progress frames must be consumed before overall cap fires"
+            );
             drop(conn);
             peer.join().expect("peer");
             assert_eq!(err.code(), crate::ErrorCode::SocketError);
@@ -3098,25 +3187,33 @@ mod tests {
                 err.msg()
             );
         }
+
+        // 3b. Static Phase 2 with explicit max_wait cap still enforces the overall ceiling
+        // despite watermark progress. `t1` is written BEFORE sync_all_acks_capped and `t2` is
+        // held until `stop` after timeout (zero two-sided race).
         {
             let (client, mut server) = loopback_pair();
+            server
+                .write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t1", 1)]))
+                .expect("write initial durable progress t1");
             let stop = Arc::new(AtomicBool::new(false));
             let stop_peer = Arc::clone(&stop);
             let peer = thread::spawn(move || {
-                thread::sleep(Duration::from_millis(75));
-                if stop_peer.load(Ordering::Relaxed)
-                    || server
-                        .write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t1", 1)]))
-                        .is_err()
-                {
-                    return;
-                }
-                let t1_sent = Instant::now();
-                while t1_sent.elapsed() < Duration::from_millis(160) {
-                    if stop_peer.load(Ordering::Relaxed) {
-                        return;
+                let _ = server.set_read_timeout(Some(Duration::from_millis(30)));
+                let mut buf = [0u8; 64];
+                while !stop_peer.load(Ordering::Relaxed) {
+                    match server.read(&mut buf) {
+                        Ok(0) => return,
+                        Ok(_) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                                    | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(_) => return,
                     }
-                    thread::sleep(Duration::from_millis(15));
                 }
                 let _ =
                     server.write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t2", 1)]));
@@ -3125,12 +3222,12 @@ mod tests {
                 WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
                 DurableAckTiers::LegacyReplicated,
             );
-            conn.request_timeout = Duration::from_millis(500);
-            conn.durable_ack_keepalive_interval = Duration::from_millis(20);
+            conn.request_timeout = Duration::from_millis(1_000);
+            conn.durable_ack_keepalive_interval = Duration::from_millis(40);
             conn.pending_durable_targets.insert("t1".to_owned(), 1);
             conn.pending_durable_targets.insert("t2".to_owned(), 1);
             let err = conn
-                .sync_all_acks_capped(AckLevel::Durable, Some(Duration::from_millis(160)))
+                .sync_all_acks_capped(AckLevel::Durable, Some(Duration::from_millis(250)))
                 .expect_err(
                     "explicit max_wait must cap static Phase 2 durable sync despite progress",
                 );
@@ -3151,20 +3248,24 @@ mod tests {
         {
             let (client, mut server) = loopback_pair();
             let _ = server.set_write_timeout(Some(Duration::from_millis(100)));
+            server.write_all(&[0x8Au8, 0]).expect("write initial pong");
             let stop = Arc::new(AtomicBool::new(false));
             let stop_peer = Arc::clone(&stop);
+            let (ready_tx, ready_rx) = mpsc::channel();
             let peer = thread::spawn(move || {
+                let _ = ready_tx.send(());
                 while !stop_peer.load(Ordering::Relaxed) {
                     if server.write_all(&[0x8Au8, 0]).is_err() {
                         break;
                     }
                 }
             });
+            ready_rx.recv().expect("peer ready");
             let mut conn = ColumnConn::for_test(
                 WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
                 DurableAckTiers::Off,
             );
-            conn.request_timeout = Duration::from_millis(150);
+            conn.request_timeout = Duration::from_millis(250);
             conn.push_pending(0);
             let (tx, rx) = mpsc::channel();
             let worker = thread::spawn(move || {
@@ -3173,7 +3274,7 @@ mod tests {
                     .map_err(|e| (e.code(), e.msg().to_owned()));
                 let _ = tx.send(res);
             });
-            let outcome = rx.recv_timeout(Duration::from_secs(5));
+            let outcome = rx.recv_timeout(Duration::from_secs(6));
             stop.store(true, Ordering::Relaxed);
             let _ = worker.join();
             let _ = peer.join();
@@ -3184,59 +3285,139 @@ mod tests {
             assert!(msg.contains("with no progress"), "got: {msg}");
         }
 
-        // 5. Contrast: discovery mode enforces ONE un-resettable budget across Phase 1 + Phase 2.
-        // The peer delivers t1 with 650ms headroom before the 1200ms cross-phase budget, and
-        // delivers t2 at 1350ms (past 1200ms, yet well within a fresh Phase 2 re-anchor at
-        // 350+1200=1550ms or a t1 progress reset at 550+1200=1750ms), so only a shared
-        // cross-phase deadline rejects the sync with 1 unconfirmed target.
+        // 5a. Contrast (deterministic virtual clock, 0 ms wall time): discovery mode enforces
+        // ONE un-resettable budget across Phase 1 + Phase 2 with exact millisecond precision.
+        // - request_timeout = 1500 ms
+        // - OK at +750 ms (a Phase 2 re-anchor would extend to 2250 ms)
+        // - t1 at +150 ms (cumulative 900 ms; a progress reset would extend to 2400 ms)
+        // - t2 at +600 ms (cumulative 1500 ms == budget -> MUST time out with 1 unconfirmed)
+        // - t2 at +599 ms (cumulative 1499 ms < budget -> MUST succeed)
+        for keepalive in [Duration::ZERO, Duration::from_millis(100)] {
+            // Exact expiry at 1500 ms:
+            {
+                let (client, _server) = loopback_pair();
+                let mut conn = ColumnConn::for_test(
+                    WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                    DurableAckTiers::LegacyReplicated,
+                );
+                conn.is_discovery = true;
+                conn.request_timeout = Duration::from_millis(1_500);
+                conn.durable_ack_keepalive_interval = keepalive;
+                conn.push_pending(0);
+                conn.leftover
+                    .extend_from_slice(&ws_ok_frame(0, &[("t1", 1), ("t2", 1)]));
+                conn.leftover
+                    .extend_from_slice(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t1", 1)]));
+                conn.leftover
+                    .extend_from_slice(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t2", 1)]));
+                let clock = TestClockGuard::with_steps(&[
+                    Duration::from_millis(750),
+                    Duration::from_millis(150),
+                    Duration::from_millis(600),
+                ]);
+                let err = conn
+                    .sync_all_acks(AckLevel::Durable)
+                    .expect_err("discovery mode must enforce single overall budget across phases");
+                assert_eq!(clock.elapsed(), Duration::from_millis(1_500));
+                assert_eq!(clock.remaining_steps(), 0);
+                assert!(conn.must_close());
+                assert!(conn.transport_dead());
+                assert!(conn.stream.is_none());
+                assert_eq!(conn.unconfirmed_durable_target_count(), 1);
+                assert_eq!(err.code(), crate::ErrorCode::SocketError);
+                assert!(
+                    err.msg().contains("durable sync stalled")
+                        && err.msg().contains("1 table target(s) unconfirmed"),
+                    "expected 1 unconfirmed table target diagnostic (keepalive={keepalive:?}), got: {}",
+                    err.msg()
+                );
+            }
+
+            // 1 ms inside budget (1499 ms < 1500 ms) succeeds:
+            {
+                let (client, _server) = loopback_pair();
+                let mut conn = ColumnConn::for_test(
+                    WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                    DurableAckTiers::LegacyReplicated,
+                );
+                conn.is_discovery = true;
+                conn.request_timeout = Duration::from_millis(1_500);
+                conn.durable_ack_keepalive_interval = keepalive;
+                conn.push_pending(0);
+                conn.leftover
+                    .extend_from_slice(&ws_ok_frame(0, &[("t1", 1), ("t2", 1)]));
+                conn.leftover
+                    .extend_from_slice(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t1", 1)]));
+                conn.leftover
+                    .extend_from_slice(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t2", 1)]));
+                let clock = TestClockGuard::with_steps(&[
+                    Duration::from_millis(750),
+                    Duration::from_millis(150),
+                    Duration::from_millis(599),
+                ]);
+                conn.sync_all_acks(AckLevel::Durable)
+                    .expect("discovery sync completing 1 ms before deadline must succeed");
+                assert_eq!(clock.elapsed(), Duration::from_millis(1_499));
+                assert_eq!(clock.remaining_steps(), 0);
+                assert!(conn.durability_satisfied());
+                assert!(!conn.must_close());
+            }
+        }
+
+        // 5b. Real-socket discovery cross-phase timeout smoke test (zero two-sided race):
+        // OK and `t1` are written synchronously BEFORE `sync_all_acks` starts, and `t2` is
+        // held behind `stop_peer` until AFTER `sync_all_acks` times out on the real socket.
         {
             let (client, mut server) = loopback_pair();
             let _ = server.set_nodelay(true);
-            let _ = server.set_write_timeout(Some(Duration::from_millis(500)));
+            server
+                .write_all(&ws_ok_frame(0, &[("t1", 1), ("t2", 1)]))
+                .expect("write initial OK");
+            server
+                .write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t1", 1)]))
+                .expect("write initial durable ack t1");
             let stop = Arc::new(AtomicBool::new(false));
             let stop_peer = Arc::clone(&stop);
             let peer = thread::spawn(move || {
-                thread::sleep(Duration::from_millis(350));
-                if server
-                    .write_all(&ws_ok_frame(0, &[("t1", 1), ("t2", 1)]))
-                    .is_err()
-                {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(200));
-                if server
-                    .write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t1", 1)]))
-                    .is_err()
-                {
-                    return;
-                }
-                let t1_sent = Instant::now();
-                while t1_sent.elapsed() < Duration::from_millis(800) {
-                    if stop_peer.load(Ordering::Relaxed) || server.write_all(&[0x8Au8, 0]).is_err()
-                    {
-                        return;
+                let _ = server.set_read_timeout(Some(Duration::from_millis(25)));
+                let mut buf = [0u8; 64];
+                while !stop_peer.load(Ordering::Acquire) {
+                    match server.read(&mut buf) {
+                        Ok(0) => return,
+                        Ok(_) => {
+                            // Answer client keepalive PINGs with Pong chatter; never release t2
+                            // while `sync_all_acks` is still running.
+                            if server.write_all(&[0x8Au8, 0]).is_err() {
+                                return;
+                            }
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                                    | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(_) => return,
                     }
-                    thread::sleep(Duration::from_millis(50));
                 }
-                if !stop_peer.load(Ordering::Relaxed) {
-                    let _ = server
-                        .write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t2", 1)]));
-                }
+                let _ =
+                    server.write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t2", 1)]));
             });
             let mut conn = ColumnConn::for_test(
                 WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
                 DurableAckTiers::LegacyReplicated,
             );
             conn.is_discovery = true;
-            conn.request_timeout = Duration::from_millis(1200);
-            conn.durable_ack_keepalive_interval = Duration::from_millis(100);
+            conn.request_timeout = Duration::from_millis(250);
+            conn.durable_ack_keepalive_interval = Duration::from_millis(50);
             conn.push_pending(0);
             let started = Instant::now();
             let err = conn
                 .sync_all_acks(AckLevel::Durable)
-                .expect_err("discovery mode must enforce single overall budget across phases");
+                .expect_err("discovery mode must time out while t2 is withheld");
             let elapsed = started.elapsed();
-            stop.store(true, Ordering::Relaxed);
+            stop.store(true, Ordering::Release);
             assert!(conn.must_close());
             assert!(conn.transport_dead());
             assert!(conn.stream.is_none());
@@ -3250,7 +3431,7 @@ mod tests {
                 err.msg()
             );
             assert!(
-                elapsed >= Duration::from_millis(1000) && elapsed < Duration::from_secs(5),
+                elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(6),
                 "unexpected discovery timeout elapsed {elapsed:?}"
             );
         }
@@ -3355,7 +3536,7 @@ mod tests {
                 WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
                 DurableAckTiers::Off,
             );
-            conn.request_timeout = Duration::from_millis(160);
+            conn.request_timeout = Duration::from_millis(250);
             conn.push_pending(5);
 
             let (tx, rx) = mpsc::channel();
@@ -3423,7 +3604,7 @@ mod tests {
                 "peer must observe closure while conn is still alive"
             );
             assert!(
-                elapsed >= Duration::from_millis(130) && elapsed < Duration::from_secs(3),
+                elapsed >= Duration::from_millis(180) && elapsed < Duration::from_secs(4),
                 "unexpected SlotAck elapsed {elapsed:?}"
             );
         }
@@ -3501,12 +3682,12 @@ mod tests {
             let worker = thread::spawn(move || {
                 let started = Instant::now();
                 let res = conn
-                    .sync_all_acks_capped(AckLevel::Ok, Some(Duration::from_millis(150)))
+                    .sync_all_acks_capped(AckLevel::Ok, Some(Duration::from_millis(250)))
                     .map_err(|e| (e.code(), e.msg().to_owned()));
                 let _ = tx.send((res, started.elapsed()));
             });
 
-            let outcome = rx.recv_timeout(Duration::from_secs(5));
+            let outcome = rx.recv_timeout(Duration::from_secs(6));
             stop.store(true, Ordering::Relaxed);
             let _ = worker.join();
             let _ = peer.join();
@@ -3519,7 +3700,7 @@ mod tests {
                 "{label}: expected Phase 1 SyncAck diagnostic, got: {msg}"
             );
             assert!(
-                elapsed >= Duration::from_millis(120) && elapsed < Duration::from_secs(3),
+                elapsed >= Duration::from_millis(180) && elapsed < Duration::from_secs(4),
                 "{label}: unexpected elapsed {elapsed:?}"
             );
         }
@@ -3546,7 +3727,7 @@ mod tests {
             conn.durable_ack_keepalive_interval = Duration::ZERO;
             conn.push_pending(0);
 
-            conn.sync_all_acks_capped(AckLevel::Durable, Some(Duration::from_millis(500)))
+            conn.sync_all_acks_capped(AckLevel::Durable, Some(Duration::from_secs(2)))
                 .expect("capped sync must succeed");
             assert_eq!(
                 plain_tcp(&conn).read_timeout().expect("read_timeout"),

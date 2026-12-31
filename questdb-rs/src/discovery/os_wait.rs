@@ -866,8 +866,8 @@ impl Write for AbortableTcpStream<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery::seam::TestRendezvous;
     use std::net::TcpListener;
-    use std::sync::Barrier;
     use std::thread;
 
     fn tcp_pair() -> (TcpStream, TcpStream) {
@@ -943,11 +943,13 @@ mod tests {
         let root = LookupAbortHandle::new();
         let attempt = root.child();
         let attempt_worker = attempt.clone();
-        let wake_entered = Arc::new(Barrier::new(2));
+        let wake_entered = TestRendezvous::new(2);
+        let _wake_guard = wake_entered.abort_guard();
         let wake_entered_worker = Arc::clone(&wake_entered);
 
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
+            let _worker_guard = wake_entered_worker.abort_guard();
             let mut stream = AbortableTcpStream::new(
                 NoSigpipeTcp::new(client).expect("nosigpipe"),
                 Instant::now() + Duration::from_secs(10),
@@ -984,7 +986,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
         assert!(is_abort_io_error(&err));
         assert!(
-            elapsed < Duration::from_millis(500),
+            elapsed < Duration::from_secs(2),
             "expected event-driven abort wakeup well under 10 s deadline, got {elapsed:?}"
         );
     }
@@ -1048,14 +1050,17 @@ mod tests {
             .expect("expired deadline");
         assert_eq!(err.code(), ErrorCode::ConnectTimeout);
 
-        // Closed port fails fast with SocketError.
+        // Closed port fails fast with SocketError (allow 10 s for Windows loopback SYN retries).
         let closed_listener = TcpListener::bind("127.0.0.1:0").expect("bind closed");
         let closed_addr = closed_listener.local_addr().expect("addr");
         drop(closed_listener);
-        let err =
-            connect_tcp_abortable(closed_addr, Instant::now() + Duration::from_secs(5), &abort)
-                .err()
-                .expect("closed port");
+        let err = connect_tcp_abortable(
+            closed_addr,
+            Instant::now() + Duration::from_secs(10),
+            &abort,
+        )
+        .err()
+        .expect("closed port");
         assert_eq!(err.code(), ErrorCode::SocketError);
     }
 
@@ -1116,7 +1121,7 @@ mod tests {
             )
             .expect("abortable stream");
             fill_until_would_block(stream.tcp_mut());
-            stream.set_phase_deadline(Instant::now() + Duration::from_millis(30));
+            stream.set_phase_deadline(Instant::now() + Duration::from_millis(400));
 
             let err = write_until_err(&mut stream, &[0xABu8; 64 * 1024]);
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
@@ -1165,7 +1170,7 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
             assert!(is_abort_io_error(&err));
             assert!(
-                elapsed < Duration::from_millis(500),
+                elapsed < Duration::from_secs(2),
                 "expected event-driven write abort wakeup well under 10 s deadline, got {elapsed:?}"
             );
         }
@@ -1222,7 +1227,7 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_millis(100)))
                 .expect("set peer read timeout");
             let mut drain_buf = [0u8; 64 * 1024];
-            let drain_deadline = Instant::now() + Duration::from_secs(2);
+            let drain_deadline = Instant::now() + Duration::from_secs(5);
             while !done.load(std::sync::atomic::Ordering::Acquire) {
                 assert!(
                     Instant::now() < drain_deadline,

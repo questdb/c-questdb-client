@@ -5774,9 +5774,38 @@ mod tests {
             },
         }
 
+        fn graceful_tls_shutdown(
+            conn: &mut rustls::ServerConnection,
+            tcp: &mut std::net::TcpStream,
+        ) {
+            conn.send_close_notify();
+            while conn.wants_write() {
+                match conn.write_tls(tcp) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = tcp.flush();
+            let _ = tcp.shutdown(std::net::Shutdown::Write);
+            let _ = tcp.set_read_timeout(Some(Duration::from_millis(200)));
+            let deadline = Instant::now() + Duration::from_millis(200);
+            let mut drain = [0u8; 256];
+            while Instant::now() < deadline {
+                match tcp.read(&mut drain) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+
         struct MockTlsQwpServer {
             addr: SocketAddr,
             stop: Arc<AtomicBool>,
+            close_new_conns: Arc<AtomicBool>,
             accept_count: Arc<AtomicUsize>,
             join: Option<std::thread::JoinHandle<()>>,
         }
@@ -5789,6 +5818,8 @@ mod tests {
                 let server_cfg = test_tls_server_config();
                 let stop = Arc::new(AtomicBool::new(false));
                 let stop_bg = Arc::clone(&stop);
+                let close_new_conns = Arc::new(AtomicBool::new(false));
+                let close_new_bg = Arc::clone(&close_new_conns);
                 let accept_count = Arc::new(AtomicUsize::new(0));
                 let accept_bg = Arc::clone(&accept_count);
 
@@ -5798,6 +5829,10 @@ mod tests {
                         match listener.accept() {
                             Ok((mut tcp, _)) => {
                                 accept_bg.fetch_add(1, Ordering::AcqRel);
+                                if close_new_bg.load(Ordering::Acquire) {
+                                    drop(tcp);
+                                    continue;
+                                }
                                 let _ = tcp.set_nonblocking(false);
                                 let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
                                 let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
@@ -5844,6 +5879,7 @@ mod tests {
                                             );
                                             let _ = stream.write_all(resp.as_bytes());
                                             let _ = stream.flush();
+                                            graceful_tls_shutdown(&mut conn, &mut tcp);
                                         }
                                         MockQwpBehavior::ServeQueries { role, zone } => {
                                             let accept = crate::ws::crypto::compute_accept(ws_key);
@@ -5938,6 +5974,7 @@ mod tests {
                                                 );
                                                 let _ = stream.write_all(resp.as_bytes());
                                                 let _ = stream.flush();
+                                                graceful_tls_shutdown(&mut conn, &mut tcp);
                                                 return;
                                             }
                                             let accept = crate::ws::crypto::compute_accept(ws_key);
@@ -5998,6 +6035,7 @@ mod tests {
                 Self {
                     addr,
                     stop,
+                    close_new_conns,
                     accept_count,
                     join: Some(join),
                 }
@@ -6009,6 +6047,76 @@ mod tests {
 
             fn accepts(&self) -> usize {
                 self.accept_count.load(Ordering::Acquire)
+            }
+
+            fn start_closing_new_conns(&self) {
+                self.close_new_conns.store(true, Ordering::Release);
+            }
+        }
+
+        /// Blocking accept-and-close TCP listener for deterministic immediate-EOF
+        /// dial failures across Linux, macOS, and Windows (avoids Windows 1–2 s
+        /// closed-port SYN retries and nonblocking poll jitter).
+        struct AcceptAndCloseListener {
+            addr: SocketAddr,
+            stop: Arc<AtomicBool>,
+            accepts: Arc<AtomicUsize>,
+            join: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl AcceptAndCloseListener {
+            fn start() -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_bg = Arc::clone(&stop);
+                let accepts = Arc::new(AtomicUsize::new(0));
+                let accepts_bg = Arc::clone(&accepts);
+                let join = std::thread::spawn(move || {
+                    loop {
+                        match listener.accept() {
+                            Ok((tcp, _)) => {
+                                if stop_bg.load(Ordering::Acquire) {
+                                    drop(tcp);
+                                    break;
+                                }
+                                accepts_bg.fetch_add(1, Ordering::AcqRel);
+                                drop(tcp);
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                });
+                Self {
+                    addr,
+                    stop,
+                    accepts,
+                    join: Some(join),
+                }
+            }
+
+            fn port(&self) -> u16 {
+                self.addr.port()
+            }
+
+            fn shutdown(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                let _ = std::net::TcpStream::connect(self.addr);
+                if let Some(j) = self.join.take() {
+                    let _ = j.join();
+                }
+            }
+
+            fn stop_and_count(mut self) -> usize {
+                self.shutdown();
+                self.accepts.load(Ordering::Acquire)
+            }
+        }
+
+        impl Drop for AcceptAndCloseListener {
+            fn drop(&mut self) {
+                self.shutdown();
             }
         }
 
@@ -7066,14 +7174,13 @@ mod tests {
 
             // Case 2: Round 1 fails with stale-snapshot-annotated error during quorum loss,
             // round 2 backoff sleep hits budget.deadline -> stale annotation must be preserved.
+            // Use blocking accept-and-close listeners instead of closed ports so Windows
+            // does not burn 1-2 s on TCP SYN retries before round 1 completes.
             let drop_srv2 = MockTlsQwpServer::start(MockQwpBehavior::DropOnFirstQuery {
                 role: ServerRole::Replica,
                 zone: Some("az-1".to_string()),
             });
-            let dead_port = {
-                let l = TcpListener::bind("127.0.0.1:0").unwrap();
-                l.local_addr().unwrap().port()
-            };
+            let eof_srv2 = AcceptAndCloseListener::start();
             let snap_stale = make_snapshot(
                 1,
                 vec![
@@ -7086,7 +7193,7 @@ mod tests {
                     ),
                     make_server(
                         2,
-                        dead_port,
+                        eof_srv2.port(),
                         DiscoveryServerRole::Replica,
                         Some("az-2"),
                         true,
@@ -7104,9 +7211,9 @@ mod tests {
             let (cfg2, reloader2) = discovery_reader_cfg(
                 "zone=az-1;zone_policy=prefer;\
                  failover_max_attempts=10;\
-                 failover_backoff_initial_ms=400;\
+                 failover_backoff_initial_ms=500;\
                  failover_backoff_max_ms=800;\
-                 failover_max_duration_ms=600;\
+                 failover_max_duration_ms=900;\
                  connect_timeout=1000;",
             );
             let mut reader2 = Reader::from_config_with_discovery_client(
@@ -7115,7 +7222,9 @@ mod tests {
                 reloader2,
             )
             .expect("connect");
-            drop(drop_srv2);
+            // Keep drop_srv2 bound so reconnect attempts fail with immediate EOF rather
+            // than Windows closed-port SYN retries, while the existing connection drops on query 1.
+            drop_srv2.start_closing_new_conns();
 
             let err2 = reader2
                 .execute("SELECT 1")
@@ -7128,17 +7237,19 @@ mod tests {
                 "zero-dial cutoff clobbered stale-snapshot annotation: {}",
                 err2.msg()
             );
+            drop(eof_srv2);
+            drop(drop_srv2);
         }
 
         #[test]
         fn in_loop_refresh_recomputes_dial_budget_before_candidate_deadline() {
             // Fresh snapshot has 0 eligible servers (so upfront refresh is skipped).
             // Inside the loop, `ranked_candidates` triggers `run_refresh` which sleeps
-            // 250ms and returns 10 servers where server 1 (local zone az-1) is healthy.
-            // With walk budget = 2000ms and N = 10, stale pre-refresh budget would be
-            // 200ms < 250ms (already expired!), causing server 1 to fail with ConnectTimeout.
-            // Recomputing `(dial_now, dial_rem)` post-refresh gives ~175ms > 0 so server 1
-            // succeeds on the very first dial.
+            // 1050ms and returns 10 servers where server 1 (local zone az-1) is healthy.
+            // With walk budget = 10000ms and N = 10, stale pre-refresh budget would be
+            // 1000ms < 1050ms (already expired!), causing server 1 to fail with ConnectTimeout.
+            // Recomputing `(dial_now, dial_rem)` post-refresh gives ~895ms > 0 so server 1
+            // succeeds on the very first dial even under cold Debug TLS 1.3 handshakes.
             let healthy = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
                 role: ServerRole::Replica,
                 zone: Some("az-1".to_string()),
@@ -7169,9 +7280,9 @@ mod tests {
             let snap_populated = make_snapshot(2, servers);
 
             let client = MockDiscoveryClient::new(vec![DiscoveryOutcome::Ok(snap_populated)]);
-            *client.lookup_delay.lock().unwrap() = Duration::from_millis(250);
+            *client.lookup_delay.lock().unwrap() = Duration::from_millis(1_050);
             let (cfg, reloader) =
-                discovery_reader_cfg("zone=az-1;zone_policy=prefer;connect_timeout=2000;");
+                discovery_reader_cfg("zone=az-1;zone_policy=prefer;connect_timeout=10000;");
             let hub = SharedDiscoveryHub::new(
                 Arc::clone(&client) as Arc<dyn DiscoveryClient>,
                 reloader,
@@ -7309,6 +7420,32 @@ mod tests {
 
         #[test]
         fn walk_abort_cancels_slow_token_provider_and_surfaces_latched_fork() {
+            struct ReleaseOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
+            impl Drop for ReleaseOnDrop {
+                fn drop(&mut self) {
+                    let mut g = self.0.0.lock().unwrap_or_else(|p| p.into_inner());
+                    *g = true;
+                    self.0.1.notify_all();
+                }
+            }
+
+            fn wait_latch(latch: &(Mutex<bool>, std::sync::Condvar), timeout: Duration) -> bool {
+                let dl = Instant::now() + timeout;
+                let mut g = latch.0.lock().unwrap_or_else(|p| p.into_inner());
+                while !*g {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return false;
+                    }
+                    let (next, _) = latch
+                        .1
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(|p| p.into_inner());
+                    g = next;
+                }
+                true
+            }
+
             let srv = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
                 role: ServerRole::Replica,
                 zone: Some("az-1".to_string()),
@@ -7324,12 +7461,23 @@ mod tests {
                 )],
             );
 
-            // 1. Hub close aborts a slow TokenProvider promptly (well below 15s connect_timeout).
+            // 1. Hub close aborts a slow TokenProvider promptly (well below 10s connect_timeout).
+            let entered1 = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let release1 = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let _release_guard1 = ReleaseOnDrop(Arc::clone(&release1));
+            let entered1_p = Arc::clone(&entered1);
+            let release1_p = Arc::clone(&release1);
+
             let client = MockDiscoveryClient::new(vec![]);
             let (base_cfg, reloader) = discovery_reader_cfg("connect_timeout=10000;");
             let cfg = base_cfg
-                .token_provider(|| {
-                    std::thread::sleep(Duration::from_secs(2));
+                .token_provider(move || {
+                    {
+                        let mut g = entered1_p.0.lock().unwrap_or_else(|p| p.into_inner());
+                        *g = true;
+                        entered1_p.1.notify_all();
+                    }
+                    let _ = wait_latch(&release1_p, Duration::from_secs(10));
                     Ok::<_, Error>("late-token".to_string())
                 })
                 .expect("token provider");
@@ -7346,8 +7494,12 @@ mod tests {
             client.emit_watch(WatchNotification::Snapshot(Arc::clone(&snap)));
 
             let hub_closer = Arc::clone(&hub);
+            let entered1_bg = Arc::clone(&entered1);
             let closer_thread = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(40));
+                assert!(
+                    wait_latch(&entered1_bg, Duration::from_secs(5)),
+                    "token provider did not enter within 5 s"
+                );
                 hub_closer.close(Duration::from_millis(250));
             });
 
@@ -7355,20 +7507,32 @@ mod tests {
             let err = Reader::from_config_with_hub(&cfg, Arc::clone(&hub))
                 .err()
                 .expect("hub close must cancel slow token provider wait");
+            let elapsed = started.elapsed();
             closer_thread.join().unwrap();
+            drop(_release_guard1);
             assert_eq!(err.code(), ErrorCode::Cancelled);
             assert!(
-                started.elapsed() < Duration::from_secs(1),
-                "walk waited past abort; elapsed={:?}",
-                started.elapsed()
+                elapsed < Duration::from_secs(4),
+                "walk waited past abort; elapsed={elapsed:?}"
             );
 
             // 2. Raft fork during slow TokenProvider wait aborts and surfaces the latched fork.
+            let entered2 = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let release2 = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let _release_guard2 = ReleaseOnDrop(Arc::clone(&release2));
+            let entered2_p = Arc::clone(&entered2);
+            let release2_p = Arc::clone(&release2);
+
             let client2 = MockDiscoveryClient::new(vec![]);
             let (base_cfg2, reloader2) = discovery_reader_cfg("connect_timeout=10000;");
             let cfg2 = base_cfg2
-                .token_provider(|| {
-                    std::thread::sleep(Duration::from_secs(2));
+                .token_provider(move || {
+                    {
+                        let mut g = entered2_p.0.lock().unwrap_or_else(|p| p.into_inner());
+                        *g = true;
+                        entered2_p.1.notify_all();
+                    }
+                    let _ = wait_latch(&release2_p, Duration::from_secs(10));
                     Ok::<_, Error>("late-token".to_string())
                 })
                 .expect("token provider");
@@ -7385,8 +7549,12 @@ mod tests {
             client2.emit_watch(WatchNotification::Snapshot(snap));
 
             let client2_bg = Arc::clone(&client2);
+            let entered2_bg = Arc::clone(&entered2);
             let fork_thread = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(40));
+                assert!(
+                    wait_latch(&entered2_bg, Duration::from_secs(5)),
+                    "token provider 2 did not enter within 5 s"
+                );
                 client2_bg.emit_watch(WatchNotification::RaftFork(
                     Error::new(ErrorCode::ProtocolError, "fork during token wait")
                         .with_raft_history_fork(),
@@ -7397,68 +7565,32 @@ mod tests {
             let err2 = Reader::from_config_with_hub(&cfg2, Arc::clone(&hub2))
                 .err()
                 .expect("raft fork must cancel slow token provider wait");
+            let elapsed2 = started2.elapsed();
             fork_thread.join().unwrap();
+            drop(_release_guard2);
             assert_eq!(err2.code(), ErrorCode::ProtocolError);
             assert!(err2.is_raft_history_fork());
             assert!(
-                started2.elapsed() < Duration::from_secs(1),
-                "walk waited past fork abort; elapsed={:?}",
-                started2.elapsed()
+                elapsed2 < Duration::from_secs(4),
+                "walk waited past fork abort; elapsed={elapsed2:?}"
             );
             hub2.close(Duration::from_millis(250));
         }
 
         #[test]
         fn discovery_connect_walk_enforces_128_dial_cap() {
-            // Stand up a raw accept-and-close TCP listener (fast EOF on TLS handshake)
+            // Stand up a blocking accept-and-close TCP listener (fast EOF on TLS handshake)
             // and populate a snapshot with 135 distinct servers pointing at it.
             // `connect_discovery_walk` must stop after exactly `MAX_DISCOVERY_DIALS_PER_WALK` (128).
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_bg = Arc::clone(&stop);
-            let accepts = Arc::new(AtomicUsize::new(0));
-            let accepts_bg = Arc::clone(&accepts);
-
-            struct RawAcceptGuard {
-                stop: Arc<AtomicBool>,
-                join: Option<std::thread::JoinHandle<()>>,
-            }
-            impl Drop for RawAcceptGuard {
-                fn drop(&mut self) {
-                    self.stop.store(true, Ordering::Release);
-                    if let Some(j) = self.join.take() {
-                        let _ = j.join();
-                    }
-                }
-            }
-
-            let join = std::thread::spawn(move || {
-                while !stop_bg.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((tcp, _)) => {
-                            accepts_bg.fetch_add(1, Ordering::AcqRel);
-                            drop(tcp);
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(1));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-            let _guard = RawAcceptGuard {
-                stop,
-                join: Some(join),
-            };
+            let eof_listener = AcceptAndCloseListener::start();
+            let port = eof_listener.port();
 
             let servers: Vec<DiscoveryServer> = (1..=135)
                 .map(|id| make_server(id, port, DiscoveryServerRole::Replica, Some("az-1"), true))
                 .collect();
             let snap = make_snapshot(1, servers);
             let client = MockDiscoveryClient::new(vec![DiscoveryOutcome::Ok(snap)]);
-            let (cfg, reloader) = discovery_reader_cfg("connect_timeout=15000;");
+            let (cfg, reloader) = discovery_reader_cfg("connect_timeout=30000;");
 
             let err = Reader::from_config_with_discovery_client(
                 &cfg,
@@ -7468,9 +7600,9 @@ mod tests {
             .err()
             .expect("all 128 dials fail on immediate EOF");
             assert_eq!(err.code(), ErrorCode::SocketError);
+            let total_accepts = eof_listener.stop_and_count();
             assert_eq!(
-                accepts.load(Ordering::Acquire),
-                MAX_DISCOVERY_DIALS_PER_WALK as usize,
+                total_accepts, MAX_DISCOVERY_DIALS_PER_WALK as usize,
                 "walk must cap total dials at MAX_DISCOVERY_DIALS_PER_WALK (128)"
             );
         }

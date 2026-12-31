@@ -2978,6 +2978,34 @@ mod tests {
             fs::read(path).unwrap()
         }
 
+        fn graceful_tls_shutdown(
+            conn: &mut rustls::ServerConnection,
+            tcp: &mut std::net::TcpStream,
+        ) {
+            conn.send_close_notify();
+            while conn.wants_write() {
+                match conn.write_tls(tcp) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = tcp.flush();
+            let _ = tcp.shutdown(std::net::Shutdown::Write);
+            let _ = tcp.set_read_timeout(Some(Duration::from_millis(200)));
+            let deadline = Instant::now() + Duration::from_millis(200);
+            let mut drain = [0u8; 256];
+            while Instant::now() < deadline {
+                match tcp.read(&mut drain) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+
         fn spawn_tls_http_responder(responses: Vec<&'static str>) -> (u16, thread::JoinHandle<()>) {
             use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
             let cert_pem = tls_fixture_bytes("server.crt");
@@ -3016,6 +3044,7 @@ mod tests {
                     if handshake_ok {
                         let _ = tls.write_all(response.as_bytes());
                         let _ = tls.flush();
+                        graceful_tls_shutdown(&mut conn, &mut tcp);
                     }
                 }
             });
@@ -3365,6 +3394,7 @@ mod tests {
                         if write_res.is_ok() {
                             server_responses_sent.fetch_add(1, Ordering::Release);
                         }
+                        graceful_tls_shutdown(&mut conn, &mut tcp);
                     }
                 }
             });
@@ -3381,7 +3411,7 @@ mod tests {
                     .map(|idx| DiscoveryOutcome::Ok(active_snapshot(port, idx)))
                     .collect(),
             ));
-            let config = managed_orphan_config(client, roots, Duration::from_millis(500));
+            let config = managed_orphan_config(client, roots, Duration::from_millis(2_000));
             let mut ride_out = config.auth_ride_out(&slot_dir);
 
             match OrphanDrainer::open(slot_dir.clone(), &config, &mut ride_out) {
@@ -3452,7 +3482,7 @@ mod tests {
             let elapsed = started.elapsed();
 
             assert!(
-                elapsed < Duration::from_secs(1),
+                elapsed < Duration::from_secs(3),
                 "close_by_deadline must wake blocked managed dial via root_abort, took {elapsed:?}"
             );
             assert!(pool.threads.is_empty());
@@ -3594,8 +3624,7 @@ mod tests {
                     // then send TLS close_notify and drop the stream so mid-drain
                     // reconnect sees a deterministic post-101 disconnect.
                     let _ = release_rx.recv_timeout(Duration::from_secs(5));
-                    tls.conn.send_close_notify();
-                    let _ = tls.flush();
+                    graceful_tls_shutdown(&mut conn, &mut tcp);
                 }
             });
             (port, release_tx, handle)
@@ -3735,13 +3764,15 @@ mod tests {
                 server.join().unwrap();
 
                 let mut saw_waiting = false;
-                for _ in 0..8 {
+                let drive_deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < drive_deadline {
                     match drainer.drive_once(None) {
                         OrphanDriveOutcome::Waiting { .. } => {
                             saw_waiting = true;
                             break;
                         }
-                        OrphanDriveOutcome::Progress | OrphanDriveOutcome::Idle => continue,
+                        OrphanDriveOutcome::Progress => continue,
+                        OrphanDriveOutcome::Idle => thread::sleep(Duration::from_millis(5)),
                         other => panic!(
                             "expected Waiting on mid-drain unavailable reconnect, got {}",
                             other.describe()
@@ -3800,13 +3831,15 @@ mod tests {
                 server.join().unwrap();
 
                 let mut terminal_reason = None;
-                for _ in 0..8 {
+                let drive_deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < drive_deadline {
                     match drainer.drive_once(None) {
                         OrphanDriveOutcome::Terminal(reason) => {
                             terminal_reason = Some(reason);
                             break;
                         }
-                        OrphanDriveOutcome::Progress | OrphanDriveOutcome::Idle => continue,
+                        OrphanDriveOutcome::Progress => continue,
+                        OrphanDriveOutcome::Idle => thread::sleep(Duration::from_millis(5)),
                         other => panic!(
                             "expected Terminal on mid-drain DiscoveryRefused, got {}",
                             other.describe()

@@ -10725,89 +10725,98 @@ pub(crate) mod tests {
                 .expect("server cert/key"),
             );
 
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-            let addr = listener.local_addr().expect("local_addr");
+            let (listener_v4, listener_v6) =
+                super::managed_failover_test_support::bind_dual_loopback();
+            let v4_addr = listener_v4.local_addr().expect("v4 local_addr");
+            let v6_addr = listener_v6.as_ref().and_then(|l| l.local_addr().ok());
             let stop = Arc::new(AtomicBool::new(false));
 
             struct ServerGuard {
-                addr: std::net::SocketAddr,
+                v4_addr: std::net::SocketAddr,
+                v6_addr: Option<std::net::SocketAddr>,
                 stop: Arc<AtomicBool>,
-                handle: Option<std::thread::JoinHandle<()>>,
+                handles: Vec<std::thread::JoinHandle<()>>,
             }
             impl Drop for ServerGuard {
                 fn drop(&mut self) {
                     self.stop.store(true, Ordering::Release);
-                    let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
-                    if let Some(h) = self.handle.take() {
+                    let _ = TcpStream::connect_timeout(&self.v4_addr, Duration::from_millis(200));
+                    if let Some(a) = self.v6_addr {
+                        let _ = TcpStream::connect_timeout(&a, Duration::from_millis(200));
+                    }
+                    for h in self.handles.drain(..) {
                         let _ = h.join();
                     }
                 }
             }
 
-            let stop_srv = Arc::clone(&stop);
-            let handle = std::thread::spawn(move || {
-                while !stop_srv.load(Ordering::Acquire) {
-                    let Ok((mut tcp, _)) = listener.accept() else {
-                        break;
-                    };
-                    if stop_srv.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let _ = tcp.set_nodelay(true);
-                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
-                    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-                    let Ok(mut conn) = rustls::ServerConnection::new(Arc::clone(&tls_cfg)) else {
-                        continue;
-                    };
-                    let mut hs_ok = true;
-                    while conn.is_handshaking() {
-                        if conn.complete_io(&mut tcp).is_err() {
-                            hs_ok = false;
+            let spawn_accept = |listener: TcpListener| {
+                let stop_srv = Arc::clone(&stop);
+                let tls_cfg_srv = Arc::clone(&tls_cfg);
+                std::thread::spawn(move || {
+                    while !stop_srv.load(Ordering::Acquire) {
+                        let Ok((mut tcp, _)) = listener.accept() else {
+                            break;
+                        };
+                        if stop_srv.load(Ordering::Acquire) {
                             break;
                         }
-                    }
-                    if !hs_ok {
-                        continue;
-                    }
-                    let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
-                    let Ok(req_bytes) = read_request_until_blank(&mut tls) else {
-                        continue;
-                    };
-                    let req = String::from_utf8_lossy(&req_bytes);
-                    let Some(ws_key) = parse_header(&req, "Sec-WebSocket-Key") else {
-                        continue;
-                    };
-                    let accept = compute_accept(&ws_key);
-                    let response = format!(
-                        "HTTP/1.1 101 Switching Protocols\r\n\
-                         Upgrade: websocket\r\n\
-                         Connection: Upgrade\r\n\
-                         Sec-WebSocket-Accept: {accept}\r\n\
-                         X-QuestDB-Authority: {FORKED_AUTH}\r\n\
-                         \r\n"
-                    );
-                    let _ = tls.write_all(response.as_bytes());
-                    let _ = tls.flush();
-                    while conn.wants_write() {
-                        if conn.write_tls(&mut tcp).is_err() {
-                            break;
+                        let _ = tcp.set_nodelay(true);
+                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+                        let Ok(mut conn) = rustls::ServerConnection::new(Arc::clone(&tls_cfg_srv))
+                        else {
+                            continue;
+                        };
+                        let mut hs_ok = true;
+                        while conn.is_handshaking() {
+                            if conn.complete_io(&mut tcp).is_err() {
+                                hs_ok = false;
+                                break;
+                            }
                         }
+                        if !hs_ok {
+                            continue;
+                        }
+                        let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+                        let Ok(req_bytes) = read_request_until_blank(&mut tls) else {
+                            continue;
+                        };
+                        let req = String::from_utf8_lossy(&req_bytes);
+                        let Some(ws_key) = parse_header(&req, "Sec-WebSocket-Key") else {
+                            continue;
+                        };
+                        let accept = compute_accept(&ws_key);
+                        let response = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\n\
+                             Upgrade: websocket\r\n\
+                             Connection: Upgrade\r\n\
+                             Sec-WebSocket-Accept: {accept}\r\n\
+                             X-QuestDB-Authority: {FORKED_AUTH}\r\n\
+                             \r\n"
+                        );
+                        let _ = tls.write_all(response.as_bytes());
+                        let _ = tls.flush();
+                        super::managed_failover_test_support::graceful_close_tls(
+                            &mut conn, &mut tcp,
+                        );
                     }
-                    let _ = tcp.flush();
-                    let _ = tcp.set_read_timeout(Some(Duration::from_millis(200)));
-                    let mut drain = [0u8; 64];
-                    let _ = rustls::Stream::new(&mut conn, &mut tcp).read(&mut drain);
-                }
-            });
+                })
+            };
+            let mut handles = vec![spawn_accept(listener_v4)];
+            if let Some(l6) = listener_v6 {
+                handles.push(spawn_accept(l6));
+            }
             let _guard = ServerGuard {
-                addr,
+                v4_addr,
+                v6_addr,
                 stop,
-                handle: Some(handle),
+                handles,
             };
 
             let conf = format!(
                 "wss::discovery=localhost:{};tls_roots={};discovery_authority={EXPECTED_AUTH};",
-                addr.port(),
+                v4_addr.port(),
                 ca_path.display()
             );
             let mut err: *mut questdb_error = ptr::null_mut();
@@ -11501,7 +11510,7 @@ pub(crate) mod tests {
                 });
                 cluster.reset_counts();
                 let short_conf = format!(
-                    "wss::discovery=localhost:{};tls_roots={};connect_timeout=400;",
+                    "wss::discovery=localhost:{};tls_roots={};connect_timeout=1200;",
                     cluster.coord_port(),
                     ca_path.display()
                 );
@@ -11960,6 +11969,7 @@ pub(crate) mod tests {
         }
 
         struct ClusterState {
+            generation: u64,
             dp_port: u16,
             next_index: u64,
             coord_default: CoordReply,
@@ -11985,13 +11995,20 @@ pub(crate) mod tests {
             dp_handle: Option<thread::JoinHandle<()>>,
         }
 
-        fn bind_dual_loopback() -> (TcpListener, Option<TcpListener>) {
-            for _ in 0..8 {
+        pub(crate) fn bind_dual_loopback() -> (TcpListener, Option<TcpListener>) {
+            for _ in 0..32 {
                 let v4 = TcpListener::bind("127.0.0.1:0").expect("bind coord v4");
                 let port = v4.local_addr().expect("coord v4 addr").port();
                 match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
                     Ok(v6) => return (v4, Some(v6)),
-                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        continue;
+                    }
                     Err(_) => return (v4, None),
                 }
             }
@@ -11999,6 +12016,31 @@ pub(crate) mod tests {
                 TcpListener::bind("127.0.0.1:0").expect("bind coord v4 fallback"),
                 None,
             )
+        }
+
+        pub(crate) fn graceful_close_tls(conn: &mut rustls::ServerConnection, tcp: &mut TcpStream) {
+            conn.send_close_notify();
+            while conn.wants_write() {
+                if conn.write_tls(tcp).is_err() {
+                    break;
+                }
+            }
+            let _ = tcp.flush();
+            let _ = tcp.shutdown(std::net::Shutdown::Write);
+            let deadline = std::time::Instant::now() + Duration::from_millis(200);
+            let mut drain = [0u8; 256];
+            while let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) {
+                if rem.is_zero() {
+                    break;
+                }
+                let _ = tcp.set_read_timeout(Some(rem));
+                match tcp.read(&mut drain) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
         }
 
         impl MockManagedCluster {
@@ -12038,6 +12080,7 @@ pub(crate) mod tests {
 
                 let stop = Arc::new(AtomicBool::new(false));
                 let state = Arc::new(Mutex::new(ClusterState {
+                    generation: 0,
                     dp_port: dp_addr.port(),
                     next_index: 1,
                     coord_default: CoordReply::Active,
@@ -12063,6 +12106,8 @@ pub(crate) mod tests {
                             if stop.load(Ordering::Acquire) {
                                 break;
                             }
+                            let conn_gen =
+                                state.lock().unwrap_or_else(|e| e.into_inner()).generation;
                             let stop_w = Arc::clone(&stop);
                             let tls_cfg_w = Arc::clone(&tls_cfg);
                             let state_w = Arc::clone(&state);
@@ -12076,6 +12121,7 @@ pub(crate) mod tests {
                                     state_w,
                                     lookups_w,
                                     forbidden_w,
+                                    conn_gen,
                                 );
                             }));
                         }
@@ -12099,13 +12145,24 @@ pub(crate) mod tests {
                             if stop.load(Ordering::Acquire) {
                                 break;
                             }
-                            dials.fetch_add(1, Ordering::AcqRel);
+                            let conn_gen = {
+                                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                dials.fetch_add(1, Ordering::AcqRel);
+                                st.generation
+                            };
                             let stop_w = Arc::clone(&stop);
                             let tls_cfg_w = Arc::clone(&tls_cfg);
                             let state_w = Arc::clone(&state);
                             let forbidden_w = Arc::clone(&forbidden);
                             workers.push(thread::spawn(move || {
-                                handle_dp_conn(tcp, tls_cfg_w, stop_w, state_w, forbidden_w);
+                                handle_dp_conn(
+                                    tcp,
+                                    tls_cfg_w,
+                                    stop_w,
+                                    state_w,
+                                    forbidden_w,
+                                    conn_gen,
+                                );
                             }));
                         }
                         for w in workers {
@@ -12163,11 +12220,12 @@ pub(crate) mod tests {
             }
 
             pub(crate) fn reset_counts(&self) {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.generation = st.generation.wrapping_add(1);
                 self.coord_lookups.store(0, Ordering::Release);
                 self.dp_dials.store(0, Ordering::Release);
                 self.coord_forbidden.store(false, Ordering::Release);
                 self.dp_forbidden.store(false, Ordering::Release);
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.last_dp_auth = None;
                 st.coord_script.clear();
                 st.dp_script.clear();
@@ -12423,6 +12481,7 @@ pub(crate) mod tests {
             state: Arc<Mutex<ClusterState>>,
             lookups: Arc<AtomicUsize>,
             forbidden: Arc<AtomicBool>,
+            conn_gen: u64,
         ) {
             let _ = tcp.set_nodelay(true);
             let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
@@ -12440,12 +12499,22 @@ pub(crate) mod tests {
                 return;
             };
             let req = String::from_utf8_lossy(&req_bytes);
+            let mut saw_forbidden = false;
             for line in req.lines().skip(1) {
                 if let Some((name, _)) = line.split_once(':') {
                     let lower = name.trim().to_ascii_lowercase();
                     if lower == "authorization" || lower.starts_with("x-qwp-") {
-                        forbidden.store(true, Ordering::Release);
+                        saw_forbidden = true;
                     }
+                }
+            }
+            {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.generation != conn_gen {
+                    return;
+                }
+                if saw_forbidden {
+                    forbidden.store(true, Ordering::Release);
                 }
             }
             let Some(ws_key) = parse_header(&req, "Sec-WebSocket-Key") else {
@@ -12478,16 +12547,22 @@ pub(crate) mod tests {
                             extract_json_str(&text, "request_id").unwrap_or_else(|| "1".into());
                         let is_watch = text.contains("\"resume_after\":");
                         if !is_watch {
-                            lookups.fetch_add(1, Ordering::AcqRel);
-                            let (dp_port, index, reply) = {
+                            let Some((dp_port, index, reply)) = ({
                                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                                let r = st
-                                    .coord_script
-                                    .pop_front()
-                                    .unwrap_or_else(|| st.coord_default.clone());
-                                let idx = st.next_index;
-                                st.next_index = st.next_index.saturating_add(1);
-                                (st.dp_port, idx, r)
+                                if st.generation != conn_gen {
+                                    None
+                                } else {
+                                    lookups.fetch_add(1, Ordering::AcqRel);
+                                    let r = st
+                                        .coord_script
+                                        .pop_front()
+                                        .unwrap_or_else(|| st.coord_default.clone());
+                                    let idx = st.next_index;
+                                    st.next_index = st.next_index.saturating_add(1);
+                                    Some((st.dp_port, idx, r))
+                                }
+                            }) else {
+                                break;
                             };
                             let (db_id, proj) = projection_json(dp_port, &reply);
                             let cur = cursor_json(db_id, index);
@@ -12497,19 +12572,20 @@ pub(crate) mod tests {
                             let frame = encode_server_ws_frame(0x01, body.as_bytes());
                             let _ = tls.write_all(&frame);
                             let _ = tls.flush();
-                            conn.send_close_notify();
-                            while conn.wants_write() {
-                                if conn.write_tls(&mut tcp).is_err() {
-                                    break;
-                                }
-                            }
+                            graceful_close_tls(&mut conn, &mut tcp);
                             break;
                         } else {
-                            let (dp_port, index, reply) = {
+                            let Some((dp_port, index, reply)) = ({
                                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                                let idx = st.next_index;
-                                st.next_index = st.next_index.saturating_add(1);
-                                (st.dp_port, idx, st.coord_default.clone())
+                                if st.generation != conn_gen {
+                                    None
+                                } else {
+                                    let idx = st.next_index;
+                                    st.next_index = st.next_index.saturating_add(1);
+                                    Some((st.dp_port, idx, st.coord_default.clone()))
+                                }
+                            }) else {
+                                break;
                             };
                             let (db_id, proj) = projection_json(dp_port, &reply);
                             let cur = cursor_json(db_id, index);
@@ -12545,6 +12621,7 @@ pub(crate) mod tests {
             stop: Arc<AtomicBool>,
             state: Arc<Mutex<ClusterState>>,
             forbidden: Arc<AtomicBool>,
+            conn_gen: u64,
         ) {
             let _ = tcp.set_nodelay(true);
             let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
@@ -12562,23 +12639,33 @@ pub(crate) mod tests {
                 return;
             };
             let req = String::from_utf8_lossy(&req_bytes);
+            let mut saw_forbidden = false;
             for line in req.lines().skip(1) {
                 if let Some((name, _)) = line.split_once(':') {
                     let lower = name.trim().to_ascii_lowercase();
                     if lower == "x-questdb-identity" || lower == "x-questdb-authority" {
-                        forbidden.store(true, Ordering::Release);
+                        saw_forbidden = true;
                     }
                 }
             }
             let auth = parse_header(&req, "Authorization");
-            let (dp_port, behavior) = {
+            let Some((dp_port, behavior)) = ({
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                st.last_dp_auth = auth;
-                let beh = st
-                    .dp_script
-                    .pop_front()
-                    .unwrap_or_else(|| st.dp_behavior.clone());
-                (st.dp_port, beh)
+                if st.generation != conn_gen {
+                    None
+                } else {
+                    if saw_forbidden {
+                        forbidden.store(true, Ordering::Release);
+                    }
+                    st.last_dp_auth = auth;
+                    let beh = st
+                        .dp_script
+                        .pop_front()
+                        .unwrap_or_else(|| st.dp_behavior.clone());
+                    Some((st.dp_port, beh))
+                }
+            }) else {
+                return;
             };
             let Some(ws_key) = parse_header(&req, "Sec-WebSocket-Key") else {
                 return;
@@ -12599,12 +12686,7 @@ pub(crate) mod tests {
                     resp.extend_from_slice(b"Content-Length: 0\r\n\r\n");
                     let _ = tls.write_all(&resp);
                     let _ = tls.flush();
-                    conn.send_close_notify();
-                    while conn.wants_write() {
-                        if conn.write_tls(&mut tcp).is_err() {
-                            break;
-                        }
-                    }
+                    graceful_close_tls(&mut conn, &mut tcp);
                 }
                 DataPlaneBehavior::MismatchEpoch101 => {
                     let mutated_json = binding_json(dp_port, 2, "");
@@ -12621,12 +12703,7 @@ pub(crate) mod tests {
                     );
                     let _ = tls.write_all(resp.as_bytes());
                     let _ = tls.flush();
-                    conn.send_close_notify();
-                    while conn.wants_write() {
-                        if conn.write_tls(&mut tcp).is_err() {
-                            break;
-                        }
-                    }
+                    graceful_close_tls(&mut conn, &mut tcp);
                 }
                 DataPlaneBehavior::Accept => {
                     let Some(binding) = parse_header(&req, "X-QWP-Managed-Binding") else {

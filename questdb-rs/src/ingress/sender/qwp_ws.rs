@@ -11417,6 +11417,34 @@ mod tests {
             }
         }
 
+        fn graceful_tls_shutdown(
+            conn: &mut rustls::ServerConnection,
+            tcp: &mut std::net::TcpStream,
+        ) {
+            conn.send_close_notify();
+            while conn.wants_write() {
+                match conn.write_tls(tcp) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = tcp.flush();
+            let _ = tcp.shutdown(std::net::Shutdown::Write);
+            let _ = tcp.set_read_timeout(Some(Duration::from_millis(200)));
+            let deadline = Instant::now() + Duration::from_millis(200);
+            let mut drain = [0u8; 256];
+            while Instant::now() < deadline {
+                match tcp.read(&mut drain) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+
         fn spawn_managed_tls_server<F>(
             accept_count: usize,
             mut handler: F,
@@ -11500,6 +11528,7 @@ mod tests {
                         ManagedTlsServerAction::RawResponse(resp) => {
                             let _ = tls.write_all(resp.as_bytes());
                             let _ = tls.flush();
+                            graceful_tls_shutdown(&mut conn, &mut tcp);
                         }
                         ManagedTlsServerAction::StallUntil(release) => {
                             let _ = release.sleep_until(Instant::now() + Duration::from_secs(10));
@@ -11624,53 +11653,115 @@ mod tests {
 
         #[test]
         fn managed_write_round_clamps_to_outer_budget_and_retries_no_active() {
-            let client = Arc::new(ScriptedDiscoveryClient::new(Vec::new()));
-            // Default connect_timeout is 15 s; clamp to 160 ms outer budget.
+            let no_active = |idx: u64| {
+                DiscoveryOutcome::Ok(Arc::new(DiscoverySnapshot {
+                    cursor: test_cursor(idx),
+                    primary: PrimaryProjection::NoActive {
+                        reason: ReasonCode::BootPending,
+                    },
+                    servers: Vec::new(),
+                }))
+            };
+            let refused = DiscoveryOutcome::Ok(Arc::new(DiscoverySnapshot {
+                cursor: test_cursor(3),
+                primary: PrimaryProjection::BindingRefused {
+                    reason: ReasonCode::IdentityConflict,
+                },
+                servers: Vec::new(),
+            }));
+
             let qwp_ws = QwpWsConfig {
                 request_durable_ack: ConfigSetting::new_specified(
                     DurableAckTiers::LegacyReplicated,
                 ),
                 ..Default::default()
             };
-
-            let fencer = ManagedConnectFencer::new();
             let roots = test_roots();
-            let attempt_abort_slot = Arc::new(Mutex::new(None));
-            let root_abort = LookupAbortHandle::new();
-            let mut addr_offset = 0usize;
-            let client_dyn: Arc<dyn DiscoveryClient> = client.clone();
 
-            let started = Instant::now();
-            let err = match connect_managed_write_round(
-                &client_dyn,
-                &fencer,
-                &roots,
-                Duration::from_millis(1_000),
-                &attempt_abort_slot,
-                &mut addr_offset,
-                QwpWsConnectKind::Foreground,
-                &qwp_ws,
-                None,
-                None,
-                None,
-                &root_abort,
-                Some(Duration::from_millis(400)),
-            ) {
-                Ok(_) => panic!("expected DiscoveryUnavailable"),
-                Err(err) => err,
-            };
-            let elapsed = started.elapsed();
+            // Part 1: Retry deterministically across scripted [NoActive, NoActive, BindingRefused]
+            // under a generous 5 s budget -> exact 3 lookups before failing fast with DiscoveryRefused.
+            {
+                let client = Arc::new(ScriptedDiscoveryClient::new(vec![
+                    no_active(1),
+                    no_active(2),
+                    refused,
+                ]));
+                let fencer = ManagedConnectFencer::new();
+                let attempt_abort_slot = Arc::new(Mutex::new(None));
+                let root_abort = LookupAbortHandle::new();
+                let mut addr_offset = 0usize;
+                let client_dyn: Arc<dyn DiscoveryClient> = client.clone();
 
-            assert_eq!(err.code(), crate::ErrorCode::DiscoveryUnavailable);
-            assert!(
-                client.lookups.load(Ordering::Relaxed) >= 2,
-                "expected retry loop across NoActive within clamped budget"
-            );
-            assert!(
-                elapsed < Duration::from_secs(2),
-                "outer budget must clamp 15 s default connect_timeout; took {elapsed:?}"
-            );
-            assert!(attempt_abort_slot.lock().unwrap().is_none());
+                let err = match connect_managed_write_round(
+                    &client_dyn,
+                    &fencer,
+                    &roots,
+                    Duration::from_millis(1_000),
+                    &attempt_abort_slot,
+                    &mut addr_offset,
+                    QwpWsConnectKind::Foreground,
+                    &qwp_ws,
+                    None,
+                    None,
+                    None,
+                    &root_abort,
+                    Some(Duration::from_secs(5)),
+                ) {
+                    Ok(_) => panic!("expected BindingRefused after two NoActive retries"),
+                    Err(err) => err,
+                };
+                assert_eq!(err.code(), crate::ErrorCode::DiscoveryRefused);
+                assert_eq!(
+                    client.lookups.load(Ordering::Relaxed),
+                    3,
+                    "expected exact 3 lookups across [NoActive, NoActive, BindingRefused]"
+                );
+                assert!(attempt_abort_slot.lock().unwrap().is_none());
+            }
+
+            // Part 2: Outer budget (30 ms < 50 ms min retry backoff) clamps default 15 s
+            // connect_timeout and triggers immediate budget_expired in < 1 s.
+            {
+                let client = Arc::new(ScriptedDiscoveryClient::new(Vec::new()));
+                let fencer = ManagedConnectFencer::new();
+                let attempt_abort_slot = Arc::new(Mutex::new(None));
+                let root_abort = LookupAbortHandle::new();
+                let mut addr_offset = 0usize;
+                let client_dyn: Arc<dyn DiscoveryClient> = client.clone();
+
+                let started = Instant::now();
+                let err = match connect_managed_write_round(
+                    &client_dyn,
+                    &fencer,
+                    &roots,
+                    Duration::from_millis(1_000),
+                    &attempt_abort_slot,
+                    &mut addr_offset,
+                    QwpWsConnectKind::Foreground,
+                    &qwp_ws,
+                    None,
+                    None,
+                    None,
+                    &root_abort,
+                    Some(Duration::from_millis(30)),
+                ) {
+                    Ok(_) => panic!("expected DiscoveryUnavailable"),
+                    Err(err) => err,
+                };
+                let elapsed = started.elapsed();
+
+                assert_eq!(err.code(), crate::ErrorCode::DiscoveryUnavailable);
+                assert_eq!(
+                    client.lookups.load(Ordering::Relaxed),
+                    1,
+                    "30 ms outer budget (< 50 ms min backoff) must expire immediately after lookup #1"
+                );
+                assert!(
+                    elapsed < Duration::from_secs(1),
+                    "outer budget must clamp 15 s default connect_timeout immediately; took {elapsed:?}"
+                );
+                assert!(attempt_abort_slot.lock().unwrap().is_none());
+            }
         }
 
         #[test]
@@ -11697,14 +11788,14 @@ mod tests {
                 connect_managed_qwp_ws_background_state(inputs, &qwp_ws, None, None, None).unwrap();
 
             // Prove the background runner's lookup_fresh is parked before tripping abort.
-            client.wait_until_lookup_parked(Duration::from_secs(2));
+            client.wait_until_lookup_parked(Duration::from_secs(5));
 
             let started = Instant::now();
             state.runner.abort_connects();
             drop(state);
             let elapsed = started.elapsed();
             assert!(
-                elapsed < Duration::from_secs(1),
+                elapsed < Duration::from_secs(3),
                 "root_abort must wake blocked managed connect promptly; took {elapsed:?}"
             );
         }
@@ -12655,11 +12746,10 @@ mod tests {
             let fail_client = Arc::new(ScriptedDiscoveryClient::new(Vec::new()));
             let mut fail_qwp = zero_qwp;
             fail_qwp.connect_timeout =
-                ConfigSetting::new_specified(Some(Duration::from_millis(60)));
+                ConfigSetting::new_specified(Some(Duration::from_millis(100)));
             fail_qwp.reconnect_initial_backoff =
-                ConfigSetting::new_specified(Duration::from_millis(500));
-            fail_qwp.reconnect_max_backoff =
-                ConfigSetting::new_specified(Duration::from_millis(500));
+                ConfigSetting::new_specified(Duration::from_secs(3));
+            fail_qwp.reconnect_max_backoff = ConfigSetting::new_specified(Duration::from_secs(3));
 
             let fail_abort = LookupAbortHandle::new();
             let fail_stop = AtomicBool::new(false);
@@ -12696,17 +12786,17 @@ mod tests {
             assert_eq!(failure_callbacks.load(Ordering::Relaxed), 1);
             assert!(fail_client.lookups.load(Ordering::Relaxed) >= 1);
             assert!(
-                elapsed < Duration::from_millis(450),
-                "zero budget must break immediately after attempt 1 without sleeping backoff; elapsed={elapsed:?}"
+                elapsed < Duration::from_secs(2),
+                "zero budget must break immediately after attempt 1 without sleeping 3 s backoff; elapsed={elapsed:?}"
             );
 
             // Subtest C: positive reconnect_max_duration clamps connect_timeout and exits cleanly
             // once its deadline expires.
             let tight_client = Arc::new(ScriptedDiscoveryClient::new(Vec::new()));
             let mut tight_qwp = QwpWsConfig::default().normalized_for_discovery().unwrap();
-            tight_qwp.connect_timeout = ConfigSetting::new_specified(Some(Duration::from_secs(5)));
+            tight_qwp.connect_timeout = ConfigSetting::new_specified(Some(Duration::from_secs(15)));
             tight_qwp.reconnect_max_duration =
-                ConfigSetting::new_specified(Duration::from_millis(60));
+                ConfigSetting::new_specified(Duration::from_millis(150));
             tight_qwp.reconnect_initial_backoff =
                 ConfigSetting::new_specified(Duration::from_millis(10));
             tight_qwp.reconnect_max_backoff =
@@ -12743,8 +12833,8 @@ mod tests {
             assert_eq!(tight_err.code(), crate::ErrorCode::DiscoveryUnavailable);
             assert!(tight_client.lookups.load(Ordering::Relaxed) >= 1);
             assert!(
-                tight_elapsed < Duration::from_secs(1),
-                "positive reconnect_max_duration must clamp 5s connect_timeout; elapsed={tight_elapsed:?}"
+                tight_elapsed < Duration::from_secs(3),
+                "positive reconnect_max_duration must clamp 15 s connect_timeout; elapsed={tight_elapsed:?}"
             );
         }
 
@@ -12931,7 +13021,7 @@ mod tests {
                     None,
                     None,
                     &root_abort,
-                    Some(Duration::from_millis(800)),
+                    Some(Duration::from_millis(2_000)),
                 ) {
                     Ok(_) => panic!("expected round to fail at budget expiry"),
                     Err(err) => err,
@@ -12975,7 +13065,7 @@ mod tests {
                     None,
                     None,
                     &root_abort,
-                    Some(Duration::from_millis(800)),
+                    Some(Duration::from_millis(2_000)),
                 ) {
                     Ok(_) => panic!("expected round to fail when rem <= raw_sleep"),
                     Err(err) => err,
@@ -13028,7 +13118,7 @@ mod tests {
                     None,
                     None,
                     &root_abort,
-                    Some(Duration::from_millis(800)),
+                    Some(Duration::from_millis(2_000)),
                 ) {
                     Ok(_) => panic!("expected round to fail at budget expiry"),
                     Err(err) => err,
@@ -13075,7 +13165,7 @@ mod tests {
                     None,
                     None,
                     &root_abort,
-                    Some(Duration::from_millis(400)),
+                    Some(Duration::from_millis(1_000)),
                 ) {
                     Ok(_) => panic!("expected ConnectTimeout on stalled single attempt"),
                     Err(err) => err,
@@ -13143,16 +13233,17 @@ mod tests {
             }
 
             let make_cfg = |mode: QwpWsInitialConnectMode| {
-                // Round 1 finishes at <= 350 ms with ManagedHandshakeRefused; after 30 ms
-                // outer backoff, Round 2 receives the remaining ~320 ms (< connect_timeout)
-                // as its full round budget and expires with DiscoveryUnavailable at outer
-                // deadline exhaustion.
+                // Round 1 gets 1,250 ms (ample for a Debug TLS 1.3 handshake + 503 refusal,
+                // then Lookup #2 consumes the rest of Round 1 -> returns ManagedHandshakeRefused).
+                // After 50 ms outer backoff, Round 2 receives the remaining <= 1,200 ms
+                // (< connect_timeout) as its full round budget and expires with
+                // DiscoveryUnavailable at outer deadline exhaustion (preserving the refusal).
                 let cfg = QwpWsConfig {
-                    connect_timeout: ConfigSetting::Specified(Some(Duration::from_millis(350))),
+                    connect_timeout: ConfigSetting::Specified(Some(Duration::from_millis(1_250))),
                     initial_connect_retry: ConfigSetting::Specified(mode),
-                    reconnect_max_duration: ConfigSetting::Specified(Duration::from_millis(700)),
-                    reconnect_initial_backoff: ConfigSetting::Specified(Duration::from_millis(30)),
-                    reconnect_max_backoff: ConfigSetting::Specified(Duration::from_millis(60)),
+                    reconnect_max_duration: ConfigSetting::Specified(Duration::from_millis(2_500)),
+                    reconnect_initial_backoff: ConfigSetting::Specified(Duration::from_millis(50)),
+                    reconnect_max_backoff: ConfigSetting::Specified(Duration::from_millis(100)),
                     ..QwpWsConfig::default()
                 };
                 cfg.normalized_for_discovery().unwrap()

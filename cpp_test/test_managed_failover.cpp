@@ -46,6 +46,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -392,6 +393,7 @@ import ssl
 import struct
 import sys
 import threading
+import time
 
 AUTH_ID = "11111111-1111-4111-8111-111111111111"
 DB_ID = "22222222-2222-4222-8222-222222222222"
@@ -409,6 +411,7 @@ ssl_ctx.load_cert_chain(str(cert_dir / "server.crt"), str(cert_dir / "server.key
 lock = threading.Lock()
 stop_event = threading.Event()
 state = {
+    "generation": 0,
     "dp_port": 0,
     "next_index": 1,
     "coord_default": "active",
@@ -581,7 +584,34 @@ def qwp_durable_ack_frame(table: str, txn: int) -> bytes:
     tb = table.encode("utf-8")
     return struct.pack("<BHH", 0x02, 1, len(tb)) + tb + struct.pack("<q", txn)
 
-def handle_coord(raw_sock):
+def graceful_close_tls(tls_sock, raw_sock):
+    deadline = time.monotonic() + 0.2
+    sock_for_drain = raw_sock
+    if tls_sock is not None:
+        try:
+            tls_sock.settimeout(0.2)
+            unwrapped = tls_sock.unwrap()
+            if unwrapped is not None:
+                sock_for_drain = unwrapped
+        except Exception:
+            pass
+    try:
+        sock_for_drain.shutdown(socket.SHUT_WR)
+    except Exception:
+        pass
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        try:
+            sock_for_drain.settimeout(rem)
+            chunk = sock_for_drain.recv(256)
+            if not chunk:
+                break
+        except Exception:
+            break
+
+def handle_coord(raw_sock, conn_gen):
     tls_sock = None
     try:
         raw_sock.settimeout(2.0)
@@ -589,10 +619,12 @@ def handle_coord(raw_sock):
         tls_sock = ssl_ctx.wrap_socket(raw_sock, server_side=True)
         req = read_http_req(tls_sock)
         hdrs = parse_headers(req)
-        for k in hdrs:
-            if k == "authorization" or k.startswith("x-qwp-"):
-                with lock:
-                    state["coord_forbidden"] = True
+        saw_forbidden = any(k == "authorization" or k.startswith("x-qwp-") for k in hdrs)
+        with lock:
+            if state["generation"] != conn_gen:
+                return
+            if saw_forbidden:
+                state["coord_forbidden"] = True
         ws_key = hdrs.get("sec-websocket-key")
         if not ws_key:
             return
@@ -622,6 +654,8 @@ def handle_coord(raw_sock):
             payload_obj = msg.get("payload")
             if not isinstance(payload_obj, dict) or "resume_after" not in payload_obj:
                 with lock:
+                    if state["generation"] != conn_gen:
+                        break
                     state["coord_lookups"] += 1
                     reply = state["coord_script"].pop(0) if state["coord_script"] else state["coord_default"]
                     idx = state["next_index"]
@@ -636,9 +670,12 @@ def handle_coord(raw_sock):
                     "request_id": req_id,
                 })
                 write_ws_frame(tls_sock, 0x01, body.encode("utf-8"))
+                graceful_close_tls(tls_sock, raw_sock)
                 break
             else:
                 with lock:
+                    if state["generation"] != conn_gen:
+                        break
                     idx = state["next_index"]
                     state["next_index"] += 1
                     dp_port = state["dp_port"]
@@ -654,14 +691,19 @@ def handle_coord(raw_sock):
     except Exception:
         pass
     finally:
+        if tls_sock is not None:
+            try:
+                tls_sock.close()
+            except Exception:
+                pass
         try:
-            (tls_sock or raw_sock).close()
+            raw_sock.close()
         except Exception:
             pass
 )PY";
 
     static constexpr const char* PART_3 = R"PY(
-def handle_dp(raw_sock):
+def handle_dp(raw_sock, conn_gen):
     tls_sock = None
     try:
         raw_sock.settimeout(2.0)
@@ -669,11 +711,12 @@ def handle_dp(raw_sock):
         tls_sock = ssl_ctx.wrap_socket(raw_sock, server_side=True)
         req = read_http_req(tls_sock)
         hdrs = parse_headers(req)
-        for k in hdrs:
-            if k in ("x-questdb-identity", "x-questdb-authority"):
-                with lock:
-                    state["dp_forbidden"] = True
+        saw_forbidden = any(k in ("x-questdb-identity", "x-questdb-authority") for k in hdrs)
         with lock:
+            if state["generation"] != conn_gen:
+                return
+            if saw_forbidden:
+                state["dp_forbidden"] = True
             state["last_dp_auth"] = hdrs.get("authorization", "")
             step = state["dp_script"].pop(0) if state["dp_script"] else None
             if step is not None:
@@ -701,6 +744,7 @@ def handle_dp(raw_sock):
                 resp.extend(b"\r\n")
             resp.extend(b"Content-Length: 0\r\n\r\n")
             tls_sock.sendall(bytes(resp))
+            graceful_close_tls(tls_sock, raw_sock)
             return
         if dp_mode == "mismatch_101":
             echoed = hdrs.get("x-qwp-managed-binding", "")
@@ -727,10 +771,12 @@ def handle_dp(raw_sock):
                 f"{own_hdr}\r\n"
             )
             tls_sock.sendall(resp.encode("ascii"))
+            graceful_close_tls(tls_sock, raw_sock)
             return
         binding = hdrs.get("x-qwp-managed-binding", "")
         if not binding or hdrs.get("x-qwp-managed-format") != "mc/1" or hdrs.get("x-qwp-request-durable-ack") != "true":
             tls_sock.sendall(b"HTTP/1.1 400 Bad Request\r\nX-QuestDB-Error-Code: invalid_message\r\nContent-Length: 0\r\n\r\n")
+            graceful_close_tls(tls_sock, raw_sock)
             return
         own_line = f"X-QWP-Owned-By: {hdrs['x-qwp-owned-by']}\r\n" if "x-qwp-owned-by" in hdrs else ""
         resp = (
@@ -758,6 +804,8 @@ def handle_dp(raw_sock):
                 break
             elif op == 0x02:
                 with lock:
+                    if state["generation"] != conn_gen:
+                        break
                     state["dp_data_frames"] += 1
                 txn = seq + 1
                 write_ws_frame(tls_sock, 0x02, qwp_ok_frame(seq, "trades", txn))
@@ -766,8 +814,13 @@ def handle_dp(raw_sock):
     except Exception:
         pass
     finally:
+        if tls_sock is not None:
+            try:
+                tls_sock.close()
+            except Exception:
+                pass
         try:
-            (tls_sock or raw_sock).close()
+            raw_sock.close()
         except Exception:
             pass
 
@@ -780,16 +833,24 @@ def accept_loop(srv_sock, handler, count_dial: bool):
         if stop_event.is_set():
             conn.close()
             break
-        if count_dial:
-            with lock:
+        with lock:
+            conn_gen = state["generation"]
+            if count_dial:
                 state["dp_dials"] += 1
-        t = threading.Thread(target=handler, args=(conn,), daemon=True)
+        t = threading.Thread(target=handler, args=(conn, conn_gen), daemon=True)
         t.start()
 
+def set_reuseaddr(sock):
+    if os.name != "nt":
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+RETRY_BIND_ERRNOS = {errno.EADDRINUSE, errno.EACCES, 10013, 10048}
+RETRY_BIND_WINERRORS = {10013, 10048}
+
 def bind_dual_loopback():
-    for _ in range(8):
+    for _ in range(32):
         v4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        v4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        set_reuseaddr(v4)
         v4.bind(("127.0.0.1", 0))
         v4.listen(64)
         port = v4.getsockname()[1]
@@ -798,7 +859,7 @@ def bind_dual_loopback():
         v6 = None
         try:
             v6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-            v6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            set_reuseaddr(v6)
             if hasattr(socket, "IPV6_V6ONLY"):
                 v6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             v6.bind(("::1", port))
@@ -807,12 +868,12 @@ def bind_dual_loopback():
         except OSError as exc:
             if v6 is not None:
                 v6.close()
-            if exc.errno == errno.EADDRINUSE:
+            if exc.errno in RETRY_BIND_ERRNOS or getattr(exc, "winerror", None) in RETRY_BIND_WINERRORS:
                 v4.close()
                 continue
             return v4, None, port
     v4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    v4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    set_reuseaddr(v4)
     v4.bind(("127.0.0.1", 0))
     v4.listen(64)
     return v4, None, v4.getsockname()[1]
@@ -820,14 +881,14 @@ def bind_dual_loopback():
 coord_srv, coord_srv6, coord_port = bind_dual_loopback()
 
 dp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-dp_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+set_reuseaddr(dp_srv)
 dp_srv.bind(("127.0.0.1", 0))
 dp_srv.listen(64)
 dp_port = dp_srv.getsockname()[1]
 state["dp_port"] = dp_port
 
 ctrl_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-ctrl_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+set_reuseaddr(ctrl_srv)
 ctrl_srv.bind(("127.0.0.1", 0))
 ctrl_srv.listen(16)
 ctrl_port = ctrl_srv.getsockname()[1]
@@ -863,6 +924,7 @@ while not stop_event.is_set():
                     if k in cmd:
                         state[k] = cmd[k]
             elif c == "reset":
+                state["generation"] += 1
                 state["coord_lookups"] = 0
                 state["dp_dials"] = 0
                 state["coord_forbidden"] = False
@@ -1240,6 +1302,7 @@ private:
 struct CapturedConnEvents
 {
     std::mutex mu;
+    std::condition_variable cv;
     bool saw_connected{false};
     std::string connected_host;
     std::string connected_port;
@@ -1250,13 +1313,19 @@ void capture_conn_event_cb(void* user_data, const questdb_connection_event* ev)
     if (!user_data || !ev)
         return;
     auto* cap = static_cast<CapturedConnEvents*>(user_data);
-    std::lock_guard<std::mutex> lock{cap->mu};
-    if (ev->kind == questdb_connection_event_connected)
+    bool notify = false;
     {
-        cap->saw_connected = true;
-        cap->connected_host.assign(ev->host ? ev->host : "", ev->host_len);
-        cap->connected_port.assign(ev->port ? ev->port : "", ev->port_len);
+        std::lock_guard<std::mutex> lock{cap->mu};
+        if (ev->kind == questdb_connection_event_connected)
+        {
+            cap->saw_connected = true;
+            cap->connected_host.assign(ev->host ? ev->host : "", ev->host_len);
+            cap->connected_port.assign(ev->port ? ev->port : "", ev->port_len);
+            notify = true;
+        }
     }
+    if (notify)
+        cap->cv.notify_all();
 }
 
 } // namespace
@@ -1474,6 +1543,13 @@ TEST_CASE(
             REQUIRE(pds.sender != nullptr);
         }
 
+        {
+            std::unique_lock<std::mutex> lock{cap.mu};
+            cap.cv.wait_for(lock, std::chrono::seconds{5}, [&]() {
+                return cap.saw_connected;
+            });
+        }
+
         db.reset();
 
         {
@@ -1557,10 +1633,10 @@ TEST_CASE(
     cluster.set_coord_default("active");
 
     const std::string conf = cluster.conf("connect_timeout=5000;");
-    // 400 ms sits cleanly past Attempt 3's [200, 350] ms cumulative backoff
-    // while keeping Attempt 4's [200, 400] ms sleep clamped to rem == 0 so
-    // persistent retriable refusals return code 43 without mid-lookup expiry.
-    const std::string short_conf = cluster.conf("connect_timeout=400;");
+    // 1,200 ms gives cold Debug TLS 1.3 handshakes ample headroom to perform
+    // >= 2 lookup+dial retry rounds while still expiring promptly with code 43
+    // on persistent retriable refusals.
+    const std::string short_conf = cluster.conf("connect_timeout=1200;");
     const line_sender_utf8 conf_view{conf.size(), conf.c_str()};
     const line_sender_utf8 short_view{short_conf.size(), short_conf.c_str()};
     questdb_error* err = nullptr;
@@ -1757,23 +1833,23 @@ TEST_CASE(
         };
         static constexpr MismatchCase kMismatchCases[] = {
             {"epoch",
-             "connect_timeout=400;",
+             "connect_timeout=1200;",
              "error_code=binding_mismatch",
              "mismatch_field=epoch"},
             {"node_id",
-             "connect_timeout=400;",
+             "connect_timeout=1200;",
              "error_code=binding_mismatch",
              "mismatch_field=grant.owner.node_id"},
             {"durable_ack",
-             "connect_timeout=400;",
+             "connect_timeout=1200;",
              "error_code=durable_ack_not_enabled",
              nullptr},
             {"managed_format",
-             "connect_timeout=400;",
+             "connect_timeout=1200;",
              "error_code=missing_managed_format",
              nullptr},
             {"owned_by",
-             "owned_by=alice;connect_timeout=400;",
+             "owned_by=alice;connect_timeout=1200;",
              "error_code=owned_by_mismatch",
              nullptr},
         };
@@ -2061,20 +2137,30 @@ TEST_CASE(
     MockManagedCluster cluster{};
     cluster.set_dp_accept();
 
-    // With connect_timeout=200 ms, a single pick() round sleeps 50 + [50..100]
-    // + [100..200] >= 200 ms after 3 attempts and can execute at most 3
-    // lookups. Scripting 5x no_active + active guarantees:
-    //   - budget_ms == 0 stops after 1 pick() (1..=3 lookups, zero outer loop)
+    // Use a generous 5 s connect_timeout pool for single-lookup Active and
+    // BindingRefused checks so cold Debug TLS 1.3 handshakes never time out.
+    const std::string single_conf = cluster.conf(
+        "sender_pool_min=0;sender_pool_max=2;query_pool_min=0;"
+        "pool_reap=manual;connect_timeout=5000;");
+    // With connect_timeout=1000 ms, a single pick() round sleeps
+    // 50 + [50..100] + [100..200] + [200..400] + [250..500] + [250..500] +
+    // [250..500] >= 1150 ms after 7 attempts and can execute at most 7 lookups
+    // (<= 8). Scripting 9x no_active + active guarantees:
+    //   - budget_ms == 0 stops after 1 pick() (1..=8 lookups, zero outer loop)
     //   - budget_ms == UINT64_MAX crosses reconnect_pick's backoff/deadline
-    //     branch and succeeds after >= 6 lookups without Instant overflow.
+    //     branch and succeeds after >= 10 lookups without Instant overflow.
     const std::string short_conf = cluster.conf(
         "sender_pool_min=0;sender_pool_max=2;query_pool_min=0;"
-        "pool_reap=manual;connect_timeout=200;"
+        "pool_reap=manual;connect_timeout=1000;"
         "reconnect_initial_backoff_millis=25;reconnect_max_backoff_millis=50;");
     const std::string default_conf = cluster.conf(
         "sender_pool_min=0;sender_pool_max=2;query_pool_min=0;"
         "pool_reap=manual;");
-    const std::vector<std::string> five_no_active_then_active = {
+    const std::vector<std::string> nine_no_active_then_active = {
+        "no_active",
+        "no_active",
+        "no_active",
+        "no_active",
         "no_active",
         "no_active",
         "no_active",
@@ -2085,6 +2171,12 @@ TEST_CASE(
     const uint64_t huge = std::numeric_limits<uint64_t>::max();
 
     questdb_error* err = nullptr;
+    DbPtr db_single{
+        ::questdb_db_connect(single_conf.c_str(), single_conf.size(), &err),
+        &::questdb_db_close};
+    REQUIRE(err == nullptr);
+    REQUIRE(db_single != nullptr);
+
     DbPtr db{
         ::questdb_db_connect(short_conf.c_str(), short_conf.size(), &err),
         &::questdb_db_close};
@@ -2092,13 +2184,13 @@ TEST_CASE(
     REQUIRE(db != nullptr);
 
     // 4a. budget_ms == 0 runs a single attempt bounded by connect_timeout
-    // with zero outer retry loop (fails within <= 3 lookups on [no_active x 5,
+    // with zero outer retry loop (fails within <= 8 lookups on [no_active x 9,
     // active], succeeds in 1 lookup on active).
     {
         cluster.set_coord_default("active");
 
         cluster.reset();
-        cluster.set_coord_script(five_no_active_then_active);
+        cluster.set_coord_script(nine_no_active_then_active);
         const auto t0 = std::chrono::steady_clock::now();
         CHECK(
             ::questdb_db_borrow_sender_with_retry(db.get(), 0, &err) ==
@@ -2106,11 +2198,11 @@ TEST_CASE(
         take_err_and_check_code(err, line_sender_error_discovery_unavailable);
         const auto st_s = cluster.stats();
         CHECK(st_s.coord_lookups >= 1);
-        CHECK(st_s.coord_lookups <= 3);
-        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds{2});
+        CHECK(st_s.coord_lookups <= 8);
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds{5});
 
         cluster.reset();
-        cluster.set_coord_script(five_no_active_then_active);
+        cluster.set_coord_script(nine_no_active_then_active);
         const auto t1 = std::chrono::steady_clock::now();
         CHECK(
             ::questdb_db_borrow_direct_sender_with_retry(db.get(), 0, &err) ==
@@ -2118,15 +2210,15 @@ TEST_CASE(
         take_err_and_check_code(err, line_sender_error_discovery_unavailable);
         const auto st_d = cluster.stats();
         CHECK(st_d.coord_lookups >= 1);
-        CHECK(st_d.coord_lookups <= 3);
-        CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::seconds{2});
+        CHECK(st_d.coord_lookups <= 8);
+        CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::seconds{5});
 
         cluster.set_coord_default("active");
         cluster.reset();
         {
             BorrowedSenderGuard ps{
-                db.get(),
-                ::questdb_db_borrow_sender_with_retry(db.get(), 0, &err),
+                db_single.get(),
+                ::questdb_db_borrow_sender_with_retry(db_single.get(), 0, &err),
                 true};
             REQUIRE(err == nullptr);
             REQUIRE(ps.sender != nullptr);
@@ -2136,8 +2228,9 @@ TEST_CASE(
         cluster.reset();
         {
             BorrowedDirectSenderGuard pds{
-                db.get(),
-                ::questdb_db_borrow_direct_sender_with_retry(db.get(), 0, &err),
+                db_single.get(),
+                ::questdb_db_borrow_direct_sender_with_retry(
+                    db_single.get(), 0, &err),
                 true};
             REQUIRE(err == nullptr);
             REQUIRE(pds.sender != nullptr);
@@ -2152,27 +2245,29 @@ TEST_CASE(
 
         cluster.reset();
         CHECK(
-            ::questdb_db_borrow_sender_with_retry(db.get(), huge, &err) ==
-            nullptr);
+            ::questdb_db_borrow_sender_with_retry(
+                db_single.get(), huge, &err) == nullptr);
         take_err_and_check_code(err, line_sender_error_discovery_refused);
         CHECK(cluster.stats().coord_lookups == 1);
 
         cluster.reset();
         CHECK(
             ::questdb_db_borrow_direct_sender_with_retry(
-                db.get(), huge, &err) == nullptr);
+                db_single.get(), huge, &err) == nullptr);
         take_err_and_check_code(err, line_sender_error_discovery_refused);
         CHECK(cluster.stats().coord_lookups == 1);
     }
 
-    // 4c. budget_ms == UINT64_MAX with [no_active x 5, active] exhausts
-    // attempt 1's 200 ms connect_timeout, crosses reconnect_pick's backoff and
-    // saturating deadline branch, and succeeds after >= 6 lookups.
+    db_single.reset();
+
+    // 4c. budget_ms == UINT64_MAX with [no_active x 9, active] exhausts
+    // attempt 1's 1,000 ms connect_timeout, crosses reconnect_pick's backoff
+    // and saturating deadline branch, and succeeds after >= 10 lookups.
     {
         cluster.set_coord_default("active");
 
         cluster.reset();
-        cluster.set_coord_script(five_no_active_then_active);
+        cluster.set_coord_script(nine_no_active_then_active);
         {
             BorrowedSenderGuard ps{
                 db.get(),
@@ -2180,11 +2275,11 @@ TEST_CASE(
                 true};
             REQUIRE(err == nullptr);
             REQUIRE(ps.sender != nullptr);
-            CHECK(cluster.stats().coord_lookups >= 6);
+            CHECK(cluster.stats().coord_lookups >= 10);
         }
 
         cluster.reset();
-        cluster.set_coord_script(five_no_active_then_active);
+        cluster.set_coord_script(nine_no_active_then_active);
         {
             BorrowedDirectSenderGuard pds{
                 db.get(),
@@ -2193,7 +2288,7 @@ TEST_CASE(
                 true};
             REQUIRE(err == nullptr);
             REQUIRE(pds.sender != nullptr);
-            CHECK(cluster.stats().coord_lookups >= 6);
+            CHECK(cluster.stats().coord_lookups >= 10);
         }
     }
 
@@ -2217,7 +2312,7 @@ TEST_CASE(
             ::questdb_db_borrow_sender_with_retry(db_def.get(), 200, &err) ==
             nullptr);
         take_err_and_check_code(err, line_sender_error_discovery_unavailable);
-        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds{3});
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds{5});
 
         cluster.reset();
         const auto t1 = std::chrono::steady_clock::now();
@@ -2225,18 +2320,19 @@ TEST_CASE(
             ::questdb_db_borrow_direct_sender_with_retry(
                 db_def.get(), 200, &err) == nullptr);
         take_err_and_check_code(err, line_sender_error_discovery_unavailable);
-        CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::seconds{3});
+        CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::seconds{5});
     }
 
     // 4e. C++ questdb::pool::borrow_sender_with_retry parity (budget 0, tight
     // 200 ms clamping 15 s default connect_timeout, and UINT64_MAX across
     // reconnect_pick rounds).
     {
+        questdb::pool single_pool{single_conf};
         questdb::pool pool{short_conf};
 
         cluster.set_coord_default("active");
         cluster.reset();
-        cluster.set_coord_script(five_no_active_then_active);
+        cluster.set_coord_script(nine_no_active_then_active);
         const auto t0 = std::chrono::steady_clock::now();
         bool zero_threw = false;
         try
@@ -2253,23 +2349,23 @@ TEST_CASE(
         CHECK(zero_threw);
         const auto st0 = cluster.stats();
         CHECK(st0.coord_lookups >= 1);
-        CHECK(st0.coord_lookups <= 3);
-        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds{2});
+        CHECK(st0.coord_lookups <= 8);
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds{5});
 
         cluster.reset();
         {
-            auto s0 = pool.borrow_sender_with_retry(0);
+            auto s0 = single_pool.borrow_sender_with_retry(0);
             CHECK(static_cast<bool>(s0));
             CHECK(cluster.stats().coord_lookups == 1);
             s0.drop_on_return();
         }
 
         cluster.reset();
-        cluster.set_coord_script(five_no_active_then_active);
+        cluster.set_coord_script(nine_no_active_then_active);
         {
             auto s = pool.borrow_sender_with_retry(huge);
             CHECK(static_cast<bool>(s));
-            CHECK(cluster.stats().coord_lookups >= 6);
+            CHECK(cluster.stats().coord_lookups >= 10);
             s.drop_on_return();
         }
 
@@ -2292,7 +2388,7 @@ TEST_CASE(
         CHECK(clamp_threw);
         CHECK(
             std::chrono::steady_clock::now() - t_clamp <
-            std::chrono::seconds{3});
+            std::chrono::seconds{5});
     }
 }
 

@@ -495,12 +495,12 @@ fn commit_snapshot_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery::seam::TestRendezvous;
     use crate::discovery::types::{
         Binding, DiscoveryServer, DiscoveryServerRole, GrantRef, Incarnation, IntentRef,
         ParsedQwpOrigin, ReasonCode, Scope, TlsPeerName,
     };
     use std::num::NonZeroU64;
-    use std::sync::Barrier;
     use std::thread;
 
     const AUTH_1: &str = "11111111-2222-4333-8444-555555555555";
@@ -793,11 +793,12 @@ mod tests {
     #[test]
     fn concurrent_tofu_pins_exactly_one_authority_and_rejects_other_as_raft_fork() {
         let state = Arc::new(ClusterPinState::new(None, None, &ScopePins::default()));
-        let barrier = Arc::new(Barrier::new(2));
+        let barrier = TestRendezvous::new(2);
 
         let s1 = Arc::clone(&state);
         let b1 = Arc::clone(&barrier);
         let t1 = thread::spawn(move || {
+            let _guard = b1.abort_guard();
             let snap = make_active_snapshot(AUTH_1, "prod-eu", DB_1, NS_1, 1, 1, 10);
             b1.wait();
             s1.validate_and_commit_snapshot(snap, Some(AUTH_1))
@@ -806,6 +807,7 @@ mod tests {
         let s2 = Arc::clone(&state);
         let b2 = Arc::clone(&barrier);
         let t2 = thread::spawn(move || {
+            let _guard = b2.abort_guard();
             let snap = make_active_snapshot(AUTH_2, "prod-eu", DB_1, NS_1, 1, 1, 10);
             b2.wait();
             s2.validate_and_commit_snapshot(snap, Some(AUTH_2))

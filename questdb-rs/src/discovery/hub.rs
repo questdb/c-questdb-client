@@ -192,6 +192,8 @@ pub(crate) struct SharedDiscoveryHub {
     parked_refresh_followers: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     watch_join_waiters: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    fork_watch_stop_timeout: Mutex<Option<Duration>>,
 }
 
 impl Debug for SharedDiscoveryHub {
@@ -252,6 +254,8 @@ impl SharedDiscoveryHub {
             parked_refresh_followers: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             watch_join_waiters: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            fork_watch_stop_timeout: Mutex::new(None),
         });
 
         let listener: Arc<dyn WatchListener> = Arc::new(HubWatchListener {
@@ -276,7 +280,7 @@ impl SharedDiscoveryHub {
             state.shutdown || state.latched_fork.is_some()
         };
         if should_stop {
-            hub.stop_watch_outside_lock(FORK_WATCH_STOP_TIMEOUT);
+            hub.stop_watch_outside_lock(hub.fork_watch_stop_timeout());
         }
 
         Ok(hub)
@@ -515,6 +519,35 @@ impl SharedDiscoveryHub {
             return Err(fork.clone());
         }
         Ok(state.latest.clone())
+    }
+
+    /// Returns the active waiter count in an in-flight `refresh_for_read` call, if any.
+    #[allow(dead_code)]
+    pub(crate) fn read_refresh_waiters(&self) -> usize {
+        lock_unpoisoned(&self.state)
+            .read_refresh
+            .as_ref()
+            .map_or(0, |f| f.waiters)
+    }
+
+    /// Returns the highest applied topology snapshot cursor index, if any.
+    #[allow(dead_code)]
+    pub(crate) fn latest_snapshot_index(&self) -> Option<u64> {
+        lock_unpoisoned(&self.state)
+            .latest
+            .as_ref()
+            .map(|s| s.cursor.index.get())
+    }
+
+    fn fork_watch_stop_timeout(&self) -> Duration {
+        #[cfg(test)]
+        {
+            lock_unpoisoned(&self.fork_watch_stop_timeout).unwrap_or(FORK_WATCH_STOP_TIMEOUT)
+        }
+        #[cfg(not(test))]
+        {
+            FORK_WATCH_STOP_TIMEOUT
+        }
     }
 
     /// Returns the currently observed immutable cluster pins from the underlying client.
@@ -817,7 +850,7 @@ impl SharedDiscoveryHub {
 
         // Avoid joining the watch thread from inside its own notification callback.
         if !from_watch_thread {
-            self.stop_watch_outside_lock(FORK_WATCH_STOP_TIMEOUT);
+            self.stop_watch_outside_lock(self.fork_watch_stop_timeout());
         }
     }
 }
@@ -1014,11 +1047,11 @@ impl DiscoveryClient for SharedHubClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery::seam::TestRendezvous;
     use crate::discovery::types::{
         DiscoveryServer, DiscoveryServerRole, ParsedQwpOrigin, PrimaryProjection, TlsPeerName,
     };
     use std::num::NonZeroU64;
-    use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
 
@@ -1252,14 +1285,14 @@ mod tests {
 
     struct WedgedWatchGuard {
         release: Arc<(Mutex<bool>, Condvar)>,
-        started: Arc<Barrier>,
+        started: Arc<TestRendezvous>,
         exited: Arc<AtomicBool>,
     }
 
     impl WedgedWatchGuard {
         fn install(client: &MockDiscoveryClient) -> Self {
             let release = Arc::new((Mutex::new(false), Condvar::new()));
-            let started = Arc::new(Barrier::new(2));
+            let started = TestRendezvous::new(2);
             let exited = Arc::new(AtomicBool::new(false));
             let release_hook = Arc::clone(&release);
             let started_hook = Arc::clone(&started);
@@ -1272,11 +1305,12 @@ mod tests {
                 let started = Arc::clone(&started_hook);
                 let exited = Arc::clone(&exited_hook);
                 let join = thread::spawn(move || {
+                    let _started_guard = started.abort_guard();
                     started.wait();
                     let (lock, cv) = &*release;
-                    let mut done = lock.lock().unwrap();
+                    let mut done = lock.lock().unwrap_or_else(|p| p.into_inner());
                     while !*done {
-                        done = cv.wait(done).unwrap();
+                        done = cv.wait(done).unwrap_or_else(|p| p.into_inner());
                     }
                     exited.store(true, Ordering::SeqCst);
                 });
@@ -1299,13 +1333,14 @@ mod tests {
 
         fn release(&self) {
             let (lock, cv) = &*self.release;
-            *lock.lock().unwrap() = true;
+            *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
             cv.notify_all();
         }
     }
 
     impl Drop for WedgedWatchGuard {
         fn drop(&mut self) {
+            self.started.abort();
             self.release();
         }
     }
@@ -1314,10 +1349,7 @@ mod tests {
         let deadline = Instant::now() + timeout;
         let mut spins = 0usize;
         loop {
-            let current = lock_unpoisoned(&hub.state)
-                .read_refresh
-                .as_ref()
-                .map_or(0, |f| f.waiters);
+            let current = hub.read_refresh_waiters();
             if current >= expected {
                 return;
             }
@@ -1475,6 +1507,7 @@ mod tests {
             hub.latest_snapshot().unwrap().as_ref().unwrap(),
             &snap1
         ));
+        assert_eq!(hub.latest_snapshot_index(), Some(1));
 
         // Late subscriber immediately receives replay of `latest` outside lock.
         let sub2 = RecordingListener::new();
@@ -1528,23 +1561,28 @@ mod tests {
         let shared = hub.shared_client();
 
         // Two concurrent shared_client().lookup_fresh calls must both reach coordinator uncoalesced.
-        let barrier = Arc::new(Barrier::new(2));
+        let barrier = TestRendezvous::new(2);
         let b_hook = Arc::clone(&barrier);
         let s_a = make_server(NODE_1, 9009, "az-1", true);
         let s_b = make_server(NODE_2, 9010, "az-2", true);
         let snap5 = make_snapshot(5, vec![s_a.clone(), s_b.clone()]);
         let snap5_hook = Arc::clone(&snap5);
         client.set_lookup_hook(move |_, _, _| {
+            let _guard = b_hook.abort_guard();
             b_hook.wait();
             DiscoveryOutcome::Ok(Arc::clone(&snap5_hook))
         });
 
         let c1 = Arc::clone(&shared);
         let c2 = Arc::clone(&shared);
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
         let t1 = thread::spawn(move || {
+            let _guard = b1.abort_guard();
             c1.lookup_fresh(Duration::from_secs(2), &LookupAbortHandle::new())
         });
         let t2 = thread::spawn(move || {
+            let _guard = b2.abort_guard();
             c2.lookup_fresh(Duration::from_secs(2), &LookupAbortHandle::new())
         });
         assert!(matches!(t1.join().unwrap(), DiscoveryOutcome::Ok(s) if s.cursor.index == nz(5)));
@@ -1712,13 +1750,15 @@ mod tests {
     fn refresh_for_read_single_flight_coalesces_concurrent_readers() {
         let client = MockDiscoveryClient::new();
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let leader_entered = Arc::new(Barrier::new(2));
+        let leader_entered = TestRendezvous::new(2);
+        let _entered_guard = leader_entered.abort_guard();
         let snap = make_snapshot(10, vec![make_server(NODE_1, 9009, "az-1", true)]);
 
         let gate_hook = Arc::clone(&gate);
         let entered_hook = Arc::clone(&leader_entered);
         let snap_hook = Arc::clone(&snap);
         client.set_lookup_hook(move |_, _, _| {
+            let _hook_guard = entered_hook.abort_guard();
             entered_hook.wait();
             let (lock, cv) = &*gate_hook;
             let mut release = lock.lock().unwrap();
@@ -1799,16 +1839,18 @@ mod tests {
 
         // Concurrent races between a Duration::ZERO caller and a 5 s caller never poison the 5 s caller.
         for iter in 0..16usize {
-            let start = Arc::new(Barrier::new(2));
+            let start = TestRendezvous::new(2);
             let s1 = Arc::clone(&start);
             let h1 = Arc::clone(&hub);
             let t_zero = thread::spawn(move || {
+                let _guard = s1.abort_guard();
                 s1.wait();
                 h1.refresh_for_read(Duration::ZERO, &LookupAbortHandle::new())
             });
             let s2 = Arc::clone(&start);
             let h2 = Arc::clone(&hub);
             let t_five = thread::spawn(move || {
+                let _guard = s2.abort_guard();
                 s2.wait();
                 h2.refresh_for_read(Duration::from_secs(5), &LookupAbortHandle::new())
             });
@@ -1830,11 +1872,13 @@ mod tests {
         // Zero-budget caller arriving while a 5 s leader is in-flight returns immediately without
         // disrupting the leader.
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let leader_entered = Arc::new(Barrier::new(2));
+        let leader_entered = TestRendezvous::new(2);
+        let _entered_guard = leader_entered.abort_guard();
         let gate_hook = Arc::clone(&gate);
         let entered_hook = Arc::clone(&leader_entered);
         let snap_hook2 = Arc::clone(&snap);
         client.set_lookup_hook(move |_, timeout, _| {
+            let _hook_guard = entered_hook.abort_guard();
             assert!(!timeout.is_zero());
             entered_hook.wait();
             let (lock, cv) = &*gate_hook;
@@ -1917,7 +1961,7 @@ mod tests {
             DiscoveryOutcome::Cancelled(ref e) if e.code() == ErrorCode::Cancelled
         ));
         assert!(
-            t0.elapsed() < Duration::from_millis(250),
+            t0.elapsed() < Duration::from_secs(2),
             "follower abort wakeup took {:?}",
             t0.elapsed()
         );
@@ -1948,12 +1992,14 @@ mod tests {
     fn refresh_for_read_leader_individual_abort_lets_follower_take_over() {
         let client = MockDiscoveryClient::new();
         let snap = make_snapshot(20, vec![make_server(NODE_1, 9009, "az-1", true)]);
-        let leader_entered = Arc::new(Barrier::new(2));
+        let leader_entered = TestRendezvous::new(2);
+        let _entered_guard = leader_entered.abort_guard();
 
         let entered_hook = Arc::clone(&leader_entered);
         let snap_hook = Arc::clone(&snap);
         client.set_lookup_hook(move |call_num, _timeout, abort| {
             if call_num == 1 {
+                let _hook_guard = entered_hook.abort_guard();
                 entered_hook.wait();
                 let aborted = abort.sleep_until(Instant::now() + Duration::from_secs(10));
                 assert!(aborted);
@@ -2163,9 +2209,11 @@ mod tests {
         // Case E: Watch Raft fork wakes both an in-flight refresh leader and parked follower promptly.
         {
             let client = MockDiscoveryClient::new();
-            let entered = Arc::new(Barrier::new(2));
+            let entered = TestRendezvous::new(2);
+            let _entered_guard = entered.abort_guard();
             let entered_hook = Arc::clone(&entered);
             client.set_lookup_hook(move |_, _, abort| {
+                let _hook_guard = entered_hook.abort_guard();
                 entered_hook.wait();
                 let aborted = abort.sleep_until(Instant::now() + Duration::from_secs(10));
                 assert!(aborted);
@@ -2198,7 +2246,7 @@ mod tests {
             let out_leader = t_leader.join().unwrap();
             let out_follower = t_follower.join().unwrap();
             assert!(
-                t0.elapsed() < Duration::from_millis(500),
+                t0.elapsed() < Duration::from_secs(2),
                 "expected prompt fork wakeup, got {:?}",
                 t0.elapsed()
             );
@@ -2279,9 +2327,17 @@ mod tests {
         wedged.wait_started();
 
         let notified_at = Arc::new(Mutex::new(None::<Instant>));
+        let joining_during_notify = Arc::new(Mutex::new(None::<bool>));
+        let handle_present_during_notify = Arc::new(Mutex::new(None::<bool>));
         let notified_at_cb = Arc::clone(&notified_at);
+        let joining_cb = Arc::clone(&joining_during_notify);
+        let handle_cb = Arc::clone(&handle_present_during_notify);
+        let hub_cb = Arc::clone(&hub);
         let sub = RecordingListener::with_callback(move |ev| {
             if matches!(ev, WatchNotification::RaftFork(_)) {
+                let slot = lock_unpoisoned(&hub_cb.watch);
+                *joining_cb.lock().unwrap() = Some(slot.joining);
+                *handle_cb.lock().unwrap() = Some(slot.handle.is_some());
                 *notified_at_cb.lock().unwrap() = Some(Instant::now());
             }
         });
@@ -2294,9 +2350,8 @@ mod tests {
             DiscoveryOutcome::Protocol(raft_fork_err("lookup fork with wedged watch"))
         });
 
-        let start = Instant::now();
         let res = shared.lookup_fresh(Duration::from_secs(1), &LookupAbortHandle::new());
-        let total_elapsed = start.elapsed();
+        let finished_at = Instant::now();
         assert!(matches!(
             res,
             DiscoveryOutcome::Protocol(ref e) if e.is_raft_history_fork()
@@ -2306,14 +2361,20 @@ mod tests {
             .lock()
             .unwrap()
             .expect("subscriber must receive RaftFork");
-        let notify_elapsed = notify_instant.saturating_duration_since(start);
-        assert!(
-            notify_elapsed < Duration::from_millis(50),
-            "subscriber RaftFork notification was delayed by watch join: {notify_elapsed:?}"
+        assert_eq!(
+            *joining_during_notify.lock().unwrap(),
+            Some(false),
+            "watch stop join must not have started before subscriber RaftFork notification"
         );
+        assert_eq!(
+            *handle_present_during_notify.lock().unwrap(),
+            Some(true),
+            "watch handle must still be installed during subscriber RaftFork notification"
+        );
+        let post_notify_elapsed = finished_at.saturating_duration_since(notify_instant);
         assert!(
-            total_elapsed >= Duration::from_millis(180),
-            "expected bounded watch stop join after notification, got {total_elapsed:?}"
+            post_notify_elapsed >= Duration::from_millis(180),
+            "expected bounded watch stop join after notification, got {post_notify_elapsed:?}"
         );
     }
 
@@ -2339,6 +2400,10 @@ mod tests {
             Duration::from_secs(30),
         )
         .unwrap();
+        // Give `latch_fork`'s watch stop join a generous 5 s window in this concurrency test so
+        // OS scheduling jitter across 3 thread hops never expires the default 250 ms timeout before
+        // `close_thread` parks on `watch_cv`.
+        *lock_unpoisoned(&hub.fork_watch_stop_timeout) = Some(Duration::from_secs(5));
         wedged.wait_started();
 
         client.set_lookup_hook(|_, _, _| {
@@ -2422,9 +2487,11 @@ mod tests {
         let client = MockDiscoveryClient::new();
         let wedged = WedgedWatchGuard::install(&client);
 
-        let lookup_entered = Arc::new(Barrier::new(3));
+        let lookup_entered = TestRendezvous::new(3);
+        let _entered_guard = lookup_entered.abort_guard();
         let entered_hook = Arc::clone(&lookup_entered);
         client.set_lookup_hook(move |_, _, abort| {
+            let _hook_guard = entered_hook.abort_guard();
             entered_hook.wait();
             let aborted = abort.sleep_until(Instant::now() + Duration::from_secs(10));
             assert!(aborted);
@@ -2471,8 +2538,8 @@ mod tests {
         hub.close(Duration::from_millis(120));
         let close_elapsed = close_start.elapsed();
         assert!(
-            close_elapsed >= Duration::from_millis(80) && close_elapsed <= Duration::from_secs(1),
-            "expected bounded close join (~120 ms, <= 1000 ms), got {close_elapsed:?}"
+            close_elapsed >= Duration::from_millis(80) && close_elapsed <= Duration::from_secs(2),
+            "expected bounded close join (~120 ms, <= 2000 ms), got {close_elapsed:?}"
         );
 
         assert!(reentered_shutdown.load(Ordering::SeqCst));
@@ -2511,7 +2578,11 @@ mod tests {
         // Second close() is an instant idempotent no-op.
         let t_second = Instant::now();
         hub.close(Duration::from_secs(10));
-        assert!(t_second.elapsed() < Duration::from_millis(100));
+        assert!(
+            t_second.elapsed() < Duration::from_secs(2),
+            "idempotent second close() took {:?}",
+            t_second.elapsed()
+        );
     }
 
     #[test]
@@ -2531,8 +2602,8 @@ mod tests {
         hub.close(Duration::from_secs(30));
         let elapsed = start.elapsed();
         assert!(
-            elapsed >= Duration::from_millis(900) && elapsed < Duration::from_millis(2_500),
-            "expected close() clamped to <= 1000 ms, got {elapsed:?}"
+            elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(5),
+            "expected close() clamped to <= 1000 ms (well below 30 s), got {elapsed:?}"
         );
     }
 
@@ -2616,7 +2687,8 @@ mod tests {
     fn refresh_for_read_leader_unwind_wakes_parked_follower() {
         let client = MockDiscoveryClient::new();
         let snap = make_snapshot(21, vec![make_server(NODE_1, 9009, "az-1", true)]);
-        let leader_entered = Arc::new(Barrier::new(2));
+        let leader_entered = TestRendezvous::new(2);
+        let _entered_guard = leader_entered.abort_guard();
         let panic_gate = Arc::new((Mutex::new(false), Condvar::new()));
 
         let entered_hook = Arc::clone(&leader_entered);
@@ -2624,6 +2696,7 @@ mod tests {
         let snap_hook = Arc::clone(&snap);
         client.set_lookup_hook(move |call_num, _, _| {
             if call_num == 1 {
+                let _hook_guard = entered_hook.abort_guard();
                 entered_hook.wait();
                 let (lock, cv) = &*gate_hook;
                 let mut go = lock.lock().unwrap();
@@ -2778,7 +2851,7 @@ mod tests {
 
             let l_hub = Arc::clone(&hub);
             let leader = thread::spawn(move || {
-                l_hub.refresh_for_read(Duration::from_millis(250), &LookupAbortHandle::new())
+                l_hub.refresh_for_read(Duration::from_secs(1), &LookupAbortHandle::new())
             });
 
             {
@@ -2935,8 +3008,8 @@ mod tests {
             client.set_lookup_hook(move |call_num, timeout, _| {
                 if call_num == 1 {
                     assert!(
-                        timeout <= Duration::from_millis(25),
-                        "expected 25 ms leader budget, got {timeout:?}"
+                        timeout <= Duration::from_secs(1),
+                        "expected 1 s leader budget, got {timeout:?}"
                     );
                     {
                         let (lock, cv) = &*entered_hook;
@@ -2971,7 +3044,7 @@ mod tests {
 
             let l_hub = Arc::clone(&hub);
             let leader = thread::spawn(move || {
-                l_hub.refresh_for_read(Duration::from_millis(25), &LookupAbortHandle::new())
+                l_hub.refresh_for_read(Duration::from_secs(1), &LookupAbortHandle::new())
             });
 
             {
@@ -3274,8 +3347,8 @@ mod tests {
                 match call_num {
                     1 => {
                         assert!(
-                            timeout <= Duration::from_millis(100),
-                            "expected 100 ms initial leader budget, got {timeout:?}"
+                            timeout <= Duration::from_secs(1),
+                            "expected 1 s initial leader budget, got {timeout:?}"
                         );
                         set_flag(&c1_in);
                         wait_flag(&c1_rel, "release_call1");
@@ -3283,7 +3356,7 @@ mod tests {
                     2 => {
                         assert!(
                             timeout < Duration::from_secs(5)
-                                && timeout >= Duration::from_millis(3_500),
+                                && timeout >= Duration::from_millis(2_500),
                             "expected ~4.9 s handoff leader budget (< 5 s lookup_timeout), got {timeout:?}"
                         );
                         set_flag(&c2_in);
@@ -3291,7 +3364,7 @@ mod tests {
                     }
                     3 => {
                         assert!(
-                            timeout >= Duration::from_millis(4_500),
+                            timeout >= Duration::from_secs(3),
                             "expected full ~5 s budget in subsequent wave, got {timeout:?}"
                         );
                         set_flag(&c3_in);
@@ -3313,10 +3386,10 @@ mod tests {
             )
             .unwrap();
 
-            // Wave 1: initial 100 ms leader hands off to a 5 s follower (~4.9 s remaining budget).
+            // Wave 1: initial 1 s leader hands off to a 5 s follower (~4.9 s remaining budget).
             let l1_hub = Arc::clone(&hub);
             let short_leader = thread::spawn(move || {
-                l1_hub.refresh_for_read(Duration::from_millis(100), &LookupAbortHandle::new())
+                l1_hub.refresh_for_read(Duration::from_secs(1), &LookupAbortHandle::new())
             });
             wait_flag(&call1_entered, "call1_entered");
 

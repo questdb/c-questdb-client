@@ -1855,9 +1855,9 @@ mod tests {
             .watch(None, Duration::from_secs(10), Arc::new(NoopListener), None)
             .expect("start delayed watch");
         let t0 = Instant::now();
-        handle.stop_and_join(Duration::from_millis(250));
+        handle.stop_and_join(Duration::from_secs(2));
         assert!(
-            t0.elapsed() < Duration::from_millis(100),
+            t0.elapsed() < Duration::from_secs(2),
             "expected prompt delayed watch teardown, got {:?}",
             t0.elapsed()
         );

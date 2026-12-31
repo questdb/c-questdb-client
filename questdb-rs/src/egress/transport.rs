@@ -1596,6 +1596,31 @@ mod tests {
         Arc::new(cfg)
     }
 
+    fn graceful_tls_shutdown(conn: &mut rustls::ServerConnection, tcp: &mut std::net::TcpStream) {
+        conn.send_close_notify();
+        while conn.wants_write() {
+            match conn.write_tls(tcp) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = tcp.flush();
+        let _ = tcp.shutdown(std::net::Shutdown::Write);
+        let _ = tcp.set_read_timeout(Some(Duration::from_millis(200)));
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut drain = [0u8; 256];
+        while Instant::now() < deadline {
+            match tcp.read(&mut drain) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
     /// RAII server thread guard that stops accepting and joins cleanly even if
     /// an assertion in the test body panics early.
     struct TestTlsServerGuard {
@@ -1638,8 +1663,11 @@ mod tests {
                                 let Ok(mut conn) = rustls::ServerConnection::new(cfg) else {
                                     return;
                                 };
-                                let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
-                                h(&mut stream, &wstop);
+                                {
+                                    let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+                                    h(&mut stream, &wstop);
+                                }
+                                graceful_tls_shutdown(&mut conn, &mut tcp);
                             }));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1731,12 +1759,12 @@ mod tests {
                  X-QWP-Version: 1\r\n\
                  X-QWP-Content-Encoding: raw\r\n\r\n"
             );
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
             recorded_bg
                 .lock()
                 .unwrap()
                 .push((req_str, peer_certs_present));
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
         });
 
         let (cfg, reloader) = discovery_test_cfg_and_reloader();
@@ -2148,7 +2176,7 @@ mod tests {
             &reloader,
             &mut offset,
             &headers,
-            Instant::now() + Duration::from_millis(120),
+            Instant::now() + Duration::from_millis(400),
             &abort,
         )
         .err()

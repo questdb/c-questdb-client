@@ -4479,47 +4479,133 @@ mod tests {
         );
     }
 
+    /// Panic-safe 2-thread cyclic rendezvous. If either thread panics or exits
+    /// early, its [`RendezvousGuard`] marks the rendezvous aborted and wakes
+    /// the peer instead of deadlocking forever like `std::sync::Barrier`.
+    struct SafeRendezvous {
+        state: std::sync::Mutex<(usize, usize, bool)>,
+        cv: std::sync::Condvar,
+    }
+
+    struct RendezvousGuard<'a> {
+        rv: &'a SafeRendezvous,
+        armed: bool,
+    }
+
+    impl RendezvousGuard<'_> {
+        fn disarm(mut self) {
+            self.armed = false;
+        }
+    }
+
+    impl Drop for RendezvousGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.rv.abort();
+            }
+        }
+    }
+
+    impl SafeRendezvous {
+        fn new() -> Self {
+            Self {
+                state: std::sync::Mutex::new((0, 0, false)),
+                cv: std::sync::Condvar::new(),
+            }
+        }
+
+        fn guard(&self) -> RendezvousGuard<'_> {
+            RendezvousGuard {
+                rv: self,
+                armed: true,
+            }
+        }
+
+        fn abort(&self) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.2 = true;
+            self.cv.notify_all();
+        }
+
+        fn wait(&self) -> bool {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.2 {
+                return false;
+            }
+            let epoch = st.1;
+            st.0 += 1;
+            if st.0 == 2 {
+                st.0 = 0;
+                st.1 = epoch.wrapping_add(1);
+                self.cv.notify_all();
+                return true;
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout_while(st, std::time::Duration::from_secs(10), |s| {
+                    !s.2 && s.1 == epoch
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            guard.1 != epoch
+        }
+    }
+
     #[test]
     fn cursor_state_concurrent_close_vs_release_never_reopens_leaked_reader() {
-        use std::sync::Barrier;
-
         const ITERS: usize = 2_000;
         let state = Arc::new(AtomicU8::new(READER_CURSOR_ACTIVE));
-        let start_barrier = Arc::new(Barrier::new(2));
-        let end_barrier = Arc::new(Barrier::new(2));
+        let start_rv = Arc::new(SafeRendezvous::new());
+        let end_rv = Arc::new(SafeRendezvous::new());
 
         let state_b = Arc::clone(&state);
-        let start_b = Arc::clone(&start_barrier);
-        let end_b = Arc::clone(&end_barrier);
+        let start_b = Arc::clone(&start_rv);
+        let end_b = Arc::clone(&end_rv);
         let releaser = std::thread::spawn(move || {
+            let start_guard = start_b.guard();
+            let end_guard = end_b.guard();
             for _ in 0..ITERS {
-                start_b.wait();
+                if !start_b.wait() {
+                    return;
+                }
                 release_cursor_state(&state_b);
-                end_b.wait();
+                if !end_b.wait() {
+                    return;
+                }
             }
+            start_guard.disarm();
+            end_guard.disarm();
         });
 
         let mut close_normal_count = 0usize;
         let mut leak_once_count = 0usize;
-        for _ in 0..ITERS {
-            state.store(READER_CURSOR_ACTIVE, Ordering::Release);
-            start_barrier.wait();
-            let outcome = transition_close_state(&state);
-            end_barrier.wait();
+        {
+            let start_guard = start_rv.guard();
+            let end_guard = end_rv.guard();
+            for _ in 0..ITERS {
+                state.store(READER_CURSOR_ACTIVE, Ordering::Release);
+                assert!(
+                    start_rv.wait(),
+                    "peer exited or timed out at start rendezvous"
+                );
+                let outcome = transition_close_state(&state);
+                assert!(end_rv.wait(), "peer exited or timed out at end rendezvous");
 
-            match outcome {
-                CloseTransition::CloseNormal => close_normal_count += 1,
-                CloseTransition::LeakOnce => leak_once_count += 1,
-                CloseTransition::AlreadyClosed => {
-                    panic!("first close on active cursor must not observe AlreadyClosed");
+                match outcome {
+                    CloseTransition::CloseNormal => close_normal_count += 1,
+                    CloseTransition::LeakOnce => leak_once_count += 1,
+                    CloseTransition::AlreadyClosed => {
+                        panic!("first close on active cursor must not observe AlreadyClosed");
+                    }
                 }
+                assert_eq!(state.load(Ordering::Acquire), READER_LEAKED_CLOSED);
+                assert!(!try_acquire_cursor_state(&state));
+                assert_eq!(
+                    transition_close_state(&state),
+                    CloseTransition::AlreadyClosed
+                );
             }
-            assert_eq!(state.load(Ordering::Acquire), READER_LEAKED_CLOSED);
-            assert!(!try_acquire_cursor_state(&state));
-            assert_eq!(
-                transition_close_state(&state),
-                CloseTransition::AlreadyClosed
-            );
+            start_guard.disarm();
+            end_guard.disarm();
         }
 
         assert!(releaser.join().is_ok());
@@ -4528,50 +4614,65 @@ mod tests {
 
     #[test]
     fn cursor_state_concurrent_double_close_leaks_at_most_once() {
-        use std::sync::Barrier;
-
         const ITERS: usize = 2_000;
         let state = Arc::new(AtomicU8::new(READER_CURSOR_ACTIVE));
         let other_outcome = Arc::new(AtomicU8::new(0));
-        let start_barrier = Arc::new(Barrier::new(2));
-        let end_barrier = Arc::new(Barrier::new(2));
+        let start_rv = Arc::new(SafeRendezvous::new());
+        let end_rv = Arc::new(SafeRendezvous::new());
 
         let state_b = Arc::clone(&state);
         let outcome_b = Arc::clone(&other_outcome);
-        let start_b = Arc::clone(&start_barrier);
-        let end_b = Arc::clone(&end_barrier);
+        let start_b = Arc::clone(&start_rv);
+        let end_b = Arc::clone(&end_rv);
         let closer_b = std::thread::spawn(move || {
+            let start_guard = start_b.guard();
+            let end_guard = end_b.guard();
             for _ in 0..ITERS {
-                start_b.wait();
+                if !start_b.wait() {
+                    return;
+                }
                 let encoded = match transition_close_state(&state_b) {
                     CloseTransition::CloseNormal => 0,
                     CloseTransition::LeakOnce => 1,
                     CloseTransition::AlreadyClosed => 2,
                 };
                 outcome_b.store(encoded, Ordering::Release);
-                end_b.wait();
+                if !end_b.wait() {
+                    return;
+                }
             }
+            start_guard.disarm();
+            end_guard.disarm();
         });
 
-        for _ in 0..ITERS {
-            state.store(READER_CURSOR_ACTIVE, Ordering::Release);
-            start_barrier.wait();
-            let a = transition_close_state(&state);
-            end_barrier.wait();
-            let b = match other_outcome.load(Ordering::Acquire) {
-                0 => CloseTransition::CloseNormal,
-                1 => CloseTransition::LeakOnce,
-                _ => CloseTransition::AlreadyClosed,
-            };
-            assert!(
-                matches!(
-                    (a, b),
-                    (CloseTransition::LeakOnce, CloseTransition::AlreadyClosed)
-                        | (CloseTransition::AlreadyClosed, CloseTransition::LeakOnce)
-                ),
-                "exactly one concurrent close must leak once; got ({a:?}, {b:?})"
-            );
-            assert_eq!(state.load(Ordering::Acquire), READER_LEAKED_CLOSED);
+        {
+            let start_guard = start_rv.guard();
+            let end_guard = end_rv.guard();
+            for _ in 0..ITERS {
+                state.store(READER_CURSOR_ACTIVE, Ordering::Release);
+                assert!(
+                    start_rv.wait(),
+                    "peer exited or timed out at start rendezvous"
+                );
+                let a = transition_close_state(&state);
+                assert!(end_rv.wait(), "peer exited or timed out at end rendezvous");
+                let b = match other_outcome.load(Ordering::Acquire) {
+                    0 => CloseTransition::CloseNormal,
+                    1 => CloseTransition::LeakOnce,
+                    _ => CloseTransition::AlreadyClosed,
+                };
+                assert!(
+                    matches!(
+                        (a, b),
+                        (CloseTransition::LeakOnce, CloseTransition::AlreadyClosed)
+                            | (CloseTransition::AlreadyClosed, CloseTransition::LeakOnce)
+                    ),
+                    "exactly one concurrent close must leak once; got ({a:?}, {b:?})"
+                );
+                assert_eq!(state.load(Ordering::Acquire), READER_LEAKED_CLOSED);
+            }
+            start_guard.disarm();
+            end_guard.disarm();
         }
 
         assert!(closer_b.join().is_ok());

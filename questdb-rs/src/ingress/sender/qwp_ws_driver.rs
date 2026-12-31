@@ -5627,7 +5627,7 @@ mod tests {
     #[test]
     fn reconnect_positive_expired_deadline_stops_before_dialing() {
         let policy = ReconnectPolicy::bounded(
-            Duration::from_millis(15),
+            Duration::from_secs(5),
             Duration::from_millis(5),
             Duration::from_millis(50),
         );
@@ -5637,16 +5637,20 @@ mod tests {
             ReconnectReason::Disconnect,
             fake_transport_error("initial disconnect"),
         );
-        let deadline = state
-            .deadline()
-            .expect("positive max_duration sets deadline");
+        assert!(
+            state.deadline().is_some(),
+            "positive max_duration sets deadline"
+        );
         assert!(matches!(
             state.remaining_budget(),
-            Ok(Some(rem)) if !rem.is_zero() && rem <= Duration::from_millis(15)
+            Ok(Some(rem)) if !rem.is_zero() && rem <= Duration::from_secs(5)
         ));
 
-        std::thread::sleep(
-            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
+        // Expire the positive deadline directly without relying on wall-clock sleeps.
+        state.deadline = Some(
+            Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .unwrap_or_else(Instant::now),
         );
         assert_eq!(state.remaining_budget(), Err(()));
 

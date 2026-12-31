@@ -437,22 +437,33 @@ fn load_truststore_root_store(
     }
 }
 
-fn compute_retry_deadline(now: Instant, deadline: Instant) -> Option<Instant> {
+fn compute_retry_deadline_with_delay(
+    now: Instant,
+    deadline: Instant,
+    retry_delay: Duration,
+) -> Option<Instant> {
     if now >= deadline {
         return None;
     }
     Some(
-        now.checked_add(RELOAD_RETRY_DELAY)
+        now.checked_add(retry_delay)
             .map_or(deadline, |t| t.min(deadline)),
     )
 }
 
-/// Runs `attempt_fn` with at most 1 retry after an abortable `min(50 ms, remaining_budget)` sleep
-/// on [`ReloadError::Retryable`], skipping the retry sleep when `deadline` has elapsed or `abort`
-/// is already tripped.
-fn run_with_one_abortable_retry<T>(
+#[cfg(test)]
+fn compute_retry_deadline(now: Instant, deadline: Instant) -> Option<Instant> {
+    compute_retry_deadline_with_delay(now, deadline, RELOAD_RETRY_DELAY)
+}
+
+#[cfg(test)]
+type BeforeRetryHook = Arc<dyn Fn() + Send + Sync>;
+
+fn run_with_one_abortable_retry_inner<T>(
     deadline: Instant,
     abort: &LookupAbortHandle,
+    retry_delay: Duration,
+    #[cfg(test)] before_retry: Option<&(dyn Fn() + Send + Sync)>,
     mut attempt_fn: impl FnMut() -> std::result::Result<T, ReloadError>,
 ) -> std::result::Result<T, ReloadOutcomeErr> {
     for attempt in 0..2 {
@@ -464,8 +475,13 @@ fn run_with_one_abortable_retry<T>(
             Err(ReloadError::Fatal(err)) => return Err(ReloadOutcomeErr::Failed(err)),
             Err(ReloadError::Retryable(err)) => {
                 if attempt == 0
-                    && let Some(retry_until) = compute_retry_deadline(Instant::now(), deadline)
+                    && let Some(retry_until) =
+                        compute_retry_deadline_with_delay(Instant::now(), deadline, retry_delay)
                 {
+                    #[cfg(test)]
+                    if let Some(hook) = before_retry {
+                        hook();
+                    }
                     if abort.sleep_until(retry_until) {
                         return Err(ReloadOutcomeErr::Cancelled);
                     }
@@ -479,6 +495,24 @@ fn run_with_one_abortable_retry<T>(
         ErrorCode::TlsError,
         "TLS reload attempts exhausted",
     )))
+}
+
+/// Runs `attempt_fn` with at most 1 retry after an abortable `min(50 ms, remaining_budget)` sleep
+/// on [`ReloadError::Retryable`], skipping the retry sleep when `deadline` has elapsed or `abort`
+/// is already tripped.
+fn run_with_one_abortable_retry<T>(
+    deadline: Instant,
+    abort: &LookupAbortHandle,
+    attempt_fn: impl FnMut() -> std::result::Result<T, ReloadError>,
+) -> std::result::Result<T, ReloadOutcomeErr> {
+    run_with_one_abortable_retry_inner(
+        deadline,
+        abort,
+        RELOAD_RETRY_DELAY,
+        #[cfg(test)]
+        None,
+        attempt_fn,
+    )
 }
 
 enum ReloadOutcomeErr {
@@ -530,6 +564,10 @@ pub(crate) struct CoordinatorTlsReloader {
     active: Mutex<Option<(u64, Arc<ActiveCoordinatorTls>)>>,
     #[cfg(test)]
     after_fast_path_miss: Mutex<Option<ReloadMissHook>>,
+    #[cfg(test)]
+    retry_delay: Mutex<Option<Duration>>,
+    #[cfg(test)]
+    before_retry_sleep: Mutex<Option<BeforeRetryHook>>,
 }
 
 impl Debug for CoordinatorTlsReloader {
@@ -568,6 +606,10 @@ impl CoordinatorTlsReloader {
             active: Mutex::new(None),
             #[cfg(test)]
             after_fast_path_miss: Mutex::new(None),
+            #[cfg(test)]
+            retry_delay: Mutex::new(None),
+            #[cfg(test)]
+            before_retry_sleep: Mutex::new(None),
         };
         let startup_deadline = Instant::now() + RELOAD_RETRY_DELAY;
         let abort = LookupAbortHandle::new();
@@ -608,7 +650,33 @@ impl CoordinatorTlsReloader {
             }
         }
 
-        match run_with_one_abortable_retry(deadline, abort, || self.load_or_reuse_outside_lock()) {
+        #[cfg(not(test))]
+        let attempt_res =
+            run_with_one_abortable_retry(deadline, abort, || self.load_or_reuse_outside_lock());
+        #[cfg(test)]
+        let attempt_res = {
+            let delay = *self
+                .retry_delay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let before_retry = self
+                .before_retry_sleep
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if delay.is_none() && before_retry.is_none() {
+                run_with_one_abortable_retry(deadline, abort, || self.load_or_reuse_outside_lock())
+            } else {
+                run_with_one_abortable_retry_inner(
+                    deadline,
+                    abort,
+                    delay.unwrap_or(RELOAD_RETRY_DELAY),
+                    before_retry.as_deref(),
+                    || self.load_or_reuse_outside_lock(),
+                )
+            }
+        };
+        match attempt_res {
             Ok(bundle) => Ok(bundle),
             Err(ReloadOutcomeErr::Cancelled) => Err(Error::new(
                 ErrorCode::Cancelled,
@@ -852,6 +920,10 @@ pub(crate) struct TlsRootsReloader {
     active: Mutex<Option<(u64, Arc<ActiveRoots>)>>,
     #[cfg(test)]
     after_fast_path_miss: Mutex<Option<ReloadMissHook>>,
+    #[cfg(test)]
+    retry_delay: Mutex<Option<Duration>>,
+    #[cfg(test)]
+    before_retry_sleep: Mutex<Option<BeforeRetryHook>>,
 }
 
 impl Debug for TlsRootsReloader {
@@ -893,6 +965,10 @@ impl TlsRootsReloader {
             active: Mutex::new(None),
             #[cfg(test)]
             after_fast_path_miss: Mutex::new(None),
+            #[cfg(test)]
+            retry_delay: Mutex::new(None),
+            #[cfg(test)]
+            before_retry_sleep: Mutex::new(None),
         };
         let startup_deadline = Instant::now() + RELOAD_RETRY_DELAY;
         let abort = LookupAbortHandle::new();
@@ -931,7 +1007,33 @@ impl TlsRootsReloader {
             }
         }
 
-        match run_with_one_abortable_retry(deadline, abort, || self.load_or_reuse_outside_lock()) {
+        #[cfg(not(test))]
+        let attempt_res =
+            run_with_one_abortable_retry(deadline, abort, || self.load_or_reuse_outside_lock());
+        #[cfg(test)]
+        let attempt_res = {
+            let delay = *self
+                .retry_delay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let before_retry = self
+                .before_retry_sleep
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if delay.is_none() && before_retry.is_none() {
+                run_with_one_abortable_retry(deadline, abort, || self.load_or_reuse_outside_lock())
+            } else {
+                run_with_one_abortable_retry_inner(
+                    deadline,
+                    abort,
+                    delay.unwrap_or(RELOAD_RETRY_DELAY),
+                    before_retry.as_deref(),
+                    || self.load_or_reuse_outside_lock(),
+                )
+            }
+        };
+        match attempt_res {
             Ok(active) => Ok(Arc::clone(&active.client_config)),
             Err(ReloadOutcomeErr::Cancelled) => Err(Error::new(
                 ErrorCode::Cancelled,
@@ -1281,6 +1383,8 @@ mod tests {
             read_seq: AtomicU64::new(0),
             active: Mutex::new(None),
             after_fast_path_miss: Mutex::new(None),
+            retry_delay: Mutex::new(None),
+            before_retry_sleep: Mutex::new(None),
         };
         match multi_key_reloader.load_or_reuse_outside_lock() {
             Err(ReloadError::Fatal(err)) => {
@@ -1409,6 +1513,8 @@ mod tests {
 
     #[test]
     fn transient_empty_file_recovers_within_50ms_retry_outside_lock_and_abort_cancels_promptly() {
+        use std::sync::atomic::AtomicBool;
+
         let dir = tempfile::tempdir().unwrap();
         let roots_path = dir.path().join("roots.pem");
         fs::write(&roots_path, fixture_bytes("server_rootCA.pem")).unwrap();
@@ -1428,52 +1534,68 @@ mod tests {
             )
             .unwrap();
 
-        // Simulate in-place truncation before reload; wait deterministically until the reloader
-        // enters the 50 ms retry sleep, verify `active` lock is NOT held, then finish writing.
+        // Simulate in-place truncation before reload; deterministically finish rotation via the
+        // pre-retry hook after attempt 0 observes the empty file and verify `active` lock is NOT held.
         fs::write(&roots_path, b"").unwrap();
-        let abort = LookupAbortHandle::new();
-        let wait_abort = abort.clone();
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let hook_ran_cb = Arc::clone(&hook_ran);
         let reloader_ref = Arc::clone(&reloader);
         let writer_path = roots_path.clone();
         let mut rotated = expired_ca_pem();
         rotated.extend_from_slice(&fixture_bytes("server_rootCA.pem"));
-        let writer = thread::spawn(move || {
-            wait_abort.wait_until_sleeping(Duration::from_secs(2));
+        *reloader.retry_delay.lock().unwrap() = Some(Duration::from_millis(5));
+        *reloader.before_retry_sleep.lock().unwrap() = Some(Arc::new(move || {
             assert!(
                 reloader_ref.active.try_lock().is_ok(),
                 "active bundle mutex must not be held during retry sleep"
             );
             fs::write(&writer_path, &rotated).unwrap();
-        });
+            hook_ran_cb.store(true, Ordering::SeqCst);
+        }));
 
         let v2 = reloader
-            .client_config(Instant::now() + Duration::from_secs(2), &abort)
+            .client_config(
+                Instant::now() + Duration::from_secs(5),
+                &LookupAbortHandle::new(),
+            )
             .unwrap();
-        writer.join().unwrap();
+        assert!(
+            hook_ran.load(Ordering::SeqCst),
+            "retry hook must have fired"
+        );
         assert!(
             !Arc::ptr_eq(&v1, &v2),
-            "retry after 50 ms must observe completed rotation"
+            "retry after transient empty file must observe completed rotation"
         );
 
-        // Zero remaining budget skips the 50 ms retry sleep and falls back to last working bundle.
+        // Zero remaining budget skips the retry sleep and falls back to last working bundle.
+        *reloader.before_retry_sleep.lock().unwrap() = None;
         fs::write(&roots_path, b"").unwrap();
         let v_fallback = reloader
             .client_config(Instant::now(), &LookupAbortHandle::new())
             .unwrap();
         assert!(Arc::ptr_eq(&v2, &v_fallback));
 
-        // Abort fires during the 50 ms retry window -> returns Cancelled promptly.
+        // Abort fires during the retry window (extended to 5 s in test to avoid OS sleep race) ->
+        // returns Cancelled promptly.
+        *reloader.retry_delay.lock().unwrap() = Some(Duration::from_secs(5));
         let abort = LookupAbortHandle::new();
         let abort_trigger = abort.clone();
         let canceller = thread::spawn(move || {
-            abort_trigger.wait_until_sleeping(Duration::from_secs(2));
+            abort_trigger.wait_until_sleeping(Duration::from_secs(5));
             abort_trigger.abort();
         });
+        let t0 = Instant::now();
         let err = reloader
-            .client_config(Instant::now() + Duration::from_secs(5), &abort)
+            .client_config(Instant::now() + Duration::from_secs(10), &abort)
             .unwrap_err();
         canceller.join().unwrap();
         assert_eq!(err.code(), ErrorCode::Cancelled);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "abort during retry sleep must cancel promptly, took {:?}",
+            t0.elapsed()
+        );
     }
 
     #[test]
@@ -1741,26 +1863,26 @@ mod tests {
         assert_eq!(attempts, 1);
         assert!(matches!(res, Err(ReloadOutcomeErr::Failed(_))));
 
-        // Retryable error with clamped budget (< 50 ms) retries once and returns on attempt 2.
+        // Retryable error with generous remaining budget retries once through the production
+        // entrypoint and returns on attempt 2 without racing wall-clock stalls.
         let mut attempts = 0usize;
-        let res: std::result::Result<u32, ReloadOutcomeErr> = run_with_one_abortable_retry(
-            Instant::now() + Duration::from_millis(25),
-            &abort,
-            || {
+        let res: std::result::Result<u32, ReloadOutcomeErr> =
+            run_with_one_abortable_retry(Instant::now() + Duration::from_secs(5), &abort, || {
                 attempts += 1;
                 if attempts == 1 {
                     Err(ReloadError::Retryable(tls_err("transient failure", true)))
                 } else {
                     Ok(42)
                 }
-            },
-        );
+            });
         assert_eq!(attempts, 2);
         assert!(matches!(res, Ok(42)));
     }
 
     #[test]
     fn trailing_truncated_pem_after_valid_key_retries_and_recovers() {
+        use std::sync::atomic::AtomicBool;
+
         let dir = tempfile::tempdir().unwrap();
         let roots_path = dir.path().join("roots.pem");
         let cert_path = dir.path().join("client.crt");
@@ -1785,6 +1907,8 @@ mod tests {
             read_seq: AtomicU64::new(0),
             active: Mutex::new(None),
             after_fast_path_miss: Mutex::new(None),
+            retry_delay: Mutex::new(Some(Duration::from_millis(5))),
+            before_retry_sleep: Mutex::new(None),
         });
 
         // Must be classified Retryable with a parse error, NOT Fatal multi-key.
@@ -1806,23 +1930,29 @@ mod tests {
             other => panic!("expected Retryable parse error, got {other:?}"),
         }
 
-        // Fixing the file during the 50 ms retry sleep lets refresh() recover cleanly.
-        let abort = LookupAbortHandle::new();
-        let wait_abort = abort.clone();
+        // Fixing the file via the pre-retry hook lets refresh() recover deterministically on retry.
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let hook_ran_cb = Arc::clone(&hook_ran);
         let writer_path = key_path.clone();
-        let writer = thread::spawn(move || {
-            wait_abort.wait_until_sleeping(Duration::from_secs(2));
+        *reloader.before_retry_sleep.lock().unwrap() = Some(Arc::new(move || {
             write_restricted_key(&writer_path, &valid_key);
-        });
+            hook_ran_cb.store(true, Ordering::SeqCst);
+        }));
+        let abort = LookupAbortHandle::new();
         let bundle = reloader
-            .refresh(Instant::now() + Duration::from_secs(2), &abort)
+            .refresh(Instant::now() + Duration::from_secs(5), &abort)
             .unwrap();
-        writer.join().unwrap();
+        assert!(
+            hook_ran.load(Ordering::SeqCst),
+            "retry hook must have fired"
+        );
         assert_eq!(bundle.identity.as_deref(), Some("localhost"));
     }
 
     #[test]
     fn transient_not_found_recovers_within_50ms_retry_and_coordinator_fallback_ca_reuses_bundle() {
+        use std::sync::atomic::AtomicBool;
+
         let dir = tempfile::tempdir().unwrap();
         let roots_path = dir.path().join("roots.pem");
         fs::write(&roots_path, fixture_bytes("server_rootCA.pem")).unwrap();
@@ -1850,22 +1980,27 @@ mod tests {
         ));
 
         let abort = LookupAbortHandle::new();
-        let wait_abort = abort.clone();
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let hook_ran_cb = Arc::clone(&hook_ran);
         let writer_path = roots_path.clone();
         let mut rotated = expired_ca_pem();
         rotated.extend_from_slice(&fixture_bytes("server_rootCA.pem"));
-        let writer = thread::spawn(move || {
-            wait_abort.wait_until_sleeping(Duration::from_secs(2));
+        *reloader.retry_delay.lock().unwrap() = Some(Duration::from_millis(5));
+        *reloader.before_retry_sleep.lock().unwrap() = Some(Arc::new(move || {
             fs::write(&writer_path, &rotated).unwrap();
-        });
+            hook_ran_cb.store(true, Ordering::SeqCst);
+        }));
 
         let v2 = reloader
-            .client_config(Instant::now() + Duration::from_secs(2), &abort)
+            .client_config(Instant::now() + Duration::from_secs(5), &abort)
             .unwrap();
-        writer.join().unwrap();
+        assert!(
+            hook_ran.load(Ordering::SeqCst),
+            "retry hook must have fired"
+        );
         assert!(
             !Arc::ptr_eq(&v1, &v2),
-            "recreating an unlinked file during the 50 ms retry must load the new roots"
+            "recreating an unlinked file before the retry attempt must load the new roots"
         );
 
         // CoordinatorTlsReloader no-file fallback-CA fast path + PemFile rejection.

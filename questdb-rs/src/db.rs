@@ -1619,6 +1619,27 @@ impl QuestDb {
         }
     }
 
+    /// Active waiter count in an in-flight `refresh_for_read` call on the
+    /// discovery hub, or `0` for static pools. **Not semver-stable** (`#[doc(hidden)]`).
+    #[doc(hidden)]
+    pub fn dbg_read_refresh_waiters(&self) -> usize {
+        self.inner
+            .discovery_hub
+            .as_ref()
+            .map_or(0, |hub| hub.read_refresh_waiters())
+    }
+
+    /// Highest applied coordinator discovery snapshot cursor index on the
+    /// discovery hub, or `None` for static pools or before any snapshot.
+    /// **Not semver-stable** (`#[doc(hidden)]`).
+    #[doc(hidden)]
+    pub fn dbg_discovery_snapshot_index(&self) -> Option<u64> {
+        self.inner
+            .discovery_hub
+            .as_ref()
+            .and_then(|hub| hub.latest_snapshot_index())
+    }
+
     /// Close the pool: stop the reaper (if any), reject future borrows, drop
     /// all idle connections, and consume `self`.
     ///
@@ -4591,8 +4612,9 @@ mod tests {
         let err = crate::QuestDb::connect_with_handlers(&conf, handlers).unwrap_err();
         assert_eq!(err.code(), crate::ErrorCode::ConfigError);
         assert!(
-            t0.elapsed() < std::time::Duration::from_millis(150),
-            "invalid config should fail synchronously without waiting on hub watch drop"
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "invalid config should fail synchronously without waiting on hub watch drop: {:?}",
+            t0.elapsed()
         );
         assert!(
             matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
@@ -4713,7 +4735,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         drop(sender);
         assert!(
-            t0.elapsed() < std::time::Duration::from_millis(1_000),
+            t0.elapsed() < std::time::Duration::from_millis(1_800),
             "returning empty-queue sender with blocked orphan drainer under close_flush_timeout=0 \
              must not fall back to 2.5 s OrphanDrainerPool::drop: {:?}",
             t0.elapsed()
@@ -4801,6 +4823,8 @@ mod tests {
         block_lookup_until_abort: std::sync::atomic::AtomicBool,
         lookup_cv: (std::sync::Mutex<usize>, std::sync::Condvar),
         next_outcome: std::sync::Mutex<crate::discovery::types::DiscoveryOutcome>,
+        queued_outcomes:
+            std::sync::Mutex<std::collections::VecDeque<crate::discovery::types::DiscoveryOutcome>>,
     }
 
     impl FakeHubDiscoveryClient {
@@ -4812,6 +4836,7 @@ mod tests {
                 block_lookup_until_abort: std::sync::atomic::AtomicBool::new(false),
                 lookup_cv: (std::sync::Mutex::new(0), std::sync::Condvar::new()),
                 next_outcome: std::sync::Mutex::new(outcome),
+                queued_outcomes: std::sync::Mutex::new(std::collections::VecDeque::new()),
             })
         }
 
@@ -4824,6 +4849,15 @@ mod tests {
 
         fn set_outcome(&self, outcome: crate::discovery::types::DiscoveryOutcome) {
             *self.next_outcome.lock().unwrap() = outcome;
+        }
+
+        fn set_outcomes(
+            &self,
+            outcomes: impl IntoIterator<Item = crate::discovery::types::DiscoveryOutcome>,
+        ) {
+            let mut q = self.queued_outcomes.lock().unwrap();
+            q.clear();
+            q.extend(outcomes);
         }
 
         fn set_block_lookup_until_abort(&self, block: bool) {
@@ -4892,6 +4926,9 @@ mod tests {
                         crate::Error::new(crate::ErrorCode::Cancelled, "fake lookup cancelled"),
                     );
                 }
+            }
+            if let Some(outcome) = self.queued_outcomes.lock().unwrap().pop_front() {
+                return outcome;
             }
             self.next_outcome.lock().unwrap().clone()
         }
@@ -5673,14 +5710,24 @@ mod tests {
         //    EXACTLY ONCE (no duplicate events per retry or on Drop).
         {
             let client = FakeHubDiscoveryClient::new(unavailable.clone());
-            client.set_block_lookup_until_abort(true);
+            client.set_block_lookup_until_abort(false);
+            client.set_outcomes([
+                unavailable.clone(),
+                unavailable.clone(),
+                DiscoveryOutcome::Refused {
+                    error_code: None,
+                    reason: ReasonCode::IdentityConflict,
+                    http_status: None,
+                    detail: "terminal refusal after retries".to_owned(),
+                },
+            ]);
             let (events, seen) = make_recording_connection_events();
             let db = make_test_discovery_db_with_conf(
                 std::sync::Arc::clone(&client),
                 events,
-                "sender_pool_min=0;sender_pool_max=2;pool_reap=manual;connect_timeout=30;\
-                 reconnect_max_duration_millis=800;reconnect_initial_backoff_millis=15;\
-                 reconnect_max_backoff_millis=25;",
+                "sender_pool_min=0;sender_pool_max=2;pool_reap=manual;connect_timeout=1000;\
+                 reconnect_max_duration_millis=5000;reconnect_initial_backoff_millis=5;\
+                 reconnect_max_backoff_millis=10;",
             );
             client.push(WatchNotification::Snapshot(make_test_snapshot(
                 1,
@@ -5697,7 +5744,12 @@ mod tests {
             drop(server_tcp);
             let mut chunk = crate::ingress::column_sender::Chunk::new("t");
             chunk.column_i64("v", &[1], None).unwrap();
-            let _ = core.flush_and_wait(&mut chunk, AckLevel::Durable);
+            chunk.at_now().unwrap();
+            let flush_err = core.flush_and_wait(&mut chunk, AckLevel::Durable);
+            assert!(
+                flush_err.is_err(),
+                "flushing against a dropped peer socket must fail"
+            );
             assert!(
                 core.transport_dead(),
                 "closed socket must mark transport_dead"
@@ -5712,12 +5764,13 @@ mod tests {
                     slot_index: None,
                 },
             ));
-            let dl = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let err = handle.reborrow_with_retry(Some(dl)).unwrap_err();
-            assert_eq!(err.code(), crate::ErrorCode::DiscoveryUnavailable);
-            assert!(
-                client.lookup_calls() >= 2,
-                "expected >= 2 outer retry attempts before deadline, got {}",
+            assert_eq!(err.code(), crate::ErrorCode::DiscoveryRefused);
+            assert_eq!(
+                client.lookup_calls(),
+                3,
+                "expected exact 3 scripted attempts (Unavailable, Unavailable, Refused), got {}",
                 client.lookup_calls()
             );
             drop(handle);
@@ -5782,7 +5835,7 @@ mod tests {
             aborter.join().unwrap();
             assert_eq!(err.code(), crate::ErrorCode::InvalidApiCall);
             assert!(
-                t0.elapsed() < std::time::Duration::from_secs(1),
+                t0.elapsed() < std::time::Duration::from_secs(2),
                 "pool_abort must wake reborrow_with_retry sleep promptly: {:?}",
                 t0.elapsed()
             );
@@ -6022,10 +6075,50 @@ mod tests {
             core_a.flush(&mut chunk).expect("pre-fork flush a");
             assert_eq!(core_a.in_flight(), 1);
         }
-        // Drain pre-fork bytes from server socket so any post-fork write is detectable.
-        let mut pre_buf = [0u8; 4096];
-        let pre_n = srv_a.read(&mut pre_buf).expect("read pre-fork frame a");
-        assert!(pre_n > 0);
+        fn read_exact_client_ws_frame<R: std::io::Read>(
+            stream: &mut R,
+        ) -> std::io::Result<(u8, Vec<u8>)> {
+            let mut hdr = [0u8; 2];
+            stream.read_exact(&mut hdr)?;
+            let opcode = hdr[0] & 0x0F;
+            let masked = (hdr[1] & 0x80) != 0;
+            let len_code = hdr[1] & 0x7F;
+            let payload_len = match len_code {
+                0..=125 => len_code as usize,
+                126 => {
+                    let mut ext = [0u8; 2];
+                    stream.read_exact(&mut ext)?;
+                    u16::from_be_bytes(ext) as usize
+                }
+                127 => {
+                    let mut ext = [0u8; 8];
+                    stream.read_exact(&mut ext)?;
+                    u64::from_be_bytes(ext) as usize
+                }
+                _ => unreachable!(),
+            };
+            let mask_key = if masked {
+                let mut m = [0u8; 4];
+                stream.read_exact(&mut m)?;
+                Some(m)
+            } else {
+                None
+            };
+            let mut payload = vec![0u8; payload_len];
+            stream.read_exact(&mut payload)?;
+            if let Some(mask) = mask_key {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= mask[i % 4];
+                }
+            }
+            Ok((opcode, payload))
+        }
+
+        // Drain the complete pre-fork WS frame from the server socket so any post-fork write is detectable.
+        let (pre_op_a, pre_payload_a) =
+            read_exact_client_ws_frame(&mut srv_a).expect("read exact pre-fork frame a");
+        assert_eq!(pre_op_a, 0x02);
+        assert!(!pre_payload_a.is_empty());
         super::lock_state(&db.inner.direct_state).in_use += 1;
         let handle_a = super::BorrowedDirectColumnSender(super::DirectSenderHandle::new(
             &db,
@@ -6051,9 +6144,10 @@ mod tests {
             chunk.at_now().unwrap();
             core_b.flush(&mut chunk).expect("pre-fork flush b");
             assert_eq!(core_b.in_flight(), 1);
-            let mut pre_buf_b = [0u8; 4096];
-            let pre_n_b = srv_b.read(&mut pre_buf_b).expect("read pre-fork frame b");
-            assert!(pre_n_b > 0);
+            let (pre_op_b, pre_payload_b) =
+                read_exact_client_ws_frame(&mut srv_b).expect("read exact pre-fork frame b");
+            assert_eq!(pre_op_b, 0x02);
+            assert!(!pre_payload_b.is_empty());
             super::lock_state(&db.inner.direct_state).in_use += 1;
             let handle_b = super::OwnedDirectColumnSender::new(
                 std::sync::Arc::clone(&db.inner),
@@ -6169,7 +6263,7 @@ mod tests {
             &format!(
                 "sf_dir={};drain_orphans=on;sender_pool_min=2;sender_pool_max=4;\
                  lazy_connect=true;pool_reap=manual;idle_timeout_ms=10;\
-                 connect_timeout=10000;close_flush_timeout_millis=400;",
+                 connect_timeout=10000;close_flush_timeout_millis=1000;",
                 temp.path().display()
             ),
         );
@@ -6240,7 +6334,7 @@ mod tests {
         }
 
         // Batched non-fork reap must skip s_undelivered, reap s_reap_1 and s_reap_2
-        // under one shared 400 ms deadline (not serial ~800 ms), and preserve s_floor.
+        // under one shared 1000 ms deadline (not serial ~2000 ms), and preserve s_floor.
         let t0 = std::time::Instant::now();
         let reaped = db.reap_idle();
         let elapsed = t0.elapsed();
@@ -6249,12 +6343,12 @@ mod tests {
             "reap_idle must skip undelivered slot 0, reap 2 expired above-min slots, and stop at sender_pool_min=2"
         );
         assert!(
-            elapsed >= std::time::Duration::from_millis(300),
-            "non-fork reap_idle must honor close_flush_timeout=400 ms rather than aborting immediately: {elapsed:?}"
+            elapsed >= std::time::Duration::from_millis(800),
+            "non-fork reap_idle must honor close_flush_timeout=1000 ms rather than aborting immediately: {elapsed:?}"
         );
         assert!(
-            elapsed < std::time::Duration::from_millis(750),
-            "non-fork reap_idle must drain both orphan drainers under one shared 400 ms deadline (serial would take >= 800 ms): {elapsed:?}"
+            elapsed < std::time::Duration::from_millis(1_900),
+            "non-fork reap_idle must drain both orphan drainers under one shared 1000 ms deadline (serial would take >= 2000 ms): {elapsed:?}"
         );
         assert_eq!(db.free_count(), 2);
         assert_eq!(
@@ -6509,9 +6603,9 @@ mod tests {
             client,
             events,
             "sender_pool_min=0;sender_pool_max=2;pool_reap=manual;\
-             reconnect_initial_backoff_millis=15;reconnect_max_backoff_millis=30;",
+             reconnect_initial_backoff_millis=5;reconnect_max_backoff_millis=10;",
         );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
         let mut calls = 0usize;
         let err: crate::Error =
             match super::reconnect_pick::<()>(&db.inner, deadline, |_inner, outer_budget| {

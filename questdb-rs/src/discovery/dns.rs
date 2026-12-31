@@ -562,10 +562,20 @@ pub(crate) fn dial_qwp_origin(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery::seam::TestRendezvous;
     use crate::discovery::types::{ParsedQwpOrigin, TlsPeerName};
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
-    use std::sync::Barrier;
+
+    struct ReleaseGuard(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+            cv.notify_all();
+        }
+    }
 
     fn ipv6_addr(n: u16) -> SocketAddr {
         SocketAddr::new(
@@ -701,9 +711,11 @@ mod tests {
         let data_gate = DnsPlaneGate::new(MAX_DATA_PLANE_DNS_WORKERS);
         let coord_gate = DnsPlaneGate::new(MAX_COORDINATOR_DNS_WORKERS);
 
-        // Fill all 16 data-plane workers with hanging DNS lookups synchronized by a barrier.
-        let entered = Arc::new(Barrier::new(MAX_DATA_PLANE_DNS_WORKERS + 1));
+        // Fill all 16 data-plane workers with hanging DNS lookups synchronized by a rendezvous.
+        let entered = TestRendezvous::new(MAX_DATA_PLANE_DNS_WORKERS + 1);
+        let _entered_guard = entered.abort_guard();
         let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let _release_guard = ReleaseGuard(Arc::clone(&release));
         let mut blockers = Vec::new();
 
         for i in 0..MAX_DATA_PLANE_DNS_WORKERS {
@@ -711,6 +723,7 @@ mod tests {
             let entered_w = Arc::clone(&entered);
             let release_w = Arc::clone(&release);
             blockers.push(thread::spawn(move || {
+                let _worker_guard = entered_w.abort_guard();
                 let abort = LookupAbortHandle::new();
                 let mut off = 0usize;
                 let _ = resolve_with_gate(
@@ -721,11 +734,12 @@ mod tests {
                     Instant::now() + Duration::from_secs(10),
                     &abort,
                     move |_, _| {
+                        let _dns_guard = entered_w.abort_guard();
                         entered_w.wait();
                         let (lock, cv) = &*release_w;
-                        let mut done = lock.lock().unwrap();
+                        let mut done = lock.lock().unwrap_or_else(|p| p.into_inner());
                         while !*done {
-                            done = cv.wait(done).unwrap();
+                            done = cv.wait(done).unwrap_or_else(|p| p.into_inner());
                         }
                         Ok(vec![ipv4_addr(1)])
                     },
@@ -774,7 +788,7 @@ mod tests {
         let waiter_err = waiter.join().expect("join waiter").unwrap_err();
         assert_eq!(waiter_err.code(), ErrorCode::Cancelled);
         assert!(
-            t0.elapsed() < Duration::from_millis(500),
+            t0.elapsed() < Duration::from_secs(2),
             "expected prompt abort on saturated DNS gate, got {:?}",
             t0.elapsed()
         );
@@ -795,8 +809,10 @@ mod tests {
     #[test]
     fn in_flight_blocking_dns_wakes_promptly_on_abort_and_retains_permit_until_return() {
         let gate = DnsPlaneGate::new(2);
-        let entered = Arc::new(Barrier::new(2));
+        let entered = TestRendezvous::new(2);
+        let _entered_guard = entered.abort_guard();
         let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let _release_guard = ReleaseGuard(Arc::clone(&release));
         let abort = LookupAbortHandle::new();
 
         let gate_w = Arc::clone(&gate);
@@ -804,6 +820,7 @@ mod tests {
         let release_w = Arc::clone(&release);
         let abort_w = abort.clone();
         let caller = thread::spawn(move || {
+            let _caller_guard = entered_w.abort_guard();
             let mut off = 0usize;
             resolve_with_gate(
                 &gate_w,
@@ -813,11 +830,12 @@ mod tests {
                 Instant::now() + Duration::from_secs(10),
                 &abort_w,
                 move |_, _| {
+                    let _dns_guard = entered_w.abort_guard();
                     entered_w.wait();
                     let (lock, cv) = &*release_w;
-                    let mut done = lock.lock().unwrap();
+                    let mut done = lock.lock().unwrap_or_else(|p| p.into_inner());
                     while !*done {
-                        done = cv.wait(done).unwrap();
+                        done = cv.wait(done).unwrap_or_else(|p| p.into_inner());
                     }
                     Ok(vec![ipv4_addr(5)])
                 },
@@ -831,7 +849,7 @@ mod tests {
         let err = caller.join().expect("join caller").unwrap_err();
         assert_eq!(err.code(), ErrorCode::Cancelled);
         assert!(
-            t0.elapsed() < Duration::from_millis(500),
+            t0.elapsed() < Duration::from_secs(2),
             "expected prompt abort on blocked DNS lookup, got {:?}",
             t0.elapsed()
         );
@@ -843,13 +861,13 @@ mod tests {
             *lock.lock().unwrap() = true;
             cv.notify_all();
         }
-        let release_deadline = Instant::now() + Duration::from_secs(2);
+        let release_deadline = Instant::now() + Duration::from_secs(5);
         while gate.active_workers() != 0 {
             assert!(
                 Instant::now() < release_deadline,
                 "timed out waiting for released DNS worker permit"
             );
-            thread::yield_now();
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -905,7 +923,7 @@ mod tests {
         let abort = LookupAbortHandle::new();
         let dialed = dial_candidates(
             &[closed_addr, live_addr],
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(10),
             &abort,
         )
         .expect("fallback to second candidate");

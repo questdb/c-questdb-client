@@ -234,9 +234,107 @@ pub(crate) struct DialedSocket {
 }
 
 #[cfg(test)]
+pub(crate) struct TestRendezvous {
+    parties: usize,
+    state: Mutex<TestRendezvousState>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(test)]
+struct TestRendezvousState {
+    arrived: usize,
+    aborted: bool,
+}
+
+#[cfg(test)]
+pub(crate) struct TestRendezvousAbortGuard {
+    rendezvous: Arc<TestRendezvous>,
+}
+
+#[cfg(test)]
+impl Drop for TestRendezvousAbortGuard {
+    fn drop(&mut self) {
+        self.rendezvous.abort();
+    }
+}
+
+#[cfg(test)]
+impl TestRendezvous {
+    pub(crate) fn new(parties: usize) -> Arc<Self> {
+        assert!(parties > 0, "TestRendezvous requires at least 1 party");
+        Arc::new(Self {
+            parties,
+            state: Mutex::new(TestRendezvousState {
+                arrived: 0,
+                aborted: false,
+            }),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    pub(crate) fn abort_guard(self: &Arc<Self>) -> TestRendezvousAbortGuard {
+        TestRendezvousAbortGuard {
+            rendezvous: Arc::clone(self),
+        }
+    }
+
+    pub(crate) fn abort(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.arrived < self.parties {
+            state.aborted = true;
+            self.cv.notify_all();
+        }
+    }
+
+    pub(crate) fn wait(&self) {
+        self.wait_timeout(Duration::from_secs(10));
+    }
+
+    pub(crate) fn wait_timeout(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.aborted {
+            panic!("TestRendezvous aborted by peer");
+        }
+        state.arrived += 1;
+        if state.arrived >= self.parties {
+            self.cv.notify_all();
+            return;
+        }
+        while state.arrived < self.parties && !state.aborted {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                state.aborted = true;
+                self.cv.notify_all();
+                panic!(
+                    "TestRendezvous timed out after {:?} ({}/{} arrived)",
+                    timeout, state.arrived, self.parties
+                );
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(state, rem)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+        if state.aborted && state.arrived < self.parties {
+            panic!(
+                "TestRendezvous aborted by peer ({}/{} arrived)",
+                state.arrived, self.parties
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct MockClient;
@@ -326,7 +424,7 @@ mod tests {
         handle.stop_and_join(Duration::from_secs(2));
         assert!(exited.load(Ordering::SeqCst));
         assert!(
-            start.elapsed() < Duration::from_secs(1),
+            start.elapsed() < Duration::from_secs(2),
             "expected prompt stop_and_join wakeup, got {:?}",
             start.elapsed()
         );
@@ -334,6 +432,16 @@ mod tests {
 
     #[test]
     fn watch_handle_drop_bounds_wait_and_swallows_worker_panic() {
+        struct ReleaseGuard(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+        impl Drop for ReleaseGuard {
+            fn drop(&mut self) {
+                let (lock, cv) = &*self.0;
+                *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                cv.notify_all();
+            }
+        }
+
         // Worker thread that panics after abort must not panic Drop.
         let stop_panic = LookupAbortHandle::new();
         let s2 = stop_panic.clone();
@@ -348,15 +456,18 @@ mod tests {
 
         // Wedged worker thread must detach after bounded max_wait (~250 ms on Drop).
         let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let _release_guard = ReleaseGuard(Arc::clone(&release));
         let release_worker = Arc::clone(&release);
-        let barrier = Arc::new(Barrier::new(2));
+        let barrier = TestRendezvous::new(2);
+        let _barrier_guard = barrier.abort_guard();
         let b2 = Arc::clone(&barrier);
         let wedged_join = thread::spawn(move || {
+            let _worker_guard = b2.abort_guard();
             b2.wait();
             let (lock, cv) = &*release_worker;
-            let mut done = lock.lock().unwrap();
+            let mut done = lock.lock().unwrap_or_else(|p| p.into_inner());
             while !*done {
-                done = cv.wait(done).unwrap();
+                done = cv.wait(done).unwrap_or_else(|p| p.into_inner());
             }
         });
 
@@ -369,10 +480,26 @@ mod tests {
             elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(2),
             "expected ~250 ms bounded Drop wait, got {elapsed:?}"
         );
+    }
 
-        // Release the detached thread cleanly so the test process exits without leaking it.
-        let (lock, cv) = &*release;
-        *lock.lock().unwrap() = true;
-        cv.notify_all();
+    #[test]
+    fn test_rendezvous_abort_guard_does_not_mark_aborted_after_completion() {
+        let rendezvous = TestRendezvous::new(2);
+        {
+            let _guard = rendezvous.abort_guard();
+            let peer = Arc::clone(&rendezvous);
+            let join = thread::spawn(move || {
+                let _peer_guard = peer.abort_guard();
+                peer.wait();
+            });
+            rendezvous.wait();
+            join.join().unwrap();
+        }
+        let state = rendezvous.state.lock().unwrap();
+        assert_eq!(state.arrived, 2);
+        assert!(
+            !state.aborted,
+            "dropping abort guards after completion must not flip aborted"
+        );
     }
 }

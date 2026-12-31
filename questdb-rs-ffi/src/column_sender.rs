@@ -7310,28 +7310,50 @@ mod tests {
             questdb_db_close(db_ex);
 
             // questdb_db_connect_with_event_handler and questdb_db_connect_with_handlers
+            struct ConnectedWaiter {
+                mu: std::sync::Mutex<usize>,
+                cv: std::sync::Condvar,
+            }
             unsafe extern "C" fn count_events(
                 user_data: *mut c_void,
-                _ev: *const questdb_connection_event,
+                ev: *const questdb_connection_event,
             ) {
-                let counter = unsafe { &*(user_data as *const std::sync::atomic::AtomicUsize) };
-                counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if user_data.is_null() || ev.is_null() {
+                    return;
+                }
+                let waiter = unsafe { &*(user_data as *const ConnectedWaiter) };
+                if unsafe { (*ev).kind } == questdb_connection_event_connected {
+                    let mut count = waiter.mu.lock().unwrap_or_else(|e| e.into_inner());
+                    *count += 1;
+                    waiter.cv.notify_all();
+                }
             }
-            let event_count = std::sync::atomic::AtomicUsize::new(0);
+            let event_waiter = ConnectedWaiter {
+                mu: std::sync::Mutex::new(0),
+                cv: std::sync::Condvar::new(),
+            };
             let db_ev = questdb_db_connect_with_event_handler(
                 pool_conf.as_ptr() as *const c_char,
                 pool_conf.len(),
                 Some(count_events),
-                (&event_count as *const std::sync::atomic::AtomicUsize) as *mut c_void,
+                (&event_waiter as *const ConnectedWaiter) as *mut c_void,
                 0,
                 &mut err,
             );
             assert!(!db_ev.is_null(), "connect_with_event_handler failed");
             assert!(err.is_null());
+            let saw_connected = {
+                let guard = event_waiter.mu.lock().unwrap_or_else(|e| e.into_inner());
+                let (guard, _) = event_waiter
+                    .cv
+                    .wait_timeout_while(guard, std::time::Duration::from_secs(5), |c| *c == 0)
+                    .unwrap_or_else(|e| e.into_inner());
+                *guard >= 1
+            };
             questdb_db_close(db_ev);
             assert!(
-                event_count.load(std::sync::atomic::Ordering::Acquire) >= 1,
-                "expected at least one Connected event"
+                saw_connected,
+                "expected at least one Connected event before close"
             );
 
             let db_h = questdb_db_connect_with_handlers(
@@ -7415,21 +7437,78 @@ mod tests {
                 );
             }
 
-            // Lazy discovery pool (sender_pool_min=0) with 200 ms connect_timeout. Inside a
-            // single pick() round, inner discovery backoff sleeps 50 ms + [50..100] ms +
-            // [100..200] ms >= 200 ms after 3 attempts, so 1 pick() executes at most 3 lookups.
-            // A 5x NoActive + Active script therefore guarantees:
-            //   - budget_ms == 0 fails inside 1 pick() (<= 3 lookups, zero outer retry loop)
-            //   - budget_ms == u64::MAX crosses reconnect_pick's outer backoff/deadline branch
-            //     and succeeds after >= 6 lookups without Instant::checked_add overflow.
-            let short_pool_conf = format!(
+            // Lazy discovery pool with generous 5 s connect_timeout for single-lookup
+            // Active and BindingRefused checks so cold Debug TLS 1.3 handshakes never time out.
+            let single_pool_conf = format!(
                 "wss::discovery=localhost:{};tls_roots={};sender_pool_min=0;query_pool_min=0;\
-                 connect_timeout=200;reconnect_initial_backoff_millis=25;\
-                 reconnect_max_backoff_millis=50;",
+                 connect_timeout=5000;",
                 cluster.coord_port(),
                 ca_path.display()
             );
             let mut err = std::ptr::null_mut();
+            let db_single = questdb_db_connect(
+                single_pool_conf.as_ptr() as *const c_char,
+                single_pool_conf.len(),
+                &mut err,
+            );
+            assert!(!db_single.is_null(), "single pool connect failed");
+            assert!(err.is_null());
+
+            // budget_ms == 0 on BindingRefused -> 1 single attempt (1 lookup), fail-fast DiscoveryRefused.
+            cluster.set_coord_default(CoordReply::BindingRefused);
+            cluster.reset_counts();
+            err = std::ptr::null_mut();
+            assert!(questdb_db_borrow_sender_with_retry(db_single, 0, &mut err).is_null());
+            assert_eq!(
+                err_code_and_msg(err).0,
+                line_sender_error_code::line_sender_error_discovery_refused as u32
+            );
+            assert_eq!(cluster.coord_lookups(), 1);
+
+            cluster.reset_counts();
+            err = std::ptr::null_mut();
+            assert!(questdb_db_borrow_direct_sender_with_retry(db_single, 0, &mut err).is_null());
+            assert_eq!(
+                err_code_and_msg(err).0,
+                line_sender_error_code::line_sender_error_discovery_refused as u32
+            );
+            assert_eq!(cluster.coord_lookups(), 1);
+
+            // budget_ms == 0 on Active -> succeeds in one attempt (1 lookup).
+            cluster.set_coord_default(CoordReply::Active);
+            cluster.set_dp_behavior(DataPlaneBehavior::Accept);
+            cluster.reset_counts();
+            err = std::ptr::null_mut();
+            let s0 = questdb_db_borrow_sender_with_retry(db_single, 0, &mut err);
+            assert!(!s0.is_null(), "budget=0 sender borrow must succeed");
+            assert!(err.is_null());
+            assert_eq!(cluster.coord_lookups(), 1);
+            questdb_db_drop_sender(db_single, s0);
+
+            cluster.reset_counts();
+            let d0 = questdb_db_borrow_direct_sender_with_retry(db_single, 0, &mut err);
+            assert!(!d0.is_null(), "budget=0 direct borrow must succeed");
+            assert!(err.is_null());
+            assert_eq!(cluster.coord_lookups(), 1);
+            questdb_db_drop_direct_sender(db_single, d0);
+            questdb_db_close(db_single);
+
+            // Lazy discovery pool (sender_pool_min=0) with 1,000 ms connect_timeout. Inside a
+            // single pick() round, inner discovery backoff sleeps 50 + [50..100] + [100..200] +
+            // [200..400] + [250..500] + [250..500] + [250..500] >= 1,150 ms after 7 attempts, so
+            // 1 pick() executes at most 7 lookups (<= 8). A 9x NoActive + Active script therefore
+            // guarantees:
+            //   - budget_ms == 0 fails inside 1 pick() (<= 8 lookups, zero outer retry loop)
+            //   - budget_ms == u64::MAX crosses reconnect_pick's outer backoff/deadline branch
+            //     and succeeds after >= 10 lookups without Instant::checked_add overflow.
+            let short_pool_conf = format!(
+                "wss::discovery=localhost:{};tls_roots={};sender_pool_min=0;query_pool_min=0;\
+                 connect_timeout=1000;reconnect_initial_backoff_millis=25;\
+                 reconnect_max_backoff_millis=50;",
+                cluster.coord_port(),
+                ca_path.display()
+            );
+            err = std::ptr::null_mut();
             let db_short = questdb_db_connect(
                 short_pool_conf.as_ptr() as *const c_char,
                 short_pool_conf.len(),
@@ -7438,29 +7517,13 @@ mod tests {
             assert!(!db_short.is_null(), "short pool connect failed");
             assert!(err.is_null());
 
-            // budget_ms == 0 on BindingRefused -> 1 single attempt (1 lookup), fail-fast DiscoveryRefused.
-            cluster.set_coord_default(CoordReply::BindingRefused);
-            cluster.reset_counts();
-            err = std::ptr::null_mut();
-            assert!(questdb_db_borrow_sender_with_retry(db_short, 0, &mut err).is_null());
-            assert_eq!(
-                err_code_and_msg(err).0,
-                line_sender_error_code::line_sender_error_discovery_refused as u32
-            );
-            assert_eq!(cluster.coord_lookups(), 1);
-
-            cluster.reset_counts();
-            err = std::ptr::null_mut();
-            assert!(questdb_db_borrow_direct_sender_with_retry(db_short, 0, &mut err).is_null());
-            assert_eq!(
-                err_code_and_msg(err).0,
-                line_sender_error_code::line_sender_error_discovery_refused as u32
-            );
-            assert_eq!(cluster.coord_lookups(), 1);
-
-            // budget_ms == 0 on retriable [NoActive x 5, Active] -> runs a single connect_timeout
-            // attempt (<= 3 lookups) with zero outer retry loop and returns DiscoveryUnavailable.
-            let five_no_active_then_active = [
+            // budget_ms == 0 on retriable [NoActive x 9, Active] -> runs a single connect_timeout
+            // attempt (<= 8 lookups) with zero outer retry loop and returns DiscoveryUnavailable.
+            let nine_no_active_then_active = [
+                CoordReply::NoActive,
+                CoordReply::NoActive,
+                CoordReply::NoActive,
+                CoordReply::NoActive,
                 CoordReply::NoActive,
                 CoordReply::NoActive,
                 CoordReply::NoActive,
@@ -7472,7 +7535,7 @@ mod tests {
             cluster.set_dp_behavior(DataPlaneBehavior::Accept);
 
             cluster.reset_counts();
-            cluster.set_coord_script(five_no_active_then_active.clone());
+            cluster.set_coord_script(nine_no_active_then_active.clone());
             let t0 = std::time::Instant::now();
             err = std::ptr::null_mut();
             assert!(questdb_db_borrow_sender_with_retry(db_short, 0, &mut err).is_null());
@@ -7481,18 +7544,18 @@ mod tests {
                 line_sender_error_code::line_sender_error_discovery_unavailable as u32
             );
             assert!(
-                (1..=3).contains(&cluster.coord_lookups()),
-                "budget=0 sender must stop after 1 pick() round (1..=3 lookups), got {}",
+                (1..=8).contains(&cluster.coord_lookups()),
+                "budget=0 sender must stop after 1 pick() round (1..=8 lookups), got {}",
                 cluster.coord_lookups()
             );
             assert!(
-                t0.elapsed() < std::time::Duration::from_secs(2),
+                t0.elapsed() < std::time::Duration::from_secs(5),
                 "budget=0 sender elapsed={:?}",
                 t0.elapsed()
             );
 
             cluster.reset_counts();
-            cluster.set_coord_script(five_no_active_then_active.clone());
+            cluster.set_coord_script(nine_no_active_then_active.clone());
             let t0 = std::time::Instant::now();
             err = std::ptr::null_mut();
             assert!(questdb_db_borrow_direct_sender_with_retry(db_short, 0, &mut err).is_null());
@@ -7501,39 +7564,21 @@ mod tests {
                 line_sender_error_code::line_sender_error_discovery_unavailable as u32
             );
             assert!(
-                (1..=3).contains(&cluster.coord_lookups()),
-                "budget=0 direct sender must stop after 1 pick() round (1..=3 lookups), got {}",
+                (1..=8).contains(&cluster.coord_lookups()),
+                "budget=0 direct sender must stop after 1 pick() round (1..=8 lookups), got {}",
                 cluster.coord_lookups()
             );
             assert!(
-                t0.elapsed() < std::time::Duration::from_secs(2),
+                t0.elapsed() < std::time::Duration::from_secs(5),
                 "budget=0 direct sender elapsed={:?}",
                 t0.elapsed()
             );
 
-            // budget_ms == 0 on Active -> succeeds in one attempt (1 lookup).
-            cluster.set_coord_default(CoordReply::Active);
-            cluster.set_dp_behavior(DataPlaneBehavior::Accept);
-            cluster.reset_counts();
-            err = std::ptr::null_mut();
-            let s0 = questdb_db_borrow_sender_with_retry(db_short, 0, &mut err);
-            assert!(!s0.is_null(), "budget=0 sender borrow must succeed");
-            assert!(err.is_null());
-            assert_eq!(cluster.coord_lookups(), 1);
-            questdb_db_drop_sender(db_short, s0);
-
-            cluster.reset_counts();
-            let d0 = questdb_db_borrow_direct_sender_with_retry(db_short, 0, &mut err);
-            assert!(!d0.is_null(), "budget=0 direct borrow must succeed");
-            assert!(err.is_null());
-            assert_eq!(cluster.coord_lookups(), 1);
-            questdb_db_drop_direct_sender(db_short, d0);
-
-            // budget_ms == u64::MAX on [NoActive x 5, Active] -> exhausts attempt 1's 200 ms
+            // budget_ms == u64::MAX on [NoActive x 9, Active] -> exhausts attempt 1's 1,000 ms
             // connect_timeout, enters reconnect_pick's saturating deadline + backoff loop, and
-            // succeeds after >= 6 lookups without Duration/Instant overflow.
+            // succeeds after >= 10 lookups without Duration/Instant overflow.
             cluster.reset_counts();
-            cluster.set_coord_script(five_no_active_then_active.clone());
+            cluster.set_coord_script(nine_no_active_then_active.clone());
             err = std::ptr::null_mut();
             let s_u64 = questdb_db_borrow_sender_with_retry(db_short, u64::MAX, &mut err);
             assert!(
@@ -7542,14 +7587,14 @@ mod tests {
             );
             assert!(err.is_null());
             assert!(
-                cluster.coord_lookups() >= 6,
-                "expected >= 6 lookups (5 NoActive + Active across reconnect_pick rounds), got {}",
+                cluster.coord_lookups() >= 10,
+                "expected >= 10 lookups (9 NoActive + Active across reconnect_pick rounds), got {}",
                 cluster.coord_lookups()
             );
             questdb_db_drop_sender(db_short, s_u64);
 
             cluster.reset_counts();
-            cluster.set_coord_script(five_no_active_then_active);
+            cluster.set_coord_script(nine_no_active_then_active);
             err = std::ptr::null_mut();
             let d_u64 = questdb_db_borrow_direct_sender_with_retry(db_short, u64::MAX, &mut err);
             assert!(
@@ -7558,8 +7603,8 @@ mod tests {
             );
             assert!(err.is_null());
             assert!(
-                cluster.coord_lookups() >= 6,
-                "expected >= 6 lookups (5 NoActive + Active across reconnect_pick rounds), got {}",
+                cluster.coord_lookups() >= 10,
+                "expected >= 10 lookups (9 NoActive + Active across reconnect_pick rounds), got {}",
                 cluster.coord_lookups()
             );
             questdb_db_drop_direct_sender(db_short, d_u64);
@@ -7593,7 +7638,7 @@ mod tests {
                 line_sender_error_code::line_sender_error_discovery_unavailable as u32
             );
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(3),
+                started.elapsed() < std::time::Duration::from_secs(5),
                 "tight 200ms sender budget must clamp 15s connect_timeout, elapsed={:?}",
                 started.elapsed()
             );
@@ -7607,7 +7652,7 @@ mod tests {
                 line_sender_error_code::line_sender_error_discovery_unavailable as u32
             );
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(3),
+                started.elapsed() < std::time::Duration::from_secs(5),
                 "tight 200ms direct budget must clamp 15s connect_timeout, elapsed={:?}",
                 started.elapsed()
             );
