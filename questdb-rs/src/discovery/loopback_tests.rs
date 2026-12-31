@@ -1794,10 +1794,16 @@ fn t018_unix_broken_pipe_sigpipe_protection() {
     // Also verify raw NoSigpipeTcp writes on a peer-reset socket return an io::Error without SIGPIPE.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind reset listener");
     let addr = listener.local_addr().unwrap();
+    let connected = Signal::new();
+    let connected_t = Arc::clone(&connected);
     let peer_done = Signal::new();
     let peer_done_t = Arc::clone(&peer_done);
     let acceptor = thread::spawn(move || {
         let (sock, _) = listener.accept().unwrap();
+        assert!(
+            connected_t.wait_timeout(Duration::from_secs(5)),
+            "client did not complete connect_tcp_abortable before peer RST"
+        );
         let sock_ref = socket2::SockRef::from(&sock);
         let _ = sock_ref.set_linger(Some(Duration::ZERO));
         drop(sock);
@@ -1806,6 +1812,7 @@ fn t018_unix_broken_pipe_sigpipe_protection() {
 
     let mut tcp = connect_tcp_abortable(addr, Instant::now() + Duration::from_secs(2), &abort)
         .expect("connect");
+    connected.set();
     assert!(peer_done.wait_timeout(Duration::from_secs(2)));
     let payload = [0xABu8; 4096];
     let mut saw_write_err = false;
@@ -1983,7 +1990,11 @@ fn t025_20_hanging_qwp_origin_dns_isolated_from_coordinator_dns_and_ip_literals(
         let tls_cfg = Arc::clone(&tls_cfg);
         move |_, tcp| serve_ok_lookup(tcp, &tls_cfg, AUTH_A, 1)
     });
-    let data_srv = MockCoordServer::start(|_, _tcp| {});
+    let data_srv = MockCoordServer::start(|_, mut tcp| {
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = [0u8; 1];
+        let _ = tcp.read(&mut buf);
+    });
 
     // Launch 20 concurrent data-plane DNS lookups exceeding the 16-worker data-plane pool cap.
     let dp_abort = LookupAbortHandle::new();
