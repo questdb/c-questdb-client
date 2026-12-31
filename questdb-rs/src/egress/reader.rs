@@ -7486,20 +7486,36 @@ mod tests {
             assert_eq!(err.code(), ErrorCode::ConfigError);
 
             // `Reader::from_conf` wraps its temporary `ReaderConfig` in `ZeroizingReaderConfig`
-            // and returns an error cleanly when the peer closes immediately on accept
-            // (avoids Windows' ~1-2s loopback SYN-retransmit delay racing connect_timeout).
+            // and returns an error cleanly when the peer rejects the WebSocket upgrade with an
+            // explicit HTTP 401 (deterministic across Linux, macOS, and Windows with no FIN/RST race).
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let peer = std::thread::spawn(move || {
-                let _ = listener.accept();
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    let mut req = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
+                        match std::io::Read::read(&mut stream, &mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let _ = std::io::Write::write_all(
+                        &mut stream,
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+                    );
+                    let _ = std::io::Write::flush(&mut stream);
+                }
             });
             let err = Reader::from_conf(format!(
                 "ws::addr=127.0.0.1:{port};username=alice;password=s3cr3t;connect_timeout=5000;"
             ))
             .err()
-            .expect("immediate EOF must fail");
+            .expect("HTTP 401 upgrade rejection must fail");
             let _ = peer.join();
-            assert_eq!(err.code(), ErrorCode::SocketError);
+            assert_eq!(err.code(), ErrorCode::AuthError);
         }
     }
 }

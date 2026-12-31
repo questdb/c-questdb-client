@@ -3185,23 +3185,25 @@ mod tests {
         }
 
         // 5. Contrast: discovery mode enforces ONE un-resettable budget across Phase 1 + Phase 2.
-        // The peer delivers t2 past the single cross-phase budget (300ms) but well within a
-        // fresh Phase 2 re-anchor (130+300=430ms) or a t1 progress reset (210+300=510ms), so
-        // only a shared cross-phase deadline rejects the sync.
+        // The peer delivers t1 with 650ms headroom before the 1200ms cross-phase budget, and
+        // delivers t2 at 1350ms (past 1200ms, yet well within a fresh Phase 2 re-anchor at
+        // 350+1200=1550ms or a t1 progress reset at 550+1200=1750ms), so only a shared
+        // cross-phase deadline rejects the sync with 1 unconfirmed target.
         {
             let (client, mut server) = loopback_pair();
-            let _ = server.set_write_timeout(Some(Duration::from_millis(100)));
+            let _ = server.set_nodelay(true);
+            let _ = server.set_write_timeout(Some(Duration::from_millis(500)));
             let stop = Arc::new(AtomicBool::new(false));
             let stop_peer = Arc::clone(&stop);
             let peer = thread::spawn(move || {
-                thread::sleep(Duration::from_millis(130));
+                thread::sleep(Duration::from_millis(350));
                 if server
                     .write_all(&ws_ok_frame(0, &[("t1", 1), ("t2", 1)]))
                     .is_err()
                 {
                     return;
                 }
-                thread::sleep(Duration::from_millis(80));
+                thread::sleep(Duration::from_millis(200));
                 if server
                     .write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t1", 1)]))
                     .is_err()
@@ -3209,12 +3211,12 @@ mod tests {
                     return;
                 }
                 let t1_sent = Instant::now();
-                while t1_sent.elapsed() < Duration::from_millis(150) {
+                while t1_sent.elapsed() < Duration::from_millis(800) {
                     if stop_peer.load(Ordering::Relaxed) || server.write_all(&[0x8Au8, 0]).is_err()
                     {
                         return;
                     }
-                    thread::sleep(Duration::from_millis(15));
+                    thread::sleep(Duration::from_millis(50));
                 }
                 if !stop_peer.load(Ordering::Relaxed) {
                     let _ = server
@@ -3226,8 +3228,8 @@ mod tests {
                 DurableAckTiers::LegacyReplicated,
             );
             conn.is_discovery = true;
-            conn.request_timeout = Duration::from_millis(300);
-            conn.durable_ack_keepalive_interval = Duration::from_millis(20);
+            conn.request_timeout = Duration::from_millis(1200);
+            conn.durable_ack_keepalive_interval = Duration::from_millis(100);
             conn.push_pending(0);
             let started = Instant::now();
             let err = conn
@@ -3248,7 +3250,7 @@ mod tests {
                 err.msg()
             );
             assert!(
-                elapsed >= Duration::from_millis(260) && elapsed < Duration::from_secs(3),
+                elapsed >= Duration::from_millis(1000) && elapsed < Duration::from_secs(5),
                 "unexpected discovery timeout elapsed {elapsed:?}"
             );
         }
