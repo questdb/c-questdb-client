@@ -306,7 +306,7 @@ TEST_CASE(
         try
         {
             (void)questdb::ingress::line_sender::from_conf(
-                "wss::discovery=coord1.internal:9093;");
+                std::string_view{bad_disc_conf});
         }
         catch (const questdb::ingress::line_sender_error& e)
         {
@@ -320,19 +320,40 @@ TEST_CASE(
 
 // ---------------------------------------------------------------------------
 // Discovery pool (`sender_pool_min=0` vs default `1`), standalone sender
-// fail-closed, and `tls_verify` policy enforcement.
+// activation, and `tls_verify` policy enforcement.
 // ---------------------------------------------------------------------------
 
 TEST_CASE("discovery pool enforces sender_pool_min=0 vs default 1 in C and C++")
 {
-    // Default sender_pool_min=1 (omitted) fails closed because discovery pools
-    // reject write connections until managed write failover lands.
+    // Default sender_pool_min=1 (omitted) is permitted in discovery mode:
+    // lazy_connect=true opens cleanly in both C and C++ with zero blocking I/O.
     {
         const std::string conf =
-            "wss::discovery=127.0.0.1:1;lazy_connect=true;pool_reap=manual;";
+            "wss::discovery=127.0.0.1:1;lazy_connect=true;pool_reap=manual;"
+            "connect_timeout=150;";
+        questdb_error* err = nullptr;
+        questdb_db* db = ::questdb_db_connect(conf.c_str(), conf.size(), &err);
+        REQUIRE(err == nullptr);
+        REQUIRE(db != nullptr);
+        CHECK(::questdb_db_reap_idle(db) == 0);
+        ::questdb_db_close(db);
+
+        questdb::pool pool{conf};
+        CHECK(pool.reap_idle() == 0);
+    }
+
+    // Eager connect with omitted sender_pool_min (=1) or explicit
+    // sender_pool_min=1 dials the coordinator and fails with
+    // DiscoveryUnavailable on the closed port (not ConfigError).
+    for (const char* min_opt : {"", "sender_pool_min=1;"})
+    {
+        const std::string conf = std::string{"wss::discovery=127.0.0.1:1;"} +
+                                 min_opt +
+                                 "query_pool_min=0;pool_reap=manual;"
+                                 "connect_timeout=150;";
         questdb_error* err = nullptr;
         CHECK(::questdb_db_connect(conf.c_str(), conf.size(), &err) == nullptr);
-        take_err_and_check_code(err, questdb_error_config_error);
+        take_err_and_check_code(err, questdb_error_discovery_unavailable);
 
         bool cpp_threw = false;
         try
@@ -343,28 +364,19 @@ TEST_CASE("discovery pool enforces sender_pool_min=0 vs default 1 in C and C++")
         catch (const questdb::error& e)
         {
             cpp_threw = true;
-            CHECK(e.code() == questdb::error_code::config_error);
+            CHECK(e.code() == questdb::error_code::discovery_unavailable);
             CHECK_FALSE(e.is_raft_history_fork());
         }
         CHECK(cpp_threw);
     }
 
-    // Explicit sender_pool_min=1 also fails closed.
+    // Explicit sender_pool_min=0 remains supported for read-only pools; eager
+    // writer borrows attempt discovery and fail with DiscoveryUnavailable
+    // (not ConfigError) in both C and C++.
     {
         const std::string conf =
-            "wss::discovery=127.0.0.1:1;sender_pool_min=1;lazy_connect=true;"
-            "pool_reap=manual;";
-        questdb_error* err = nullptr;
-        CHECK(::questdb_db_connect(conf.c_str(), conf.size(), &err) == nullptr);
-        take_err_and_check_code(err, questdb_error_config_error);
-    }
-
-    // Explicit sender_pool_min=0 opens cleanly with lazy_connect=true,
-    // supports reap_idle, and rejects writer borrows with ConfigError.
-    {
-        const std::string conf =
-            "wss::discovery=127.0.0.1:1;sender_pool_min=0;lazy_connect=true;"
-            "pool_reap=manual;";
+            "wss::discovery=127.0.0.1:1;sender_pool_min=0;query_pool_min=0;"
+            "pool_reap=manual;connect_timeout=150;";
         questdb_error* err = nullptr;
         questdb_db* db = ::questdb_db_connect(conf.c_str(), conf.size(), &err);
         REQUIRE(err == nullptr);
@@ -373,20 +385,20 @@ TEST_CASE("discovery pool enforces sender_pool_min=0 vs default 1 in C and C++")
         CHECK(::questdb_db_reap_idle(db) == 0);
 
         CHECK(::questdb_db_borrow_sender(db, &err) == nullptr);
-        take_err_and_check_code(err, questdb_error_config_error);
+        take_err_and_check_code(err, questdb_error_discovery_unavailable);
 
         CHECK(::questdb_db_borrow_direct_sender(db, &err) == nullptr);
-        take_err_and_check_code(err, questdb_error_config_error);
+        take_err_and_check_code(err, questdb_error_discovery_unavailable);
 
         ::questdb_db_close(db);
     }
 
     // C++ pool parity: opens with sender_pool_min=0 and borrow_sender throws
-    // line_sender_error (ConfigError, is_raft_history_fork == false).
+    // line_sender_error (DiscoveryUnavailable, is_raft_history_fork == false).
     {
         const std::string conf =
-            "wss::discovery=127.0.0.1:1;sender_pool_min=0;lazy_connect=true;"
-            "pool_reap=manual;";
+            "wss::discovery=127.0.0.1:1;sender_pool_min=0;query_pool_min=0;"
+            "pool_reap=manual;connect_timeout=150;";
         questdb::pool pool{conf};
         CHECK(pool.reap_idle() == 0);
 
@@ -399,7 +411,7 @@ TEST_CASE("discovery pool enforces sender_pool_min=0 vs default 1 in C and C++")
         catch (const questdb::ingress::line_sender_error& e)
         {
             borrow_threw = true;
-            CHECK(e.code() == questdb::error_code::config_error);
+            CHECK(e.code() == questdb::error_code::discovery_unavailable);
             CHECK_FALSE(e.is_raft_history_fork());
         }
         CHECK(borrow_threw);
@@ -409,30 +421,32 @@ TEST_CASE("discovery pool enforces sender_pool_min=0 vs default 1 in C and C++")
 TEST_CASE(
     "discovery standalone senders and tls_verify enforce fail-closed rules")
 {
-    const char* disc_cstr = "wss::discovery=coord1.internal:9093;";
+    const char* disc_cstr = "wss::discovery=127.0.0.1:1;connect_timeout=150;";
     const line_sender_utf8 disc_view{std::strlen(disc_cstr), disc_cstr};
 
     questdb_error* err = nullptr;
 
-    // Standalone line_sender_from_conf and line_sender_build fail closed.
+    // Standalone line_sender_from_conf and line_sender_build attempt discovery
+    // and report DiscoveryUnavailable on the closed port (not ConfigError).
     CHECK(::line_sender_from_conf(disc_view, &err) == nullptr);
-    take_err_and_check_code(err, line_sender_error_config_error);
+    take_err_and_check_code(err, line_sender_error_discovery_unavailable);
 
     line_sender_opts* disc_opts = ::line_sender_opts_from_conf(disc_view, &err);
     REQUIRE(err == nullptr);
     REQUIRE(disc_opts != nullptr);
 
     CHECK(::line_sender_build(disc_opts, &err) == nullptr);
-    take_err_and_check_code(err, line_sender_error_config_error);
+    take_err_and_check_code(err, line_sender_error_discovery_unavailable);
 
-    // Standalone direct sender fails closed on both from_conf and from_opts.
+    // Standalone direct sender also attempts discovery on both from_conf and
+    // from_opts instead of failing with ConfigError.
     CHECK(
         ::qwp_direct_sender_from_conf(
             disc_cstr, std::strlen(disc_cstr), &err) == nullptr);
-    take_err_and_check_code(err, line_sender_error_config_error);
+    take_err_and_check_code(err, line_sender_error_discovery_unavailable);
 
     CHECK(::qwp_direct_sender_from_opts(disc_opts, &err) == nullptr);
-    take_err_and_check_code(err, line_sender_error_config_error);
+    take_err_and_check_code(err, line_sender_error_discovery_unavailable);
 
     // Detect whether the FFI library was built with `insecure-skip-verify` via
     // a static wss:: opts, then verify exact error code on discovery opts.

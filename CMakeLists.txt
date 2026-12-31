@@ -499,6 +499,15 @@ if (QUESTDB_TESTS_AND_EXAMPLES)
         test_discovery
         cpp_test/test_discovery.cpp)
 
+    # Managed write-failover C/C++ integration tests: discovery write entry
+    # points (row/SF, direct column, pool), ErrorCode::ManagedHandshakeRefused
+    # (43) formatting, discovery write-mode setter guards, saturating borrow
+    # retry clamping, NULL/bounds/UTF-8 redaction, and static ws::/wss:: parity.
+    compile_test(
+        test_managed_failover
+        cpp_test/qwp_mock_server.cpp
+        cpp_test/test_managed_failover.cpp)
+
     # Mock-server-driven C++ tests for the reader FFI. Drives the
     # reader against an in-process WebSocket + QWP1 mock so the
     # column-getter / bind-encoding / server_info / error-code / stats

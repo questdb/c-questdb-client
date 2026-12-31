@@ -4960,7 +4960,7 @@ mod tests {
             crate::discovery::tls::TlsRootsReloader::new(
                 Some(ca),
                 None,
-                crate::ingress::CertificateAuthority::WebpkiRoots,
+                crate::ingress::CertificateAuthority::PemFile,
             )
             .unwrap(),
         );

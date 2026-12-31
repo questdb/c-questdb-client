@@ -6163,7 +6163,7 @@ pub(crate) fn arrow_err_to_c_box(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -11045,6 +11045,21 @@ mod tests {
                     )
                 });
 
+                // NULL err_out is safely ignored across failure paths
+                assert!(line_sender_opts_from_conf(null_nonzero, ptr::null_mut()).is_null());
+                assert!(line_sender_from_conf(bad_view, ptr::null_mut()).is_null());
+                assert!(line_sender_build(ptr::null(), ptr::null_mut()).is_null());
+                assert!(!line_sender_opts_qwpws_progress(
+                    ptr::null_mut(),
+                    line_sender_qwpws_progress::LINE_SENDER_QWPWS_PROGRESS_MANUAL,
+                    ptr::null_mut(),
+                ));
+                assert!(!line_sender_opts_tls_verify(
+                    ptr::null_mut(),
+                    false,
+                    ptr::null_mut()
+                ));
+
                 // Live discovery opts: invalid UTF-8 on setters echoes zero secrets and leaves opts intact
                 let disc_conf = utf8_raw(b"wss::discovery=coord1.internal:9093;");
                 err = ptr::null_mut();
@@ -11065,6 +11080,8 @@ mod tests {
                         "leaked secret: {msg}"
                     );
                 };
+                assert_redacted_utf8(&|e| line_sender_opts_username(opts, bad_view, e));
+                assert_redacted_utf8(&|e| line_sender_opts_password(opts, bad_view, e));
                 assert_redacted_utf8(&|e| line_sender_opts_token(opts, bad_view, e));
                 assert_redacted_utf8(&|e| line_sender_opts_tls_roots(opts, bad_view, e));
                 assert_redacted_utf8(&|e| line_sender_opts_tls_roots_password(opts, bad_view, e));
@@ -11084,15 +11101,577 @@ mod tests {
                     line_sender_error_code::line_sender_error_invalid_api_call as u32
                 );
 
-                // Feature 001 standalone discovery writer fails closed with ConfigError
+                // Programmatic tls_roots_password without both explicit root paths fails at
+                // line_sender_build with ConfigError, opening zero sockets and echoing no secret.
+                let secret_pw = utf8_raw(b"SECRET_KEYSTORE_PW_881");
                 err = ptr::null_mut();
+                assert!(line_sender_opts_tls_roots_password(
+                    opts, secret_pw, &mut err
+                ));
+                assert!(err.is_null());
                 assert!(line_sender_build(opts, &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                assert!(
+                    !msg.contains("SECRET_KEYSTORE_PW_881"),
+                    "leaked password: {msg}"
+                );
+
+                line_sender_opts_free(opts);
+            }
+        }
+
+        #[test]
+        fn discovery_write_mode_security_guards_on_opts_and_build() {
+            use super::managed_failover_test_support::AcceptCounterProbe;
+
+            let probe = AcceptCounterProbe::bind();
+            let port = probe.port();
+
+            unsafe {
+                // Option setter guards on a live discovery opts handle.
+                let base_conf = format!("wss::discovery=127.0.0.1:{port};connect_timeout=500;");
+                let mut err = ptr::null_mut();
+                let opts = line_sender_opts_from_conf(utf8_raw(base_conf.as_bytes()), &mut err);
+                assert!(!opts.is_null());
+                assert!(err.is_null());
+
+                // manual progress -> ConfigError, opts left intact
+                assert!(!line_sender_opts_qwpws_progress(
+                    opts,
+                    line_sender_qwpws_progress::LINE_SENDER_QWPWS_PROGRESS_MANUAL,
+                    &mut err,
+                ));
                 assert_eq!(
                     take_err_code_and_msg(err).0,
                     line_sender_error_code::line_sender_error_config_error as u32
                 );
+                err = ptr::null_mut();
+                assert!(line_sender_opts_qwpws_progress(
+                    opts,
+                    line_sender_qwpws_progress::LINE_SENDER_QWPWS_PROGRESS_BACKGROUND,
+                    &mut err,
+                ));
+                assert!(err.is_null());
 
+                // tls_verify=false -> InvalidApiCall without feature, ConfigError with feature
+                assert!(!line_sender_opts_tls_verify(opts, false, &mut err));
+                let (code, _) = take_err_code_and_msg(err);
+                #[cfg(feature = "insecure-skip-verify")]
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                #[cfg(not(feature = "insecure-skip-verify"))]
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                // zero auth_timeout / request_timeout -> ConfigError; u64::MAX -> overflow-safe Ok
+                err = ptr::null_mut();
+                assert!(!line_sender_opts_auth_timeout(opts, 0, &mut err));
+                assert_eq!(
+                    take_err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                err = ptr::null_mut();
+                assert!(line_sender_opts_auth_timeout(opts, u64::MAX, &mut err));
+                assert!(err.is_null());
+
+                err = ptr::null_mut();
+                assert!(!line_sender_opts_request_timeout(opts, 0, &mut err));
+                assert_eq!(
+                    take_err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                err = ptr::null_mut();
+                assert!(line_sender_opts_request_timeout(opts, u64::MAX, &mut err));
+                assert!(err.is_null());
+
+                // Empty or control-byte tls_roots path rejected without echoing path
+                err = ptr::null_mut();
+                assert!(!line_sender_opts_tls_roots(opts, utf8_raw(b""), &mut err));
+                assert_eq!(
+                    take_err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                err = ptr::null_mut();
+                let bad_path = b"/secret/path\nwith_ctrl.pem";
+                assert!(!line_sender_opts_tls_roots(
+                    opts,
+                    utf8_raw(bad_path),
+                    &mut err
+                ));
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                assert!(!msg.contains("/secret/path"), "leaked path: {msg}");
+
+                // tls_roots + tls_roots_password without discovery_tls_roots fails at build
+                // without opening any socket and without echoing secret path or password.
+                err = ptr::null_mut();
+                assert!(line_sender_opts_tls_roots(
+                    opts,
+                    utf8_raw(b"/private/secret_keystore.p12"),
+                    &mut err,
+                ));
+                assert!(err.is_null());
+                assert!(line_sender_opts_tls_roots_password(
+                    opts,
+                    utf8_raw(b"SECRET_P12_PW_441"),
+                    &mut err,
+                ));
+                assert!(err.is_null());
+                assert!(line_sender_build(opts, &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                assert!(!msg.contains("SECRET_P12_PW_441"), "leaked password: {msg}");
+                assert!(
+                    !msg.contains("/private/secret_keystore.p12"),
+                    "leaked path: {msg}"
+                );
                 line_sender_opts_free(opts);
+
+                // tls_ca=pem_file without roots fails at build with 0 sockets opened
+                err = ptr::null_mut();
+                let opts2 = line_sender_opts_from_conf(utf8_raw(base_conf.as_bytes()), &mut err);
+                assert!(!opts2.is_null());
+                assert!(line_sender_opts_tls_ca(
+                    opts2,
+                    line_sender_ca::line_sender_ca_pem_file,
+                    &mut err,
+                ));
+                assert!(err.is_null());
+                assert!(line_sender_build(opts2, &mut err).is_null());
+                assert_eq!(
+                    take_err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                line_sender_opts_free(opts2);
+
+                // Connect-string guards across both line_sender_opts_from_conf and
+                // line_sender_from_conf: zero sockets opened and zero secret/path echo.
+                let bad_configs = [
+                    format!("ws::discovery=127.0.0.1:{port};token=TOK_SECRET_01;"),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};tls_verify=unsafe_off;token=TOK_SECRET_01;"
+                    ),
+                    format!("wss::discovery=127.0.0.1:{port};path=/custom;token=TOK_SECRET_01;"),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};qwp_ws_progress=manual;token=TOK_SECRET_01;"
+                    ),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};request_durable_ack=off;token=TOK_SECRET_01;"
+                    ),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};request_durable_ack=local;token=TOK_SECRET_01;"
+                    ),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};request_durable_ack=local,replicated;token=TOK_SECRET_01;"
+                    ),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};durable_ack_keepalive_interval_millis=0;token=TOK_SECRET_01;"
+                    ),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};connect_timeout=0;token=TOK_SECRET_01;"
+                    ),
+                    format!("wss::discovery=127.0.0.1:{port};auth_timeout=0;token=TOK_SECRET_01;"),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};auth_timeout_ms=0;token=TOK_SECRET_01;"
+                    ),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};request_timeout=0;token=TOK_SECRET_01;"
+                    ),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};tls_roots=/secret/ks.p12;tls_roots_password=TOK_SECRET_01;"
+                    ),
+                ];
+
+                for conf in &bad_configs {
+                    let view = utf8_raw(conf.as_bytes());
+                    err = ptr::null_mut();
+                    let opts_res = line_sender_opts_from_conf(view, &mut err);
+                    if !opts_res.is_null() {
+                        assert!(err.is_null());
+                        assert!(line_sender_build(opts_res, &mut err).is_null());
+                        line_sender_opts_free(opts_res);
+                    }
+                    let (code, msg) = take_err_code_and_msg(err);
+                    assert_eq!(
+                        code,
+                        line_sender_error_code::line_sender_error_config_error as u32,
+                        "opts/build config {conf} -> {msg}"
+                    );
+                    assert!(!msg.contains("TOK_SECRET_01"), "leaked secret in: {msg}");
+                    assert!(!msg.contains("/secret/ks.p12"), "leaked path in: {msg}");
+
+                    err = ptr::null_mut();
+                    assert!(line_sender_from_conf(view, &mut err).is_null());
+                    let (code, msg) = take_err_code_and_msg(err);
+                    assert_eq!(
+                        code,
+                        line_sender_error_code::line_sender_error_config_error as u32,
+                        "from_conf config {conf} -> {msg}"
+                    );
+                    assert!(!msg.contains("TOK_SECRET_01"), "leaked secret in: {msg}");
+                    assert!(!msg.contains("/secret/ks.p12"), "leaked path in: {msg}");
+                }
+
+                // Static parity: ws::addr= and wss::addr= still accept manual progress,
+                // request_durable_ack=off/local, and (when feature enabled) tls_verify=false.
+                for static_conf in [
+                    b"ws::addr=localhost:9000;request_durable_ack=off;" as &[u8],
+                    b"wss::addr=localhost:9000;request_durable_ack=local;",
+                ] {
+                    err = ptr::null_mut();
+                    let s_opts = line_sender_opts_from_conf(utf8_raw(static_conf), &mut err);
+                    assert!(!s_opts.is_null(), "static parity broken");
+                    assert!(err.is_null());
+                    assert!(line_sender_opts_qwpws_progress(
+                        s_opts,
+                        line_sender_qwpws_progress::LINE_SENDER_QWPWS_PROGRESS_MANUAL,
+                        &mut err,
+                    ));
+                    assert!(err.is_null());
+                    #[cfg(feature = "insecure-skip-verify")]
+                    if static_conf.starts_with(b"wss::") {
+                        assert!(line_sender_opts_tls_verify(s_opts, false, &mut err));
+                        assert!(err.is_null());
+                    }
+                    line_sender_opts_free(s_opts);
+                }
+            }
+
+            assert_eq!(
+                probe.accepted(),
+                0,
+                "config guards must fail before opening any TCP socket"
+            );
+        }
+
+        #[test]
+        fn managed_handshake_refused_43_formats_refusal_details_across_ffi() {
+            use super::managed_failover_test_support::{
+                CoordReply, DataPlaneBehavior, MockManagedCluster,
+            };
+
+            let cluster = MockManagedCluster::start();
+            let ca_path = cluster.ca_path();
+
+            unsafe {
+                // 1. Non-retriable 503 unsupported_configuration -> fails fast with code 43.
+                cluster.set_dp_behavior(DataPlaneBehavior::Reject {
+                    status: 503,
+                    reason: "Service Unavailable".to_string(),
+                    error_code_raw: Some(b"unsupported_configuration".to_vec()),
+                });
+                cluster.reset_counts();
+                let conf = format!(
+                    "wss::discovery=localhost:{};tls_roots={};connect_timeout=5000;",
+                    cluster.coord_port(),
+                    ca_path.display()
+                );
+                let mut err = ptr::null_mut();
+                assert!(line_sender_from_conf(utf8_raw(conf.as_bytes()), &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_managed_handshake_refused as u32,
+                    "msg: {msg}"
+                );
+                assert!(msg.is_ascii(), "error must be ASCII: {msg}");
+                assert!(msg.contains("status=503"), "missing status=503: {msg}");
+                assert!(
+                    msg.contains("retriable=false"),
+                    "missing retriable=false: {msg}"
+                );
+                assert!(
+                    msg.contains("error_code=unsupported_configuration"),
+                    "missing error_code: {msg}"
+                );
+                assert_eq!(
+                    cluster.dp_dials(),
+                    1,
+                    "503 unsupported_configuration must not retry"
+                );
+
+                // 2. Non-retriable 500 unsupported_configuration -> fails fast with code 43.
+                cluster.set_dp_behavior(DataPlaneBehavior::Reject {
+                    status: 500,
+                    reason: "Internal Server Error".to_string(),
+                    error_code_raw: Some(b"unsupported_configuration".to_vec()),
+                });
+                cluster.reset_counts();
+                err = ptr::null_mut();
+                assert!(line_sender_from_conf(utf8_raw(conf.as_bytes()), &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_managed_handshake_refused as u32
+                );
+                assert!(msg.contains("status=500"), "missing status=500: {msg}");
+                assert!(
+                    msg.contains("retriable=false"),
+                    "missing retriable=false: {msg}"
+                );
+                assert!(
+                    msg.contains("error_code=unsupported_configuration"),
+                    "missing error_code: {msg}"
+                );
+                assert_eq!(
+                    cluster.dp_dials(),
+                    1,
+                    "500 unsupported_configuration must not retry"
+                );
+
+                // 3. Non-retriable 400 with dirty non-ASCII and >128B X-QuestDB-Error-Code ->
+                // sanitized printable ASCII capped at 128 bytes.
+                let mut dirty_code = b"invalid_msg_\xc3\xa9_".to_vec();
+                dirty_code.extend(std::iter::repeat_n(b'z', 180));
+                cluster.set_dp_behavior(DataPlaneBehavior::Reject {
+                    status: 400,
+                    reason: "Bad Request".to_string(),
+                    error_code_raw: Some(dirty_code),
+                });
+                cluster.reset_counts();
+                err = ptr::null_mut();
+                assert!(line_sender_from_conf(utf8_raw(conf.as_bytes()), &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_managed_handshake_refused as u32
+                );
+                assert!(msg.is_ascii(), "must strip non-ASCII bytes: {msg}");
+                assert!(msg.contains("status=400"), "missing status=400: {msg}");
+                assert!(
+                    msg.contains("retriable=false"),
+                    "missing retriable=false: {msg}"
+                );
+                let ec_start = msg.find("error_code=").expect("missing error_code=") + 11;
+                let ec_end = msg[ec_start..]
+                    .find([',', ']'])
+                    .map_or(msg.len(), |i| ec_start + i);
+                let ec_val = &msg[ec_start..ec_end];
+                assert!(ec_val.starts_with("invalid_msg__"), "ec_val: {ec_val}");
+                assert_eq!(ec_val.len(), 128, "error_code must be capped at 128 B");
+                assert_eq!(cluster.dp_dials(), 1);
+
+                // 4a. Retriable 429 overloaded -> deterministically retries with a fresh
+                // coordinator lookup and succeeds when attempt 2 accepts.
+                cluster.set_dp_behavior(DataPlaneBehavior::Accept);
+                cluster.reset_counts();
+                cluster.set_dp_script([
+                    DataPlaneBehavior::Reject {
+                        status: 429,
+                        reason: "Too Many Requests".to_string(),
+                        error_code_raw: Some(b"overloaded".to_vec()),
+                    },
+                    DataPlaneBehavior::Accept,
+                ]);
+                err = ptr::null_mut();
+                let recovered_429 = line_sender_from_conf(utf8_raw(conf.as_bytes()), &mut err);
+                assert!(
+                    !recovered_429.is_null(),
+                    "429 overloaded must retry and succeed on attempt 2"
+                );
+                assert!(err.is_null());
+                assert_eq!(
+                    cluster.coord_lookups(),
+                    2,
+                    "retriable 429 must perform a fresh coordinator lookup before retrying"
+                );
+                assert_eq!(cluster.dp_dials(), 2);
+                line_sender_close(recovered_429);
+
+                // 4b. Persistent retriable 429 overloaded -> exhausts budget with code 43,
+                // status=429, retriable=true, error_code=overloaded.
+                cluster.set_dp_behavior(DataPlaneBehavior::Reject {
+                    status: 429,
+                    reason: "Too Many Requests".to_string(),
+                    error_code_raw: Some(b"overloaded".to_vec()),
+                });
+                cluster.reset_counts();
+                let short_conf = format!(
+                    "wss::discovery=localhost:{};tls_roots={};connect_timeout=400;",
+                    cluster.coord_port(),
+                    ca_path.display()
+                );
+                err = ptr::null_mut();
+                assert!(line_sender_from_conf(utf8_raw(short_conf.as_bytes()), &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_managed_handshake_refused as u32,
+                    "msg: {msg}"
+                );
+                assert!(msg.contains("status=429"), "missing status=429: {msg}");
+                assert!(
+                    msg.contains("retriable=true"),
+                    "missing retriable=true: {msg}"
+                );
+                assert!(
+                    msg.contains("error_code=overloaded"),
+                    "missing error_code=overloaded: {msg}"
+                );
+                assert!(
+                    cluster.coord_lookups() >= 2,
+                    "retriable 429 must retry with fresh coordinator lookup"
+                );
+
+                // 5a. Retriable HTTP 101 binding mismatch -> retries via fresh lookup and succeeds
+                // once the server echoes the matching binding.
+                cluster.set_dp_behavior(DataPlaneBehavior::Accept);
+                cluster.reset_counts();
+                cluster.set_dp_script([
+                    DataPlaneBehavior::MismatchEpoch101,
+                    DataPlaneBehavior::Accept,
+                ]);
+                err = ptr::null_mut();
+                let recovered_101 = line_sender_from_conf(utf8_raw(conf.as_bytes()), &mut err);
+                assert!(
+                    !recovered_101.is_null(),
+                    "retriable 101 mismatch must retry and succeed on attempt 2"
+                );
+                assert!(err.is_null());
+                assert_eq!(cluster.coord_lookups(), 2);
+                assert_eq!(cluster.dp_dials(), 2);
+                line_sender_close(recovered_101);
+
+                // 5b. Persistent HTTP 101 binding mismatch -> exhausts budget with code 43 and
+                // reports mismatch_field=epoch.
+                cluster.set_dp_behavior(DataPlaneBehavior::MismatchEpoch101);
+                cluster.reset_counts();
+                err = ptr::null_mut();
+                assert!(line_sender_from_conf(utf8_raw(short_conf.as_bytes()), &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_managed_handshake_refused as u32,
+                    "msg: {msg}"
+                );
+                assert!(msg.contains("status=101"), "missing status=101: {msg}");
+                assert!(
+                    msg.contains("retriable=true"),
+                    "missing retriable=true: {msg}"
+                );
+                assert!(
+                    msg.contains("error_code=binding_mismatch"),
+                    "missing error_code=binding_mismatch: {msg}"
+                );
+                assert!(
+                    msg.contains("mismatch_field=epoch"),
+                    "missing mismatch_field=epoch: {msg}"
+                );
+
+                // 6. Non-retriable HTTP 302 redirect -> fails fast with code 43, retriable=false.
+                cluster.set_dp_behavior(DataPlaneBehavior::Reject {
+                    status: 302,
+                    reason: "Found".to_string(),
+                    error_code_raw: Some(b"redirect_blocked".to_vec()),
+                });
+                cluster.reset_counts();
+                err = ptr::null_mut();
+                assert!(line_sender_from_conf(utf8_raw(conf.as_bytes()), &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_managed_handshake_refused as u32,
+                    "msg: {msg}"
+                );
+                assert!(msg.contains("status=302"), "missing status=302: {msg}");
+                assert!(
+                    msg.contains("retriable=false"),
+                    "missing retriable=false: {msg}"
+                );
+                assert!(
+                    msg.contains("error_code=redirect_blocked"),
+                    "missing error_code=redirect_blocked: {msg}"
+                );
+                assert_eq!(cluster.dp_dials(), 1, "3xx redirect must not retry");
+
+                // 6b. Wire oversized qwp_origin (> 2,048 B) fails closed before any QuestDB dial.
+                cluster.set_dp_behavior(DataPlaneBehavior::Accept);
+                cluster.set_coord_default(CoordReply::OversizedBinding);
+                cluster.reset_counts();
+                err = ptr::null_mut();
+                assert!(line_sender_from_conf(utf8_raw(conf.as_bytes()), &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_protocol_error as u32,
+                    "msg: {msg}"
+                );
+                assert_eq!(
+                    cluster.dp_dials(),
+                    0,
+                    "oversized wire binding must open 0 data-plane sockets"
+                );
+
+                // 6c. Pre-dial ManagedHandshakeRefused (no HTTP status) is unreachable over the
+                // wire via line_sender_from_conf (decode_primary_projection caps canonical JSON at
+                // 4,096 B and MAX_RESPONSE_HEADER_BYTES is compile-time 32,768), so directly pin
+                // the ErrorCode::ManagedHandshakeRefused -> 43 FFI enum bridge.
+                let pre_dial_err =
+                    Box::into_raw(Box::new(line_sender_error::from_error(Error::new(
+                        ErrorCode::ManagedHandshakeRefused,
+                        "Managed QWP handshake refused before dial",
+                    ))));
+                assert!(!questdb_error_is_raft_history_fork(pre_dial_err));
+                let (code, msg) = take_err_code_and_msg(pre_dial_err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_managed_handshake_refused as u32
+                );
+                assert!(!msg.is_empty());
+
+                // 7. Valid managed 101 via line_sender_opts_from_conf + line_sender_opts_token +
+                // line_sender_build: connects cleanly, keeps token off coordinator :9093, and
+                // rejects LocalDurable waits with InvalidApiCall.
+                cluster.set_coord_default(CoordReply::Active);
+                cluster.set_dp_behavior(DataPlaneBehavior::Accept);
+                cluster.reset_counts();
+                err = ptr::null_mut();
+                let opts = line_sender_opts_from_conf(utf8_raw(conf.as_bytes()), &mut err);
+                assert!(!opts.is_null());
+                assert!(err.is_null());
+                assert!(line_sender_opts_token(
+                    opts,
+                    utf8_raw(b"MANAGED_WRITE_BEARER_TOKEN"),
+                    &mut err,
+                ));
+                assert!(err.is_null());
+                let sender = line_sender_build(opts, &mut err);
+                line_sender_opts_free(opts);
+                assert!(!sender.is_null(), "managed line_sender_build must succeed");
+                assert!(err.is_null());
+                assert!(!cluster.coord_saw_forbidden_header());
+                assert!(!cluster.dp_saw_forbidden_header());
+                assert_eq!(
+                    cluster.last_dp_auth().as_deref(),
+                    Some("Bearer MANAGED_WRITE_BEARER_TOKEN")
+                );
+
+                // LocalDurable wait is rejected in discovery mode with InvalidApiCall.
+                assert!(!line_sender_qwpws_wait(
+                    sender,
+                    qwpws_ack_level_local_durable,
+                    1_000,
+                    &mut err,
+                ));
+                assert_eq!(
+                    take_err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+                line_sender_close(sender);
             }
         }
 
@@ -11163,6 +11742,925 @@ mod tests {
                     line_sender_error_code::line_sender_error_config_error as u32
                 );
                 line_sender_opts_free(tcp_opts);
+            }
+        }
+
+        #[test]
+        fn discovery_from_env_smoke_connects_and_enforces_guards() {
+            const CHILD_MODE_ENV: &str = "QUESTDB_TEST_DISCOVERY_FROM_ENV_CHILD_MODE";
+            const TEST_NAME: &str = "tests::discovery_ffi_guards::discovery_from_env_smoke_connects_and_enforces_guards";
+
+            if let Ok(mode) = std::env::var(CHILD_MODE_ENV) {
+                unsafe {
+                    match mode.as_str() {
+                        "opts_from_env" => {
+                            let mut err = ptr::null_mut();
+                            let opts = line_sender_opts_from_env(&mut err);
+                            if !err.is_null() {
+                                let (code, msg) = take_err_code_and_msg(err);
+                                panic!("line_sender_opts_from_env failed (code={code}): {msg}");
+                            }
+                            assert!(!opts.is_null(), "line_sender_opts_from_env returned NULL");
+                            let sender = line_sender_build(opts, &mut err);
+                            line_sender_opts_free(opts);
+                            if !err.is_null() {
+                                let (code, msg) = take_err_code_and_msg(err);
+                                panic!(
+                                    "line_sender_build(opts_from_env) failed (code={code}): {msg}"
+                                );
+                            }
+                            assert!(
+                                !sender.is_null(),
+                                "line_sender_build(opts_from_env) returned NULL"
+                            );
+                            line_sender_close(sender);
+                        }
+                        "sender_from_env" => {
+                            let mut err = ptr::null_mut();
+                            let sender = line_sender_from_env(&mut err);
+                            if !err.is_null() {
+                                let (code, msg) = take_err_code_and_msg(err);
+                                panic!("line_sender_from_env failed (code={code}): {msg}");
+                            }
+                            assert!(!sender.is_null(), "line_sender_from_env returned NULL");
+                            line_sender_close(sender);
+                        }
+                        "invalid_conf" => {
+                            let mut err = ptr::null_mut();
+                            assert!(line_sender_from_env(&mut err).is_null());
+                            let (code, msg) = take_err_code_and_msg(err);
+                            assert_eq!(
+                                code,
+                                line_sender_error_code::line_sender_error_config_error as u32
+                            );
+                            assert!(!msg.contains("ENV_SECRET_999"), "leaked secret: {msg}");
+                        }
+                        other => panic!("unexpected child mode: {other}"),
+                    }
+                }
+                return;
+            }
+
+            use super::managed_failover_test_support::{
+                CoordReply, DataPlaneBehavior, MockManagedCluster,
+            };
+
+            let run_child = |mode: &str, conf: &str| {
+                // Do not mutate process-global environment while other tests run.
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST_NAME, "--test-threads=1"])
+                    .env(CHILD_MODE_ENV, mode)
+                    .env("QDB_CLIENT_CONF", conf)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    output.status.success(),
+                    "child mode `{mode}` failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                    output.status
+                );
+                assert!(
+                    stdout.contains("1 passed"),
+                    "child mode `{mode}` did not run test:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                );
+            };
+
+            let cluster = MockManagedCluster::start();
+            cluster.set_coord_default(CoordReply::Active);
+            cluster.set_dp_behavior(DataPlaneBehavior::Accept);
+
+            let conf = format!(
+                "wss::discovery=localhost:{};tls_roots={};token=ENV_DISC_TOK_77;connect_timeout=5000;",
+                cluster.coord_port(),
+                cluster.ca_path().display()
+            );
+
+            // 1. line_sender_opts_from_env + line_sender_build activates managed discovery
+            // write mode and keeps the bearer token off the coordinator.
+            cluster.reset_counts();
+            run_child("opts_from_env", &conf);
+            assert!(cluster.dp_dials() >= 1);
+            assert!(!cluster.coord_saw_forbidden_header());
+            assert!(!cluster.dp_saw_forbidden_header());
+            assert_eq!(
+                cluster.last_dp_auth().as_deref(),
+                Some("Bearer ENV_DISC_TOK_77")
+            );
+
+            // 2. line_sender_from_env directly connects in discovery write mode.
+            cluster.reset_counts();
+            run_child("sender_from_env", &conf);
+            assert!(cluster.dp_dials() >= 1);
+            assert!(!cluster.coord_saw_forbidden_header());
+            assert!(!cluster.dp_saw_forbidden_header());
+            assert_eq!(
+                cluster.last_dp_auth().as_deref(),
+                Some("Bearer ENV_DISC_TOK_77")
+            );
+
+            // 3. Invalid discovery config in QDB_CLIENT_CONF fails with ConfigError and zero
+            // secret echo.
+            run_child(
+                "invalid_conf",
+                "ws::discovery=127.0.0.1:1;token=ENV_SECRET_999;",
+            );
+        }
+    }
+
+    pub(crate) mod managed_failover_test_support {
+        use super::{compute_accept, parse_header, read_request_until_blank};
+        use rustls_pki_types::pem::PemObject;
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+        use std::collections::VecDeque;
+        use std::io::{Read, Write};
+        use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+        use std::time::Duration;
+
+        const AUTH_ID: &str = "11111111-1111-4111-8111-111111111111";
+        const DB_ID: &str = "22222222-2222-4222-8222-222222222222";
+        const NODE_ID: &str = "33333333-3333-4333-8333-333333333333";
+        const STORAGE_NS: &str =
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        const INTENT_DIGEST: &str =
+            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+        pub(crate) struct AcceptCounterProbe {
+            addr: SocketAddr,
+            stop: Arc<AtomicBool>,
+            accepted: Arc<AtomicUsize>,
+            handle: Option<thread::JoinHandle<()>>,
+        }
+
+        impl AcceptCounterProbe {
+            pub(crate) fn bind() -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+                let addr = listener.local_addr().expect("probe addr");
+                let stop = Arc::new(AtomicBool::new(false));
+                let accepted = Arc::new(AtomicUsize::new(0));
+                let stop_t = Arc::clone(&stop);
+                let accepted_t = Arc::clone(&accepted);
+                let handle = thread::spawn(move || {
+                    while let Ok((stream, _)) = listener.accept() {
+                        if stop_t.load(Ordering::Acquire) {
+                            break;
+                        }
+                        accepted_t.fetch_add(1, Ordering::AcqRel);
+                        drop(stream);
+                    }
+                });
+                Self {
+                    addr,
+                    stop,
+                    accepted,
+                    handle: Some(handle),
+                }
+            }
+
+            pub(crate) fn port(&self) -> u16 {
+                self.addr.port()
+            }
+
+            pub(crate) fn accepted(&self) -> usize {
+                self.accepted.load(Ordering::Acquire)
+            }
+        }
+
+        impl Drop for AcceptCounterProbe {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        pub(crate) enum CoordReply {
+            Active,
+            NoActive,
+            BindingRefused,
+            OversizedBinding,
+        }
+
+        #[derive(Clone, Debug)]
+        pub(crate) enum DataPlaneBehavior {
+            Accept,
+            Reject {
+                status: u16,
+                reason: String,
+                error_code_raw: Option<Vec<u8>>,
+            },
+            MismatchEpoch101,
+        }
+
+        struct ClusterState {
+            dp_port: u16,
+            next_index: u64,
+            coord_default: CoordReply,
+            coord_script: VecDeque<CoordReply>,
+            dp_behavior: DataPlaneBehavior,
+            dp_script: VecDeque<DataPlaneBehavior>,
+            last_dp_auth: Option<String>,
+        }
+
+        pub(crate) struct MockManagedCluster {
+            coord_addr: SocketAddr,
+            coord_v6_addr: Option<SocketAddr>,
+            dp_addr: SocketAddr,
+            ca_path: PathBuf,
+            stop: Arc<AtomicBool>,
+            state: Arc<Mutex<ClusterState>>,
+            coord_lookups: Arc<AtomicUsize>,
+            dp_dials: Arc<AtomicUsize>,
+            coord_forbidden: Arc<AtomicBool>,
+            dp_forbidden: Arc<AtomicBool>,
+            coord_handle: Option<thread::JoinHandle<()>>,
+            coord_v6_handle: Option<thread::JoinHandle<()>>,
+            dp_handle: Option<thread::JoinHandle<()>>,
+        }
+
+        fn bind_dual_loopback() -> (TcpListener, Option<TcpListener>) {
+            for _ in 0..8 {
+                let v4 = TcpListener::bind("127.0.0.1:0").expect("bind coord v4");
+                let port = v4.local_addr().expect("coord v4 addr").port();
+                match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+                    Ok(v6) => return (v4, Some(v6)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                    Err(_) => return (v4, None),
+                }
+            }
+            (
+                TcpListener::bind("127.0.0.1:0").expect("bind coord v4 fallback"),
+                None,
+            )
+        }
+
+        impl MockManagedCluster {
+            pub(crate) fn start() -> Self {
+                let mut cert_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+                cert_dir.pop();
+                cert_dir.push("tls_certs");
+                let cert_bytes =
+                    std::fs::read(cert_dir.join("server.crt")).expect("read server.crt");
+                let key_bytes =
+                    std::fs::read(cert_dir.join("server.key")).expect("read server.key");
+                let ca_path = cert_dir.join("server_rootCA.pem");
+
+                let certs: Vec<CertificateDer<'static>> =
+                    CertificateDer::pem_slice_iter(&cert_bytes)
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .expect("parse server.crt");
+                let key = PrivateKeyDer::from_pem_slice(&key_bytes).expect("parse server.key");
+                let tls_cfg = Arc::new(
+                    rustls::ServerConfig::builder_with_provider(Arc::new(
+                        rustls::crypto::aws_lc_rs::default_provider(),
+                    ))
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .expect("TLS 1.3")
+                    .with_no_client_auth()
+                    .with_single_cert(certs, key)
+                    .expect("server cert/key"),
+                );
+
+                // Bind both 127.0.0.1 and [::1] on the same coordinator port so dual-stack
+                // `localhost` resolution connects immediately on Windows and POSIX.
+                let (coord_listener, coord_v6_listener) = bind_dual_loopback();
+                let coord_addr = coord_listener.local_addr().expect("coord addr");
+                let coord_v6_addr = coord_v6_listener.as_ref().and_then(|l| l.local_addr().ok());
+                let dp_listener = TcpListener::bind("127.0.0.1:0").expect("bind dp");
+                let dp_addr = dp_listener.local_addr().expect("dp addr");
+
+                let stop = Arc::new(AtomicBool::new(false));
+                let state = Arc::new(Mutex::new(ClusterState {
+                    dp_port: dp_addr.port(),
+                    next_index: 1,
+                    coord_default: CoordReply::Active,
+                    coord_script: VecDeque::new(),
+                    dp_behavior: DataPlaneBehavior::Accept,
+                    dp_script: VecDeque::new(),
+                    last_dp_auth: None,
+                }));
+                let coord_lookups = Arc::new(AtomicUsize::new(0));
+                let dp_dials = Arc::new(AtomicUsize::new(0));
+                let coord_forbidden = Arc::new(AtomicBool::new(false));
+                let dp_forbidden = Arc::new(AtomicBool::new(false));
+
+                let spawn_coord_accept = |listener: TcpListener| {
+                    let stop = Arc::clone(&stop);
+                    let tls_cfg = Arc::clone(&tls_cfg);
+                    let state = Arc::clone(&state);
+                    let lookups = Arc::clone(&coord_lookups);
+                    let forbidden = Arc::clone(&coord_forbidden);
+                    thread::spawn(move || {
+                        let mut workers = Vec::new();
+                        while let Ok((tcp, _)) = listener.accept() {
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let stop_w = Arc::clone(&stop);
+                            let tls_cfg_w = Arc::clone(&tls_cfg);
+                            let state_w = Arc::clone(&state);
+                            let lookups_w = Arc::clone(&lookups);
+                            let forbidden_w = Arc::clone(&forbidden);
+                            workers.push(thread::spawn(move || {
+                                handle_coord_conn(
+                                    tcp,
+                                    tls_cfg_w,
+                                    stop_w,
+                                    state_w,
+                                    lookups_w,
+                                    forbidden_w,
+                                );
+                            }));
+                        }
+                        for w in workers {
+                            let _ = w.join();
+                        }
+                    })
+                };
+                let coord_handle = spawn_coord_accept(coord_listener);
+                let coord_v6_handle = coord_v6_listener.map(spawn_coord_accept);
+
+                let dp_handle = {
+                    let stop = Arc::clone(&stop);
+                    let tls_cfg = Arc::clone(&tls_cfg);
+                    let state = Arc::clone(&state);
+                    let dials = Arc::clone(&dp_dials);
+                    let forbidden = Arc::clone(&dp_forbidden);
+                    thread::spawn(move || {
+                        let mut workers = Vec::new();
+                        while let Ok((tcp, _)) = dp_listener.accept() {
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            dials.fetch_add(1, Ordering::AcqRel);
+                            let stop_w = Arc::clone(&stop);
+                            let tls_cfg_w = Arc::clone(&tls_cfg);
+                            let state_w = Arc::clone(&state);
+                            let forbidden_w = Arc::clone(&forbidden);
+                            workers.push(thread::spawn(move || {
+                                handle_dp_conn(tcp, tls_cfg_w, stop_w, state_w, forbidden_w);
+                            }));
+                        }
+                        for w in workers {
+                            let _ = w.join();
+                        }
+                    })
+                };
+
+                Self {
+                    coord_addr,
+                    coord_v6_addr,
+                    dp_addr,
+                    ca_path,
+                    stop,
+                    state,
+                    coord_lookups,
+                    dp_dials,
+                    coord_forbidden,
+                    dp_forbidden,
+                    coord_handle: Some(coord_handle),
+                    coord_v6_handle,
+                    dp_handle: Some(dp_handle),
+                }
+            }
+
+            pub(crate) fn coord_port(&self) -> u16 {
+                self.coord_addr.port()
+            }
+
+            pub(crate) fn ca_path(&self) -> &PathBuf {
+                &self.ca_path
+            }
+
+            pub(crate) fn set_coord_default(&self, reply: CoordReply) {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.coord_default = reply;
+            }
+
+            pub(crate) fn set_coord_script(&self, replies: impl IntoIterator<Item = CoordReply>) {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.coord_script = replies.into_iter().collect();
+            }
+
+            pub(crate) fn set_dp_behavior(&self, behavior: DataPlaneBehavior) {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.dp_behavior = behavior;
+            }
+
+            pub(crate) fn set_dp_script(
+                &self,
+                behaviors: impl IntoIterator<Item = DataPlaneBehavior>,
+            ) {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.dp_script = behaviors.into_iter().collect();
+            }
+
+            pub(crate) fn reset_counts(&self) {
+                self.coord_lookups.store(0, Ordering::Release);
+                self.dp_dials.store(0, Ordering::Release);
+                self.coord_forbidden.store(false, Ordering::Release);
+                self.dp_forbidden.store(false, Ordering::Release);
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.last_dp_auth = None;
+                st.coord_script.clear();
+                st.dp_script.clear();
+            }
+
+            pub(crate) fn coord_lookups(&self) -> usize {
+                self.coord_lookups.load(Ordering::Acquire)
+            }
+
+            pub(crate) fn dp_dials(&self) -> usize {
+                self.dp_dials.load(Ordering::Acquire)
+            }
+
+            pub(crate) fn coord_saw_forbidden_header(&self) -> bool {
+                self.coord_forbidden.load(Ordering::Acquire)
+            }
+
+            pub(crate) fn dp_saw_forbidden_header(&self) -> bool {
+                self.dp_forbidden.load(Ordering::Acquire)
+            }
+
+            pub(crate) fn last_dp_auth(&self) -> Option<String> {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .last_dp_auth
+                    .clone()
+            }
+        }
+
+        impl Drop for MockManagedCluster {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                let _ = TcpStream::connect_timeout(&self.coord_addr, Duration::from_millis(200));
+                if let Some(v6_addr) = self.coord_v6_addr {
+                    let _ = TcpStream::connect_timeout(&v6_addr, Duration::from_millis(200));
+                }
+                let _ = TcpStream::connect_timeout(&self.dp_addr, Duration::from_millis(200));
+                if let Some(h) = self.coord_handle.take() {
+                    let _ = h.join();
+                }
+                if let Some(h) = self.coord_v6_handle.take() {
+                    let _ = h.join();
+                }
+                if let Some(h) = self.dp_handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        fn binding_json(dp_port: u16, epoch: u64, extra_path: &str) -> String {
+            format!(
+                r#"{{"active_intent":{{"intent_digest":"{INTENT_DIGEST}","operation_id":"op-1"}},"database_id":"{DB_ID}","endpoint_revision":"1","epoch":"{epoch}","grant":{{"operation_id":"op-1","order":"1","owner":{{"generation":"1","node_id":"{NODE_ID}"}}}},"qwp_origin":"wss://127.0.0.1:{dp_port}/{extra_path}","scope":{{"authority_id":"{AUTH_ID}","cluster":"prod","storage_namespace":"{STORAGE_NS}"}},"tls_identity":"localhost"}}"#
+            )
+        }
+
+        fn projection_json(dp_port: u16, reply: &CoordReply) -> (Option<&'static str>, String) {
+            match reply {
+                CoordReply::Active => {
+                    let binding = binding_json(dp_port, 1, "");
+                    (
+                        Some(DB_ID),
+                        format!(
+                            r#"{{"primary":{{"binding":{binding},"outcome":"active"}},"servers":[{{"endpoint_revision":"1","generation":"1","node_id":"{NODE_ID}","qwp_origin":"wss://127.0.0.1:{dp_port}/","read_ready":true,"role":"primary","tls_identity":"localhost","zone":null}}]}}"#
+                        ),
+                    )
+                }
+                CoordReply::OversizedBinding => {
+                    let huge = "a".repeat(4_200);
+                    let binding = binding_json(dp_port, 1, &huge);
+                    (
+                        Some(DB_ID),
+                        format!(
+                            r#"{{"primary":{{"binding":{binding},"outcome":"active"}},"servers":[{{"endpoint_revision":"1","generation":"1","node_id":"{NODE_ID}","qwp_origin":"wss://127.0.0.1:{dp_port}/{huge}","read_ready":true,"role":"primary","tls_identity":"localhost","zone":null}}]}}"#
+                        ),
+                    )
+                }
+                CoordReply::NoActive => (
+                    Some(DB_ID),
+                    r#"{"primary":{"outcome":"no_active","reason":"boot_pending"},"servers":[]}"#
+                        .to_string(),
+                ),
+                CoordReply::BindingRefused => (
+                    Some(DB_ID),
+                    r#"{"primary":{"outcome":"binding_refused","reason":"catchup_refused"},"servers":[]}"#
+                        .to_string(),
+                ),
+            }
+        }
+
+        fn cursor_json(db_id: Option<&str>, index: u64) -> String {
+            let db = match db_id {
+                Some(id) => format!(r#""{id}""#),
+                None => "null".to_string(),
+            };
+            format!(
+                r#"{{"authority_id":"{AUTH_ID}","database_id":{db},"index":"{index}","leader_id":"1","term":"1"}}"#
+            )
+        }
+
+        fn extract_json_str(payload: &str, key: &str) -> Option<String> {
+            let needle = format!(r#""{key}":"#);
+            let start = payload.find(&needle)? + needle.len();
+            let rest = payload[start..].trim_start();
+            let rest = rest.strip_prefix('"')?;
+            let end = rest.find('"')?;
+            Some(rest[..end].to_string())
+        }
+
+        fn encode_server_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(payload.len() + 10);
+            out.push(0x80 | (opcode & 0x0F));
+            let len = payload.len();
+            if len < 126 {
+                out.push(len as u8);
+            } else if len <= u16::MAX as usize {
+                out.push(126);
+                out.extend_from_slice(&(len as u16).to_be_bytes());
+            } else {
+                out.push(127);
+                out.extend_from_slice(&(len as u64).to_be_bytes());
+            }
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn read_exact_until_stop<R: Read>(
+            r: &mut R,
+            mut dst: &mut [u8],
+            stop: &AtomicBool,
+        ) -> std::io::Result<()> {
+            while !dst.is_empty() {
+                match r.read(dst) {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "eof mid-frame",
+                        ));
+                    }
+                    Ok(n) => dst = &mut dst[n..],
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        if stop.load(Ordering::Acquire) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "stopped",
+                            ));
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+
+        fn read_client_ws_frame<R: Read>(
+            r: &mut R,
+            stop: &AtomicBool,
+        ) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+            let mut hdr = [0u8; 2];
+            loop {
+                match r.read(&mut hdr[..1]) {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "eof",
+                        ));
+                    }
+                    Ok(_) => break,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            read_exact_until_stop(r, &mut hdr[1..], stop)?;
+            let opcode = hdr[0] & 0x0F;
+            let masked = (hdr[1] & 0x80) != 0;
+            let mut len = (hdr[1] & 0x7F) as u64;
+            if len == 126 {
+                let mut ext = [0u8; 2];
+                read_exact_until_stop(r, &mut ext, stop)?;
+                len = u16::from_be_bytes(ext) as u64;
+            } else if len == 127 {
+                let mut ext = [0u8; 8];
+                read_exact_until_stop(r, &mut ext, stop)?;
+                len = u64::from_be_bytes(ext);
+            }
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                read_exact_until_stop(r, &mut m, stop)?;
+                Some(m)
+            } else {
+                None
+            };
+            let mut buf = vec![0u8; len as usize];
+            if !buf.is_empty() {
+                read_exact_until_stop(r, &mut buf, stop)?;
+            }
+            if let Some(m) = mask {
+                for (i, b) in buf.iter_mut().enumerate() {
+                    *b ^= m[i & 3];
+                }
+            }
+            Ok(Some((opcode, buf)))
+        }
+
+        fn base64url_encode_unpadded(input: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+            let mut i = 0;
+            while i + 3 <= input.len() {
+                let n = ((input[i] as u32) << 16)
+                    | ((input[i + 1] as u32) << 8)
+                    | (input[i + 2] as u32);
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                out.push(TABLE[((n >> 6) & 63) as usize] as char);
+                out.push(TABLE[(n & 63) as usize] as char);
+                i += 3;
+            }
+            let rem = input.len() - i;
+            if rem == 1 {
+                let n = (input[i] as u32) << 16;
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            } else if rem == 2 {
+                let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            }
+            out
+        }
+
+        fn handle_coord_conn(
+            mut tcp: TcpStream,
+            tls_cfg: Arc<rustls::ServerConfig>,
+            stop: Arc<AtomicBool>,
+            state: Arc<Mutex<ClusterState>>,
+            lookups: Arc<AtomicUsize>,
+            forbidden: Arc<AtomicBool>,
+        ) {
+            let _ = tcp.set_nodelay(true);
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+            let Ok(mut conn) = rustls::ServerConnection::new(tls_cfg) else {
+                return;
+            };
+            while conn.is_handshaking() {
+                if conn.complete_io(&mut tcp).is_err() {
+                    return;
+                }
+            }
+            let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+            let Ok(req_bytes) = read_request_until_blank(&mut tls) else {
+                return;
+            };
+            let req = String::from_utf8_lossy(&req_bytes);
+            for line in req.lines().skip(1) {
+                if let Some((name, _)) = line.split_once(':') {
+                    let lower = name.trim().to_ascii_lowercase();
+                    if lower == "authorization" || lower.starts_with("x-qwp-") {
+                        forbidden.store(true, Ordering::Release);
+                    }
+                }
+            }
+            let Some(ws_key) = parse_header(&req, "Sec-WebSocket-Key") else {
+                return;
+            };
+            let accept = compute_accept(&ws_key);
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\
+                 X-QuestDB-Authority: {AUTH_ID}\r\n\
+                 \r\n"
+            );
+            if tls.write_all(response.as_bytes()).is_err() || tls.flush().is_err() {
+                return;
+            }
+            while conn.wants_write() {
+                if conn.write_tls(&mut tcp).is_err() {
+                    return;
+                }
+            }
+            let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
+            while !stop.load(Ordering::Acquire) {
+                let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+                match read_client_ws_frame(&mut tls, &stop) {
+                    Ok(Some((0x01, payload))) => {
+                        let text = String::from_utf8_lossy(&payload);
+                        let req_id =
+                            extract_json_str(&text, "request_id").unwrap_or_else(|| "1".into());
+                        let is_watch = text.contains("\"resume_after\":");
+                        if !is_watch {
+                            lookups.fetch_add(1, Ordering::AcqRel);
+                            let (dp_port, index, reply) = {
+                                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                let r = st
+                                    .coord_script
+                                    .pop_front()
+                                    .unwrap_or_else(|| st.coord_default.clone());
+                                let idx = st.next_index;
+                                st.next_index = st.next_index.saturating_add(1);
+                                (st.dp_port, idx, r)
+                            };
+                            let (db_id, proj) = projection_json(dp_port, &reply);
+                            let cur = cursor_json(db_id, index);
+                            let body = format!(
+                                r#"{{"cursor":{cur},"format":"mc/1","outcome":"ok","projection":{proj},"reason":"none","request_id":"{req_id}"}}"#
+                            );
+                            let frame = encode_server_ws_frame(0x01, body.as_bytes());
+                            let _ = tls.write_all(&frame);
+                            let _ = tls.flush();
+                            conn.send_close_notify();
+                            while conn.wants_write() {
+                                if conn.write_tls(&mut tcp).is_err() {
+                                    break;
+                                }
+                            }
+                            break;
+                        } else {
+                            let (dp_port, index, reply) = {
+                                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                let idx = st.next_index;
+                                st.next_index = st.next_index.saturating_add(1);
+                                (st.dp_port, idx, st.coord_default.clone())
+                            };
+                            let (db_id, proj) = projection_json(dp_port, &reply);
+                            let cur = cursor_json(db_id, index);
+                            let body = format!(
+                                r#"{{"cursor":{cur},"format":"mc/1","kind":"snapshot","projection":{proj},"request_id":"{req_id}"}}"#
+                            );
+                            let frame = encode_server_ws_frame(0x01, body.as_bytes());
+                            if tls.write_all(&frame).is_err() || tls.flush().is_err() {
+                                break;
+                            }
+                            while conn.wants_write() {
+                                if conn.write_tls(&mut tcp).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some((0x09, payload))) => {
+                        let pong = encode_server_ws_frame(0x0A, &payload);
+                        let _ = tls.write_all(&pong);
+                        let _ = tls.flush();
+                    }
+                    Ok(Some((0x08, _))) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+
+        fn handle_dp_conn(
+            mut tcp: TcpStream,
+            tls_cfg: Arc<rustls::ServerConfig>,
+            stop: Arc<AtomicBool>,
+            state: Arc<Mutex<ClusterState>>,
+            forbidden: Arc<AtomicBool>,
+        ) {
+            let _ = tcp.set_nodelay(true);
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+            let Ok(mut conn) = rustls::ServerConnection::new(tls_cfg) else {
+                return;
+            };
+            while conn.is_handshaking() {
+                if conn.complete_io(&mut tcp).is_err() {
+                    return;
+                }
+            }
+            let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+            let Ok(req_bytes) = read_request_until_blank(&mut tls) else {
+                return;
+            };
+            let req = String::from_utf8_lossy(&req_bytes);
+            for line in req.lines().skip(1) {
+                if let Some((name, _)) = line.split_once(':') {
+                    let lower = name.trim().to_ascii_lowercase();
+                    if lower == "x-questdb-identity" || lower == "x-questdb-authority" {
+                        forbidden.store(true, Ordering::Release);
+                    }
+                }
+            }
+            let auth = parse_header(&req, "Authorization");
+            let (dp_port, behavior) = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.last_dp_auth = auth;
+                let beh = st
+                    .dp_script
+                    .pop_front()
+                    .unwrap_or_else(|| st.dp_behavior.clone());
+                (st.dp_port, beh)
+            };
+            let Some(ws_key) = parse_header(&req, "Sec-WebSocket-Key") else {
+                return;
+            };
+            let accept = compute_accept(&ws_key);
+            match behavior {
+                DataPlaneBehavior::Reject {
+                    status,
+                    reason,
+                    error_code_raw,
+                } => {
+                    let mut resp = format!("HTTP/1.1 {status} {reason}\r\n").into_bytes();
+                    if let Some(ec) = error_code_raw {
+                        resp.extend_from_slice(b"X-QuestDB-Error-Code: ");
+                        resp.extend_from_slice(&ec);
+                        resp.extend_from_slice(b"\r\n");
+                    }
+                    resp.extend_from_slice(b"Content-Length: 0\r\n\r\n");
+                    let _ = tls.write_all(&resp);
+                    let _ = tls.flush();
+                    conn.send_close_notify();
+                    while conn.wants_write() {
+                        if conn.write_tls(&mut tcp).is_err() {
+                            break;
+                        }
+                    }
+                }
+                DataPlaneBehavior::MismatchEpoch101 => {
+                    let mutated_json = binding_json(dp_port, 2, "");
+                    let mutated_b64 = base64url_encode_unpadded(mutated_json.as_bytes());
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\n\
+                         Upgrade: websocket\r\n\
+                         Connection: Upgrade\r\n\
+                         Sec-WebSocket-Accept: {accept}\r\n\
+                         X-QWP-Managed-Format: mc/1\r\n\
+                         X-QWP-Durable-Ack: enabled\r\n\
+                         X-QWP-Managed-Binding: {mutated_b64}\r\n\
+                         \r\n"
+                    );
+                    let _ = tls.write_all(resp.as_bytes());
+                    let _ = tls.flush();
+                    conn.send_close_notify();
+                    while conn.wants_write() {
+                        if conn.write_tls(&mut tcp).is_err() {
+                            break;
+                        }
+                    }
+                }
+                DataPlaneBehavior::Accept => {
+                    let Some(binding) = parse_header(&req, "X-QWP-Managed-Binding") else {
+                        return;
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\n\
+                         Upgrade: websocket\r\n\
+                         Connection: Upgrade\r\n\
+                         Sec-WebSocket-Accept: {accept}\r\n\
+                         X-QWP-Managed-Format: mc/1\r\n\
+                         X-QWP-Durable-Ack: enabled\r\n\
+                         X-QWP-Managed-Binding: {binding}\r\n\
+                         X-QWP-Version: 1\r\n\
+                         \r\n"
+                    );
+                    if tls.write_all(resp.as_bytes()).is_err() || tls.flush().is_err() {
+                        return;
+                    }
+                    let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
+                    while !stop.load(Ordering::Acquire) {
+                        let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+                        match read_client_ws_frame(&mut tls, &stop) {
+                            Ok(Some((0x09, payload))) => {
+                                let pong = encode_server_ws_frame(0x0A, &payload);
+                                let _ = tls.write_all(&pong);
+                                let _ = tls.flush();
+                            }
+                            Ok(Some((0x08, _))) => break,
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
             }
         }
     }

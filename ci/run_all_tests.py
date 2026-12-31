@@ -92,6 +92,7 @@ def run_cpp_tests():
     cpp_tests = [
         'test_line_sender',
         'test_discovery',
+        'test_managed_failover',
         'test_reader_offline',
         'test_reader_mock',
         'test_reader_static_exit',
