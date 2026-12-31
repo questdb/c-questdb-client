@@ -7486,16 +7486,19 @@ mod tests {
             assert_eq!(err.code(), ErrorCode::ConfigError);
 
             // `Reader::from_conf` wraps its temporary `ReaderConfig` in `ZeroizingReaderConfig`
-            // and returns an error cleanly when dialing a closed port.
-            let dead_port = {
-                let l = TcpListener::bind("127.0.0.1:0").unwrap();
-                l.local_addr().unwrap().port()
-            };
+            // and returns an error cleanly when the peer closes immediately on accept
+            // (avoids Windows' ~1-2s loopback SYN-retransmit delay racing connect_timeout).
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let peer = std::thread::spawn(move || {
+                let _ = listener.accept();
+            });
             let err = Reader::from_conf(format!(
-                "ws::addr=127.0.0.1:{dead_port};username=alice;password=s3cr3t;connect_timeout=200;"
+                "ws::addr=127.0.0.1:{port};username=alice;password=s3cr3t;connect_timeout=5000;"
             ))
             .err()
-            .expect("closed port must fail");
+            .expect("immediate EOF must fail");
+            let _ = peer.join();
             assert_eq!(err.code(), ErrorCode::SocketError);
         }
     }

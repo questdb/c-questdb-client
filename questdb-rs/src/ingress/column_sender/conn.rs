@@ -2403,7 +2403,16 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         let client = TcpStream::connect(addr).expect("connect");
         let (server, _) = listener.accept().expect("accept");
+        let _ = client.set_nodelay(true);
+        let _ = server.set_nodelay(true);
         (client, server)
+    }
+
+    fn plain_tcp(conn: &ColumnConn) -> &std::net::TcpStream {
+        match conn.stream.as_ref().expect("live transport") {
+            WsStream::Plain(tcp) => tcp.tcp(),
+            WsStream::Tls(_) => panic!("expected plain WsStream"),
+        }
     }
 
     fn ws_binary_frame(payload: &[u8]) -> Vec<u8> {
@@ -2714,13 +2723,12 @@ mod tests {
     #[test]
     fn monotonic_request_timeout_expires_under_continuous_ping_pong_chatter() {
         use crate::ws::nosigpipe::NoSigpipeTcp;
-        use std::net::{TcpListener, TcpStream};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::mpsc;
         use std::thread;
 
         // Exercise all three paths:
-        // 1. Phase 1 (AckLevel::Ok, recv_qwp_response) with peer sending Ping/Pong every 15ms.
+        // 1. Phase 1 (AckLevel::Ok, recv_qwp_response) under continuous Ping/Pong chatter.
         // 2. Phase 2 (AckLevel::Durable, keepalive = 0 -> recv_qwp_response) under Ping/Pong chatter.
         // 3. Phase 2 (AckLevel::Durable, keepalive = 35ms -> recv_durable_response + empty PINGs)
         //    under Ping/Pong chatter.
@@ -2729,31 +2737,81 @@ mod tests {
             (true, AckLevel::Durable, Duration::ZERO),
             (true, AckLevel::Durable, Duration::from_millis(35)),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-            let client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
-            let (server, _) = listener.accept().expect("accept");
+            let (client, mut server) = loopback_pair();
+            let ping_frame = [0x89u8, 2, b'h', b'b'];
+            let pong_frame = [0x8Au8, 0];
 
             let stop = Arc::new(AtomicBool::new(false));
             let sent_controls = Arc::new(AtomicUsize::new(0));
+            let client_pongs = Arc::new(AtomicUsize::new(0));
             let client_pings = Arc::new(AtomicUsize::new(0));
 
-            let reader_sock = server.try_clone().expect("clone server");
-            let stop_reader = Arc::clone(&stop);
-            let client_pings_reader = Arc::clone(&client_pings);
-            let reader_thread = thread::spawn(move || {
-                let mut reader = reader_sock;
-                let _ = reader.set_read_timeout(Some(Duration::from_millis(50)));
+            // Prime initial bytes before starting the worker so the timeout window never
+            // races thread spawn. For keepalive > 0, send only OK upfront so Phase 2 sees an
+            // empty buffer on entry and deterministically emits its first keepalive PING;
+            // the peer starts Ping/Pong chatter as soon as that PING arrives.
+            if send_ok {
+                server
+                    .write_all(&ws_ok_frame(0, &[("t", 1)]))
+                    .expect("write initial ok");
+            }
+            if keepalive.is_zero() {
+                server.write_all(&ping_frame).expect("write initial ping");
+                server.write_all(&pong_frame).expect("write initial pong");
+                sent_controls.fetch_add(2, Ordering::Relaxed);
+            }
+
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let stop_peer = Arc::clone(&stop);
+            let sent_controls_peer = Arc::clone(&sent_controls);
+            let client_pongs_peer = Arc::clone(&client_pongs);
+            let client_pings_peer = Arc::clone(&client_pings);
+            let peer_thread = thread::spawn(move || {
+                let _ = server.set_read_timeout(Some(Duration::from_millis(50)));
+                let _ = server.set_write_timeout(Some(Duration::from_millis(100)));
+                let _ = ready_tx.send(());
                 let mut hdr = [0u8; 2];
-                while !stop_reader.load(Ordering::Relaxed) {
-                    match reader.read_exact(&mut hdr) {
+                // Always drain until EOF/error so frames written before conn drops its socket
+                // are observed; only check `stop` on read timeouts.
+                loop {
+                    match server.read_exact(&mut hdr) {
                         Ok(()) => {
                             let len = (hdr[1] & 0x7f) as usize;
                             let mut rest = vec![0u8; 4 + len];
-                            if reader.read_exact(&mut rest).is_err() {
+                            if server.read_exact(&mut rest).is_err() {
                                 break;
                             }
-                            if hdr[0] & 0x0f == 0x9 {
-                                client_pings_reader.fetch_add(1, Ordering::Relaxed);
+                            match hdr[0] & 0x0f {
+                                0x9 => {
+                                    client_pings_peer.fetch_add(1, Ordering::Relaxed);
+                                    if sent_controls_peer.load(Ordering::Relaxed) == 0
+                                        && !stop_peer.load(Ordering::Relaxed)
+                                    {
+                                        if server.write_all(&ping_frame).is_err()
+                                            || server.write_all(&pong_frame).is_err()
+                                        {
+                                            break;
+                                        }
+                                        sent_controls_peer.fetch_add(2, Ordering::Relaxed);
+                                    }
+                                }
+                                0xA => {
+                                    client_pongs_peer.fetch_add(1, Ordering::Relaxed);
+                                    if !stop_peer.load(Ordering::Relaxed) {
+                                        // Brief gap lets recv_durable_response's non-blocking
+                                        // drain hit WouldBlock so keepalive checks stay active.
+                                        thread::sleep(Duration::from_millis(5));
+                                        if !stop_peer.load(Ordering::Relaxed) {
+                                            if server.write_all(&ping_frame).is_err()
+                                                || server.write_all(&pong_frame).is_err()
+                                            {
+                                                break;
+                                            }
+                                            sent_controls_peer.fetch_add(2, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         Err(e)
@@ -2762,54 +2820,22 @@ mod tests {
                                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                             ) =>
                         {
-                            continue;
+                            if stop_peer.load(Ordering::Relaxed) {
+                                break;
+                            }
                         }
                         Err(_) => break,
                     }
                 }
             });
-
-            let stop_writer = Arc::clone(&stop);
-            let sent_controls_writer = Arc::clone(&sent_controls);
-            let writer_thread = thread::spawn(move || {
-                let mut writer = server;
-                if send_ok {
-                    let mut ok = vec![QWP_STATUS_OK];
-                    ok.extend_from_slice(&0u64.to_le_bytes());
-                    ok.extend_from_slice(&1u16.to_le_bytes());
-                    ok.extend_from_slice(&1u16.to_le_bytes());
-                    ok.push(b't');
-                    ok.extend_from_slice(&1i64.to_le_bytes());
-                    let mut frame = vec![0x82u8, ok.len() as u8];
-                    frame.extend_from_slice(&ok);
-                    if writer.write_all(&frame).is_err() {
-                        return;
-                    }
-                }
-                let ping_frame = [0x89u8, 2, b'h', b'b'];
-                let pong_frame = [0x8Au8, 0];
-                let mut i = 0usize;
-                while !stop_writer.load(Ordering::Relaxed) {
-                    let frame: &[u8] = if i.is_multiple_of(2) {
-                        &ping_frame
-                    } else {
-                        &pong_frame
-                    };
-                    if writer.write_all(frame).is_err() {
-                        break;
-                    }
-                    sent_controls_writer.fetch_add(1, Ordering::Relaxed);
-                    i += 1;
-                    thread::sleep(Duration::from_millis(15));
-                }
-            });
+            ready_rx.recv().expect("peer thread ready");
 
             let mut conn = ColumnConn::for_test(
                 WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
                 DurableAckTiers::LegacyReplicated,
             );
             conn.is_discovery = true;
-            conn.request_timeout = Duration::from_millis(180);
+            conn.request_timeout = Duration::from_millis(250);
             conn.durable_ack_keepalive_interval = keepalive;
             conn.push_pending(0);
 
@@ -2833,8 +2859,7 @@ mod tests {
             let outcome = rx.recv_timeout(Duration::from_secs(5));
             stop.store(true, Ordering::Relaxed);
             let _ = worker.join();
-            let _ = writer_thread.join();
-            let _ = reader_thread.join();
+            let _ = peer_thread.join();
 
             let (err_opt, elapsed, must_close, transport_dead, stream_dropped) =
                 outcome.expect("sync_all_acks hung under continuous Ping/Pong chatter");
@@ -2849,12 +2874,15 @@ mod tests {
             assert!(transport_dead, "timeout must latch transport_dead");
             assert!(stream_dropped, "timeout must drop transport immediately");
             assert!(
-                elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(3),
+                elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(3),
                 "unexpected timeout elapsed {elapsed:?} (send_ok={send_ok}, keepalive={keepalive:?})"
             );
             assert!(
-                sent_controls.load(Ordering::Relaxed) >= 3,
-                "peer must have sent multiple Ping/Pong frames to exercise chatter path"
+                sent_controls.load(Ordering::Relaxed) >= 4
+                    && client_pongs.load(Ordering::Relaxed) >= 2,
+                "expected multiple Ping/Pong rounds processed (sent_controls={}, client_pongs={}, send_ok={send_ok}, keepalive={keepalive:?})",
+                sent_controls.load(Ordering::Relaxed),
+                client_pongs.load(Ordering::Relaxed)
             );
             if !keepalive.is_zero() {
                 assert!(
@@ -3401,7 +3429,6 @@ mod tests {
         // 2. Slot-freeing OK after a non-advancing OK + Pong succeeds and restores base_timeout.
         {
             let (client, mut server) = loopback_pair();
-            let client_probe = client.try_clone().expect("clone client");
             let peer = thread::spawn(move || {
                 let _ = server.write_all(&ws_ok_frame(0, &[]));
                 let _ = server.write_all(&[0x8Au8, 0]);
@@ -3422,12 +3449,12 @@ mod tests {
             assert_eq!(conn.in_flight(), 1);
             assert!(!conn.must_close());
             assert_eq!(
-                client_probe.read_timeout().expect("read_timeout"),
+                plain_tcp(&conn).read_timeout().expect("read_timeout"),
                 Some(Duration::from_secs(5)),
                 "base read timeout must be restored after slot release"
             );
             assert_eq!(
-                client_probe.write_timeout().expect("write_timeout"),
+                plain_tcp(&conn).write_timeout().expect("write_timeout"),
                 Some(Duration::from_secs(5)),
                 "base write timeout must be restored after slot release"
             );
@@ -3501,7 +3528,6 @@ mod tests {
             (Duration::ZERO, None),
         ] {
             let (client, mut server) = loopback_pair();
-            let client_probe = client.try_clone().expect("clone client");
             let peer = thread::spawn(move || {
                 thread::sleep(Duration::from_millis(25));
                 let _ = server.write_all(&ws_ok_frame(0, &[("t", 1)]));
@@ -3521,12 +3547,12 @@ mod tests {
             conn.sync_all_acks_capped(AckLevel::Durable, Some(Duration::from_millis(500)))
                 .expect("capped sync must succeed");
             assert_eq!(
-                client_probe.read_timeout().expect("read_timeout"),
+                plain_tcp(&conn).read_timeout().expect("read_timeout"),
                 expected_restored,
                 "base read timeout must be restored on success"
             );
             assert_eq!(
-                client_probe.write_timeout().expect("write_timeout"),
+                plain_tcp(&conn).write_timeout().expect("write_timeout"),
                 expected_restored,
                 "base write timeout must be restored on success"
             );
