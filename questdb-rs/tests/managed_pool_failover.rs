@@ -847,6 +847,7 @@ struct MockPoolCoordServer {
     v6_addr: Option<SocketAddr>,
     state: Arc<(Mutex<PoolCoordState>, Condvar)>,
     lookup_count: Arc<AtomicUsize>,
+    lookup_replied_count: Arc<AtomicUsize>,
     watch_attach_count: Arc<AtomicUsize>,
     active_watches: Arc<AtomicUsize>,
     max_active_watches: Arc<AtomicUsize>,
@@ -881,6 +882,7 @@ impl MockPoolCoordServer {
             Condvar::new(),
         ));
         let lookup_count = Arc::new(AtomicUsize::new(0));
+        let lookup_replied_count = Arc::new(AtomicUsize::new(0));
         let watch_attach_count = Arc::new(AtomicUsize::new(0));
         let active_watches = Arc::new(AtomicUsize::new(0));
         let max_active_watches = Arc::new(AtomicUsize::new(0));
@@ -893,6 +895,7 @@ impl MockPoolCoordServer {
             let tls_a = Arc::clone(&tls_cfg);
             let state_a = Arc::clone(&state);
             let lookup_a = Arc::clone(&lookup_count);
+            let lookup_replied_a = Arc::clone(&lookup_replied_count);
             let watch_attach_a = Arc::clone(&watch_attach_count);
             let active_w_a = Arc::clone(&active_watches);
             let max_w_a = Arc::clone(&max_active_watches);
@@ -909,6 +912,7 @@ impl MockPoolCoordServer {
                     let tls = Arc::clone(&tls_a);
                     let st = Arc::clone(&state_a);
                     let lk = Arc::clone(&lookup_a);
+                    let lkr = Arc::clone(&lookup_replied_a);
                     let wa = Arc::clone(&watch_attach_a);
                     let aw = Arc::clone(&active_w_a);
                     let mw = Arc::clone(&max_w_a);
@@ -916,7 +920,9 @@ impl MockPoolCoordServer {
                     let ncv = Arc::clone(&notify_cv_a);
                     let stp = Arc::clone(&stop_a);
                     let join = thread::spawn(move || {
-                        handle_coord_conn(tcp, &tls, &st, &lk, &wa, &aw, &mw, &ef, &ncv, &stp);
+                        handle_coord_conn(
+                            tcp, &tls, &st, &lk, &lkr, &wa, &aw, &mw, &ef, &ncv, &stp,
+                        );
                     });
                     workers_a
                         .lock()
@@ -934,6 +940,7 @@ impl MockPoolCoordServer {
             v6_addr,
             state,
             lookup_count,
+            lookup_replied_count,
             watch_attach_count,
             active_watches,
             max_active_watches,
@@ -1014,8 +1021,13 @@ impl MockPoolCoordServer {
     }
 
     #[cfg_attr(not(feature = "ffi-support"), allow(dead_code))]
-    fn wait_for_lookups(&self, min_lookups: usize, timeout: Duration) -> bool {
-        wait_atomic_at_least(&self.lookup_count, &self.notify_cv, min_lookups, timeout)
+    fn wait_for_lookups_replied(&self, min_lookups: usize, timeout: Duration) -> bool {
+        wait_atomic_at_least(
+            &self.lookup_replied_count,
+            &self.notify_cv,
+            min_lookups,
+            timeout,
+        )
     }
 
     #[cfg_attr(not(feature = "ffi-support"), allow(dead_code))]
@@ -1060,6 +1072,7 @@ fn handle_coord_conn(
     tls_cfg: &Arc<rustls::ServerConfig>,
     state: &Arc<(Mutex<PoolCoordState>, Condvar)>,
     lookup_count: &Arc<AtomicUsize>,
+    lookup_replied_count: &Arc<AtomicUsize>,
     watch_attach_count: &Arc<AtomicUsize>,
     active_watches: &Arc<AtomicUsize>,
     max_active_watches: &Arc<AtomicUsize>,
@@ -1107,6 +1120,8 @@ fn handle_coord_conn(
         let body = lookup_reply_json(request_id, index, &projection, &servers);
         let _ = write_server_ws_frame(&mut stream, 0x1, body.as_bytes());
         stream.graceful_shutdown();
+        lookup_replied_count.fetch_add(1, Ordering::AcqRel);
+        notify_all(notify_cv);
         return;
     }
 
@@ -1255,6 +1270,7 @@ struct MockQwpWriteServer {
     disconnect_count: Arc<AtomicUsize>,
     frames_received: Arc<AtomicUsize>,
     durable_acks_sent: Arc<AtomicUsize>,
+    client_pongs_received: Arc<AtomicUsize>,
     notify_cv: Arc<(Mutex<()>, Condvar)>,
     stop: Arc<AtomicBool>,
     accept_handle: Option<thread::JoinHandle<()>>,
@@ -1277,6 +1293,7 @@ impl MockQwpWriteServer {
         let disconnect_count = Arc::new(AtomicUsize::new(0));
         let frames_received = Arc::new(AtomicUsize::new(0));
         let durable_acks_sent = Arc::new(AtomicUsize::new(0));
+        let client_pongs_received = Arc::new(AtomicUsize::new(0));
         let notify_cv = Arc::new((Mutex::new(()), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let worker_handles = Arc::new(Mutex::new(Vec::new()));
@@ -1286,6 +1303,7 @@ impl MockQwpWriteServer {
         let disc_a = Arc::clone(&disconnect_count);
         let frames_a = Arc::clone(&frames_received);
         let dacks_a = Arc::clone(&durable_acks_sent);
+        let pongs_a = Arc::clone(&client_pongs_received);
         let ncv_a = Arc::clone(&notify_cv);
         let stop_a = Arc::clone(&stop);
         let workers_a = Arc::clone(&worker_handles);
@@ -1307,10 +1325,13 @@ impl MockQwpWriteServer {
                 let disc = Arc::clone(&disc_a);
                 let frames = Arc::clone(&frames_a);
                 let dacks = Arc::clone(&dacks_a);
+                let pongs = Arc::clone(&pongs_a);
                 let ncv = Arc::clone(&ncv_a);
                 let stp = Arc::clone(&stop_a);
                 let join = thread::spawn(move || {
-                    handle_write_conn(tcp, &tls, behavior, &disc, &frames, &dacks, &ncv, &stp);
+                    handle_write_conn(
+                        tcp, &tls, behavior, &disc, &frames, &dacks, &pongs, &ncv, &stp,
+                    );
                 });
                 workers_a
                     .lock()
@@ -1326,6 +1347,7 @@ impl MockQwpWriteServer {
             disconnect_count,
             frames_received,
             durable_acks_sent,
+            client_pongs_received,
             notify_cv,
             stop,
             accept_handle: Some(accept_handle),
@@ -1365,6 +1387,15 @@ impl MockQwpWriteServer {
 
     fn wait_for_frames(&self, min_frames: usize, timeout: Duration) -> bool {
         wait_atomic_at_least(&self.frames_received, &self.notify_cv, min_frames, timeout)
+    }
+
+    fn wait_for_client_pongs(&self, min_pongs: usize, timeout: Duration) -> bool {
+        wait_atomic_at_least(
+            &self.client_pongs_received,
+            &self.notify_cv,
+            min_pongs,
+            timeout,
+        )
     }
 }
 
@@ -1438,6 +1469,7 @@ fn handle_write_conn(
     disconnect_count: &Arc<AtomicUsize>,
     frames_received: &Arc<AtomicUsize>,
     durable_acks_sent: &Arc<AtomicUsize>,
+    client_pongs_received: &Arc<AtomicUsize>,
     notify_cv: &Arc<(Mutex<()>, Condvar)>,
     stop: &Arc<AtomicBool>,
 ) {
@@ -1593,6 +1625,15 @@ fn handle_write_conn(
                                 return;
                             }
                         }
+                        if send_durable && durable_gate.is_some() {
+                            // Send a Ping immediately after 0x00 and 0x0E on the same
+                            // TCP stream. Observing the client's Pong proves the client's
+                            // read loop already decoded and processed both preceding ACKs
+                            // without completing the durable wait.
+                            if write_server_ws_frame(&mut stream, 0x9, b"ack-sync").is_err() {
+                                return;
+                            }
+                        }
                         wire_seq += 1;
                         if send_durable {
                             if durable_gate.is_none() {
@@ -1610,6 +1651,12 @@ fn handle_write_conn(
                     }
                     Ok(Some((0x9, ping))) => {
                         let _ = write_server_ws_frame(&mut stream, 0xA, &ping);
+                    }
+                    Ok(Some((0xA, pong))) => {
+                        if pong == b"ack-sync" {
+                            client_pongs_received.fetch_add(1, Ordering::AcqRel);
+                            notify_all(notify_cv);
+                        }
                     }
                     Ok(Some((0x8, _))) => {
                         let _ = write_server_ws_frame(&mut stream, 0x8, &1000u16.to_be_bytes());
@@ -2905,7 +2952,10 @@ fn t020_default_durable_ack_direct_drop_commit() {
             p1.wait_for_frames(2, Duration::from_secs(5)),
             "deferred batch and drop commit frame must reach P1 (which sends 0x00 and 0x0E immediately)"
         );
-        thread::sleep(Duration::from_millis(120));
+        assert!(
+            p1.wait_for_client_pongs(2, Duration::from_secs(5)),
+            "client must process both 0x00/0x0E ACK pairs and echo trailing Pings while still waiting for 0x02"
+        );
         assert!(
             !drop_done.load(Ordering::Acquire),
             "direct-writer drop commit must wait for 0x02 Durable, not 0x00 or 0x0E"
@@ -2994,7 +3044,10 @@ fn t020_arrow_flush_defaults_to_replicated_durable_ack() {
     });
 
     assert!(p1.wait_for_frames(1, Duration::from_secs(5)));
-    thread::sleep(Duration::from_millis(120));
+    assert!(
+        p1.wait_for_client_pongs(1, Duration::from_secs(5)),
+        "client must process 0x00/0x0E and echo trailing Ping while still waiting for 0x02"
+    );
     assert!(
         !done.load(Ordering::Acquire),
         "flush_arrow_batch(..., None) must default to AckLevel::Durable (0x02)"
@@ -3037,7 +3090,10 @@ fn t020_polars_flush_defaults_to_replicated_durable_ack() {
     });
 
     assert!(p1.wait_for_frames(1, Duration::from_secs(5)));
-    thread::sleep(Duration::from_millis(120));
+    assert!(
+        p1.wait_for_client_pongs(1, Duration::from_secs(5)),
+        "client must process 0x00/0x0E and echo trailing Ping while still waiting for 0x02"
+    );
     assert!(
         !done.load(Ordering::Acquire),
         "flush_polars_dataframe must default to AckLevel::Durable (0x02)"
@@ -3329,22 +3385,42 @@ fn t020_close_flush_timeout_zero_and_sfa_fully_delivered_orphan_teardown() {
             "orphan drainer must transmit its unacked batch before db.close()"
         );
 
+        struct ReleaserGuard {
+            gate: Arc<Gate>,
+            handle: Option<thread::JoinHandle<()>>,
+        }
+        impl Drop for ReleaserGuard {
+            fn drop(&mut self) {
+                self.gate.open();
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
         let gate_release = Arc::clone(&orphan_durable_gate);
         let releaser = thread::spawn(move || {
             thread::sleep(Duration::from_millis(2_800));
             gate_release.open();
         });
+        let _releaser_guard = ReleaserGuard {
+            gate: Arc::clone(&orphan_durable_gate),
+            handle: Some(releaser),
+        };
 
         db.close();
-        releaser.join().expect("releaser");
 
+        // Capture and assert orphan completion immediately upon `db.close()` return
+        // (before joining `releaser`) so a premature close return can never be masked
+        // by the orphan finishing asynchronously afterwards.
+        let sfa_files_after_close = has_sfa_files(&slot_dir);
+        let durable_acks_after_close = p1.durable_acks_sent();
         assert!(
-            !has_sfa_files(&slot_dir),
-            "close_flush_timeout=5000 ms must wait past 2.5 s fallback for orphan drainer to drain .sfa segments"
+            !sfa_files_after_close,
+            "close_flush_timeout=6000 ms must wait past 2.5 s fallback for orphan drainer to drain .sfa segments before db.close() returns"
         );
         assert!(
-            p1.durable_acks_sent() >= 2,
-            "both foreground and orphan batches must receive 0x02 before close returns"
+            durable_acks_after_close >= 2,
+            "both foreground and orphan batches must receive 0x02 before close returns (got {durable_acks_after_close})"
         );
         assert!(!slot_dir.join(".last_error").exists());
         assert!(!slot_dir.join(".failed").exists());
@@ -3686,8 +3762,8 @@ fn t020_saturating_borrow_with_retry_clamping() {
         let p1_port = p1.port();
         let promoter = thread::spawn(move || {
             assert!(
-                coord_p.wait_for_lookups(1, Duration::from_secs(5)),
-                "borrow must issue at least one lookup before promotion"
+                coord_p.wait_for_lookups_replied(1, Duration::from_secs(5)),
+                "borrow must receive at least one NoActive lookup reply before promotion"
             );
             coord_p.push_watch_event(
                 CoordProjection::Active(PrimarySpec::new(1, p1_port).with_epoch(2)),

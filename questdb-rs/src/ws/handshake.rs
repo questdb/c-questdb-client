@@ -428,7 +428,7 @@ pub(crate) fn upgrade_strict<S: Read + Write>(
         }
         let declared_len = parse_strict_content_length(&response.headers)
             .map_err(|reason| StrictHandshakeError::Protocol(reason.to_string()))?;
-        let body = read_error_body_incremental(stream, declared_len, leftover, deadline)?;
+        let body = read_error_body_best_effort(stream, declared_len, leftover, deadline)?;
         return Err(StrictHandshakeError::HttpStatus(HttpReject {
             status: response.status,
             headers: response.headers,
@@ -473,7 +473,7 @@ pub(crate) fn upgrade_strict_managed_write<S: Read + Write>(
         {
             match parse_strict_content_length(&response.headers) {
                 Ok(Some(len)) => {
-                    read_error_body_incremental(stream, Some(len), leftover, deadline)?
+                    read_error_body_best_effort(stream, Some(len), leftover, deadline)?
                 }
                 Ok(None) | Err(_) => Vec::new(),
             }
@@ -1039,14 +1039,25 @@ fn parse_strict_content_length(
 }
 
 #[cfg(feature = "_discovery")]
-fn read_error_body_incremental<S: Read>(
+fn read_error_body_best_effort<S: Read>(
     stream: &mut S,
     declared_len: Option<u64>,
     mut buf: Vec<u8>,
     deadline: Instant,
 ) -> std::result::Result<Vec<u8>, StrictHandshakeError> {
-    read_error_body_into(stream, declared_len, &mut buf, deadline)?;
-    Ok(buf)
+    match read_error_body_into(stream, declared_len, &mut buf, deadline) {
+        Ok(()) => Ok(buf),
+        Err(StrictHandshakeError::Io(err)) => {
+            if crate::discovery::os_wait::is_abort_io_error(&err) {
+                return Err(StrictHandshakeError::Io(err));
+            }
+            // After a valid HTTP rejection header, treat diagnostic-body
+            // timeout or transport failure as best-effort so callers retain
+            // the HTTP status and response headers (e.g. 401 + WWW-Authenticate).
+            Ok(buf)
+        }
+        Err(other) => Err(other),
+    }
 }
 
 /// Incremental `<= 4 KiB`-chunk error-body reader bounded by `MAX_BODY_BYTES`
@@ -1577,6 +1588,16 @@ Content-Length: 11\r\n\r\nhello world";
                     }
                     Err(e) => Err(e),
                 }
+            }
+        }
+
+        impl Write for SlowlorisBodyStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
             }
         }
 
@@ -2298,6 +2319,104 @@ Content-Length: 11\r\n\r\nhello world";
             .expect("valid 101 succeeds");
             assert_eq!(hs.headers.find_ci("X-QWP-Managed-Format"), Some("mc/1"));
             assert_eq!(hs.leftover, b"tail");
+        }
+
+        #[test]
+        fn upgrade_strict_preserves_http_rejection_when_body_stalls_but_honors_abort() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let hdr_401 = b"HTTP/1.1 401 Unauthorized\r\n\
+                 WWW-Authenticate: Bearer error=\"invalid_token\"\r\n\
+                 Content-Length: 16\r\n\r\n"
+                .to_vec();
+
+            // Timeout reading diagnostic body preserves HttpStatus(401) and WWW-Authenticate.
+            let mut timed_out = SlowlorisBodyStream {
+                chunks: vec![
+                    Ok(hdr_401.clone()),
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "body stalled")),
+                ],
+                idx: 0,
+            };
+            match upgrade_strict(&mut timed_out, "host:9093", "/v1/discovery", &[], deadline)
+                .unwrap_err()
+            {
+                StrictHandshakeError::HttpStatus(reject) => {
+                    assert_eq!(reject.status, 401);
+                    assert_eq!(
+                        reject.headers.find_ci("WWW-Authenticate"),
+                        Some("Bearer error=\"invalid_token\"")
+                    );
+                }
+                other => panic!("expected HttpStatus(401) on body timeout, got {other:?}"),
+            }
+
+            // Explicit abort during body read still returns Io(abort).
+            let mut aborted = SlowlorisBodyStream {
+                chunks: vec![
+                    Ok(hdr_401.clone()),
+                    Err(crate::discovery::os_wait::abort_io_error()),
+                ],
+                idx: 0,
+            };
+            match upgrade_strict(&mut aborted, "host:9093", "/v1/discovery", &[], deadline)
+                .unwrap_err()
+            {
+                StrictHandshakeError::Io(ref err)
+                    if crate::discovery::os_wait::is_abort_io_error(err) => {}
+                other => panic!("expected abort Io error, got {other:?}"),
+            }
+
+            #[cfg(feature = "_sender-qwp-ws")]
+            {
+                let mut managed_timed_out = SlowlorisBodyStream {
+                    chunks: vec![
+                        Ok(hdr_401.clone()),
+                        Err(io::Error::new(io::ErrorKind::TimedOut, "body stalled")),
+                    ],
+                    idx: 0,
+                };
+                match upgrade_strict_managed_write(
+                    &mut managed_timed_out,
+                    "primary.example:9000",
+                    "/api/v4/write",
+                    &[],
+                    deadline,
+                )
+                .unwrap_err()
+                {
+                    StrictHandshakeError::HttpStatus(reject) => {
+                        assert_eq!(reject.status, 401);
+                        assert_eq!(
+                            reject.headers.find_ci("WWW-Authenticate"),
+                            Some("Bearer error=\"invalid_token\"")
+                        );
+                    }
+                    other => {
+                        panic!("expected managed HttpStatus(401) on body timeout, got {other:?}")
+                    }
+                }
+
+                let mut managed_aborted = SlowlorisBodyStream {
+                    chunks: vec![
+                        Ok(hdr_401),
+                        Err(crate::discovery::os_wait::abort_io_error()),
+                    ],
+                    idx: 0,
+                };
+                match upgrade_strict_managed_write(
+                    &mut managed_aborted,
+                    "primary.example:9000",
+                    "/api/v4/write",
+                    &[],
+                    deadline,
+                )
+                .unwrap_err()
+                {
+                    StrictHandshakeError::Io(ref err)
+                        if crate::discovery::os_wait::is_abort_io_error(err) => {}
+                    other => panic!("expected managed abort Io error, got {other:?}"),
+                }
+            }
         }
     }
 }

@@ -361,7 +361,7 @@ impl WsClient {
 
 /// Checks `payload_len` in full 64-bit precision before narrowing to `usize`
 /// and adding `header_len`, preventing 32-bit length truncation bypasses.
-fn validated_frame_lens(
+pub(crate) fn validated_frame_lens(
     header_len: usize,
     payload_len: u64,
     max_payload: usize,

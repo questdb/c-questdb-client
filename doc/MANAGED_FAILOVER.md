@@ -139,7 +139,8 @@ durability:
 
 | HTTP status / condition | Client error code | Retriable | Notes |
 | --- | --- | --- | --- |
-| `401`, `403` | `AuthError` | Via token refresh | Preserves rotating OIDC / `TokenProvider` single refresh on `401`. |
+| `401` | `AuthError` | Via token refresh (eligible Bearer challenge) | Preserves rotating OIDC / `TokenProvider` single refresh when `WWW-Authenticate` omits `error` or specifies `error="invalid_token"` (never on `error="insufficient_scope"`). |
+| `403` | `AuthError` | `false` | Authorization failure; fails fast without token refresh. |
 | `300..=399` | `ManagedHandshakeRefused` | `false` | HTTP redirects are never followed. |
 | `409`, `421`, `429`, `500..=599` without `X-QuestDB-Error-Code: unsupported_configuration` | `ManagedHandshakeRefused` | `true` | Retries after a fresh coordinator lookup within budget. |
 | Any status with `X-QuestDB-Error-Code: unsupported_configuration`, or other `4xx` (`400`, `404`, `422`, etc.) | `ManagedHandshakeRefused` | `false` | Fails fast without silent downgrade. |
@@ -245,7 +246,7 @@ Rust, C, C++, and Python without renumbering:
 | --- | --- | --- | --- | --- |
 | `40` | `DiscoveryUnavailable` | `line_sender_error_discovery_unavailable` / `questdb_error_discovery_unavailable` | `discovery_unavailable` | Coordinator could not reach quorum or return a usable topology within timeout (transient). |
 | `41` | `DiscoveryRefused` | `line_sender_error_discovery_refused` / `questdb_error_discovery_refused` | `discovery_refused` | Coordinator refused discovery or authentication (`401`/`403`/`409`, WS `1008`, or non-retryable `mc/1` error). |
-| `42` | `NoEligibleServer` | `line_sender_error_no_eligible_server` / `questdb_error_no_eligible_server` | `no_eligible_server` | Valid topology returned, but no server matched `target`, readiness, or `zone_policy=strict`. |
+| `42` | `NoEligibleServer` | `line_sender_error_no_eligible_server` / `questdb_error_no_eligible_server` | `no_eligible_server` | Valid topology returned, but either no servers were listed or none matched `zone_policy=strict` (target-only exclusions return `RoleMismatch`; readiness is a ranking preference rather than an exclusion). |
 | `43` | `ManagedHandshakeRefused` | `line_sender_error_managed_handshake_refused` / `questdb_error_managed_handshake_refused` | `managed_handshake_refused` | QuestDB server refused a managed write upgrade (binding mismatch, stale epoch, `3xx`, or server policy). |
 
 Raft history forks and authority or scope pin mismatches surface as

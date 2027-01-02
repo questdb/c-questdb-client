@@ -53,7 +53,6 @@ use bytes::{Bytes, BytesMut};
 use crate::discovery::config::maybe_warn_trust_boundary_webpki_auth;
 use crate::discovery::dns::split_linear_budget;
 use crate::discovery::hub::SharedDiscoveryHub;
-use crate::discovery::os_wait::non_zero_socket_timeout;
 use crate::discovery::router::TopologyEndpointRouter;
 use crate::discovery::tls::TlsRootsReloader;
 use crate::discovery::{
@@ -4159,7 +4158,7 @@ fn connect_discovered_server(
     abort: &LookupAbortHandle,
 ) -> Result<(WsTransport, Option<ServerInfo>)> {
     let endpoint_label = Endpoint::new(server.qwp_origin.host.clone(), server.qwp_origin.port);
-    let mut transport = WsTransport::connect_discovered(
+    let (mut transport, initial_frame) = WsTransport::connect_discovered_with_initial_frame(
         cfg,
         &server.qwp_origin,
         &server.tls_identity,
@@ -4167,6 +4166,7 @@ fn connect_discovered_server(
         addr_offset,
         upgrade_headers,
         candidate_deadline,
+        walk_deadline,
         abort,
     )
     .map_err(|e| {
@@ -4175,21 +4175,15 @@ fn connect_discovered_server(
         e.reclassified(code, msg)
     })?;
 
-    let rem_walk = walk_deadline.saturating_duration_since(Instant::now());
-    if rem_walk.is_zero() {
-        transport.close_in_place();
-        return Err(fmt!(
-            ConnectTimeout,
-            "endpoint {}: connect walk deadline exceeded before SERVER_INFO",
-            endpoint_label
-        ));
-    }
-    let si_timeout =
-        non_zero_socket_timeout(Duration::from_millis(cfg.server_info_timeout_ms).min(rem_walk));
-    let server_info = if transport.server_version() >= 1 {
-        Some(read_server_info_frame(&mut transport, si_timeout)?)
-    } else {
-        None
+    let server_info = match initial_frame {
+        Some((header, payload)) => match decode_server_info_frame(header, &payload) {
+            Ok(info) => Some(info),
+            Err(e) => {
+                transport.close_in_place();
+                return Err(e);
+            }
+        },
+        None => None,
     };
 
     if !matches!(cfg.target, Target::Any) {
@@ -4546,7 +4540,18 @@ fn connect_discovery_walk(
         }
 
         match connected {
-            Ok((transport, server_info)) => {
+            Ok((mut transport, server_info)) => {
+                if let Some(fork) = disc.latched_fork() {
+                    transport.close_in_place();
+                    return Err(fork);
+                }
+                if walk_abort.is_aborted() {
+                    transport.close_in_place();
+                    return Err(Error::new(
+                        ErrorCode::Cancelled,
+                        "discovery reader connect cancelled",
+                    ));
+                }
                 if let Some(info) = server_info.as_ref() {
                     disc.router
                         .record_observed_zone(&key, info.zone_id.as_deref());
@@ -4930,12 +4935,19 @@ fn read_server_info_frame(transport: &mut WsTransport, timeout: Duration) -> Res
     let result = transport.read_frame();
     transport.set_read_timeout(None);
     let (header, payload) = result?;
+    decode_server_info_frame(header, &payload)
+}
+
+fn decode_server_info_frame(
+    header: crate::egress::wire::header::FrameHeader,
+    payload: &bytes::Bytes,
+) -> Result<ServerInfo> {
     let mut dict = SymbolDict::new();
     let mut query_schema: Option<Schema> = None;
     let mut zstd_scratch = ZstdScratch::new();
     let event = decode_frame(
         header,
-        &payload,
+        payload,
         &mut dict,
         &mut query_schema,
         &mut zstd_scratch,
@@ -5772,6 +5784,16 @@ mod tests {
                 zone: Option<String>,
                 www_authenticate: String,
             },
+            /// Accept WS 101 then continuously send unsolicited Pong frames without
+            /// ever sending SERVER_INFO, stopping once `stop` is set or write fails.
+            PongChatterNoServerInfo { stop: Arc<AtomicBool> },
+            /// Accept WS 101, signal `entered`, and block on `release` before either
+            /// closing or sending `SERVER_INFO` (if `send_after_release` is `Some`).
+            HoldBeforeServerInfo {
+                entered: Arc<(Mutex<bool>, std::sync::Condvar)>,
+                release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+                send_after_release: Option<(ServerRole, Option<String>)>,
+            },
         }
 
         fn graceful_tls_shutdown(
@@ -5866,6 +5888,70 @@ mod tests {
                                     };
 
                                     match beh {
+                                        MockQwpBehavior::PongChatterNoServerInfo { stop } => {
+                                            let accept = crate::ws::crypto::compute_accept(ws_key);
+                                            let resp = format!(
+                                                "HTTP/1.1 101 Switching Protocols\r\n\
+                                                 Upgrade: websocket\r\n\
+                                                 Connection: Upgrade\r\n\
+                                                 Sec-WebSocket-Accept: {accept}\r\n\
+                                                 X-QWP-Version: 1\r\n\
+                                                 X-QWP-Content-Encoding: raw\r\n\r\n"
+                                            );
+                                            if stream.write_all(resp.as_bytes()).is_err()
+                                                || stream.flush().is_err()
+                                            {
+                                                return;
+                                            }
+                                            while !stop.load(Ordering::Acquire) {
+                                                // Unsolicited empty WS Pong frame (FIN=1, opcode=0xA, len=0).
+                                                if stream.write_all(&[0x8Au8, 0]).is_err()
+                                                    || stream.flush().is_err()
+                                                {
+                                                    return;
+                                                }
+                                                std::thread::sleep(Duration::from_millis(20));
+                                            }
+                                        }
+                                        MockQwpBehavior::HoldBeforeServerInfo {
+                                            entered,
+                                            release,
+                                            send_after_release,
+                                        } => {
+                                            let accept = crate::ws::crypto::compute_accept(ws_key);
+                                            let resp = format!(
+                                                "HTTP/1.1 101 Switching Protocols\r\n\
+                                                 Upgrade: websocket\r\n\
+                                                 Connection: Upgrade\r\n\
+                                                 Sec-WebSocket-Accept: {accept}\r\n\
+                                                 X-QWP-Version: 1\r\n\
+                                                 X-QWP-Content-Encoding: raw\r\n\r\n"
+                                            );
+                                            if stream.write_all(resp.as_bytes()).is_err()
+                                                || stream.flush().is_err()
+                                            {
+                                                return;
+                                            }
+                                            {
+                                                let mut e = entered.0.lock().unwrap();
+                                                *e = true;
+                                                entered.1.notify_all();
+                                            }
+                                            {
+                                                let mut r = release.0.lock().unwrap();
+                                                while !*r {
+                                                    r = release.1.wait(r).unwrap();
+                                                }
+                                            }
+                                            if let Some((role, zone)) = send_after_release {
+                                                let si =
+                                                    wrap_qwp1_frame(&build_server_info_payload(
+                                                        role,
+                                                        zone.as_deref(),
+                                                    ));
+                                                let _ = write_ws_binary_frame(&mut stream, &si);
+                                            }
+                                        }
                                         MockQwpBehavior::Reject421 { role, zone } => {
                                             let zone_hdr = zone
                                                 .as_deref()
@@ -7648,6 +7734,201 @@ mod tests {
             .expect("HTTP 401 upgrade rejection must fail");
             let _ = peer.join();
             assert_eq!(err.code(), ErrorCode::AuthError);
+        }
+
+        #[test]
+        fn server_info_pong_chatter_respects_candidate_deadline_and_falls_back() {
+            let stop_pong = Arc::new(AtomicBool::new(false));
+            let stalling_srv = MockTlsQwpServer::start(MockQwpBehavior::PongChatterNoServerInfo {
+                stop: Arc::clone(&stop_pong),
+            });
+            let healthy_srv = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
+                role: ServerRole::Replica,
+                zone: Some("az-1".to_string()),
+            });
+
+            // Candidate 1 (same zone, read_ready=true) ranks ahead of Candidate 2 (other zone).
+            // With connect_timeout=3000 ms and 2 candidates, candidate 1 receives ~1500 ms;
+            // continuous Pong frames must NOT extend SERVER_INFO past candidate 1's deadline,
+            // preserving budget for candidate 2 to connect and serve queries.
+            let snap = make_snapshot(
+                1,
+                vec![
+                    make_server(
+                        1,
+                        stalling_srv.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-1"),
+                        true,
+                    ),
+                    make_server(
+                        2,
+                        healthy_srv.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-2"),
+                        true,
+                    ),
+                ],
+            );
+            let client = MockDiscoveryClient::new(vec![DiscoveryOutcome::Ok(snap)]);
+            let (mut cfg, reloader) = discovery_reader_cfg("connect_timeout=3000;zone=az-1;");
+            cfg.server_info_timeout_ms = 10_000;
+
+            let mut reader = Reader::from_config_with_discovery_client(
+                &cfg,
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                reloader,
+            )
+            .expect("must fail over from Pong-chattering candidate 1 to healthy candidate 2");
+            stop_pong.store(true, Ordering::Release);
+
+            assert_eq!(reader.current_addr().port, healthy_srv.port());
+            assert!(
+                stalling_srv.accepts() >= 1,
+                "candidate 1 must have been dialed first"
+            );
+            let mut cursor = reader.execute("SELECT 1").expect("query on candidate 2");
+            assert!(cursor.next_batch().expect("next_batch").is_none());
+        }
+
+        #[test]
+        fn server_info_wait_aborts_promptly_on_hub_shutdown_and_raft_fork() {
+            struct ReleaseOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
+            impl Drop for ReleaseOnDrop {
+                fn drop(&mut self) {
+                    let mut r = self.0.0.lock().unwrap();
+                    *r = true;
+                    self.0.1.notify_all();
+                }
+            }
+
+            // Subcase A: Hub shutdown aborts SERVER_INFO wait promptly (< 3 s, well below 15 s timeout).
+            {
+                let entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                let hold_srv = MockTlsQwpServer::start(MockQwpBehavior::HoldBeforeServerInfo {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                    send_after_release: None,
+                });
+                // Declare `_release_guard` AFTER `hold_srv` so LIFO drop wakes worker threads
+                // before `MockTlsQwpServer::drop` joins them.
+                let _release_guard = ReleaseOnDrop(Arc::clone(&release));
+
+                let snap = make_snapshot(
+                    1,
+                    vec![make_server(
+                        1,
+                        hold_srv.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-1"),
+                        true,
+                    )],
+                );
+                let client = MockDiscoveryClient::new(vec![DiscoveryOutcome::Ok(snap)]);
+                let (mut cfg, reloader) = discovery_reader_cfg("connect_timeout=15000;");
+                cfg.server_info_timeout_ms = 15_000;
+                let hub = SharedDiscoveryHub::new(
+                    Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                    Arc::clone(&reloader),
+                    Duration::from_secs(30),
+                )
+                .expect("hub");
+
+                let hub_w = Arc::clone(&hub);
+                let entered_w = Arc::clone(&entered);
+                let closer = std::thread::spawn(move || {
+                    let mut e = entered_w.0.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !*e {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        assert!(!rem.is_zero(), "server never reached SERVER_INFO wait");
+                        let (next, _) = entered_w.1.wait_timeout(e, rem).unwrap();
+                        e = next;
+                    }
+                    hub_w.close(Duration::from_millis(100));
+                });
+
+                let t0 = Instant::now();
+                let err = Reader::from_config_with_hub(&cfg, Arc::clone(&hub))
+                    .err()
+                    .expect("hub shutdown must abort SERVER_INFO wait");
+                closer.join().unwrap();
+
+                assert_eq!(err.code(), ErrorCode::Cancelled, "{err}");
+                assert!(
+                    t0.elapsed() < Duration::from_secs(3),
+                    "SERVER_INFO wait did not wake promptly on hub close: {:?}",
+                    t0.elapsed()
+                );
+            }
+
+            // Subcase B: Raft fork emitted while waiting for SERVER_INFO aborts the wait
+            // and surfaces ProtocolError with is_raft_history_fork() == true.
+            {
+                let entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                let hold_srv = MockTlsQwpServer::start(MockQwpBehavior::HoldBeforeServerInfo {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                    send_after_release: Some((ServerRole::Replica, Some("az-1".to_string()))),
+                });
+                let _release_guard = ReleaseOnDrop(Arc::clone(&release));
+
+                let snap = make_snapshot(
+                    1,
+                    vec![make_server(
+                        1,
+                        hold_srv.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-1"),
+                        true,
+                    )],
+                );
+                let client = MockDiscoveryClient::new(vec![DiscoveryOutcome::Ok(snap)]);
+                let (mut cfg, reloader) = discovery_reader_cfg("connect_timeout=15000;");
+                cfg.server_info_timeout_ms = 15_000;
+                let hub = SharedDiscoveryHub::new(
+                    Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                    Arc::clone(&reloader),
+                    Duration::from_secs(30),
+                )
+                .expect("hub");
+
+                let client_f = Arc::clone(&client);
+                let entered_f = Arc::clone(&entered);
+                let forker = std::thread::spawn(move || {
+                    let mut e = entered_f.0.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !*e {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        assert!(!rem.is_zero(), "server never reached SERVER_INFO wait");
+                        let (next, _) = entered_f.1.wait_timeout(e, rem).unwrap();
+                        e = next;
+                    }
+                    let fork_err = Error::new(
+                        ErrorCode::ProtocolError,
+                        "coordinator Raft history fork during SERVER_INFO",
+                    )
+                    .with_raft_history_fork();
+                    client_f.emit_watch(WatchNotification::RaftFork(fork_err));
+                });
+
+                let t0 = Instant::now();
+                let err = Reader::from_config_with_hub(&cfg, Arc::clone(&hub))
+                    .err()
+                    .expect("Raft fork must abort SERVER_INFO wait");
+                forker.join().unwrap();
+
+                assert_eq!(err.code(), ErrorCode::ProtocolError, "{err}");
+                assert!(err.is_raft_history_fork(), "expected fork flag: {err}");
+                assert!(
+                    t0.elapsed() < Duration::from_secs(3),
+                    "SERVER_INFO wait did not wake promptly on Raft fork: {:?}",
+                    t0.elapsed()
+                );
+                hub.close(Duration::from_millis(100));
+            }
         }
     }
 }

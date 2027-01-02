@@ -362,6 +362,30 @@ public:
         return _accepted.load(std::memory_order_acquire);
     }
 
+    // Open and drain one sentinel loopback connection through the accept
+    // thread. Because the TCP listen backlog is FIFO and the accept thread
+    // increments `_accepted` before closing the socket, observing EOF on the
+    // sentinel guarantees every preceding connection attempt has already been
+    // accepted and counted.
+    size_t sync_and_count_prior()
+    {
+        test_socket_t s = ::socket(AF_INET, SOCK_STREAM, 0);
+        REQUIRE(s != TEST_INVALID_SOCKET);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(_port);
+        REQUIRE(
+            ::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) ==
+            0);
+        char b = 0;
+        (void)::recv(s, &b, 1, 0);
+        test_close_socket(s);
+        const size_t total = _accepted.load(std::memory_order_acquire);
+        REQUIRE(total >= 1);
+        return total - 1;
+    }
+
 private:
     test_socket_t _listen_fd{TEST_INVALID_SOCKET};
     uint16_t _port{0};
@@ -2123,7 +2147,7 @@ TEST_CASE(
         }
     }
 
-    CHECK(probe.accepted() == 0);
+    CHECK(probe.sync_and_count_prior() == 0);
 }
 
 // ---------------------------------------------------------------------------

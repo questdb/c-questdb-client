@@ -3312,7 +3312,7 @@ fn retire_stale_entry<S: PoolableSender>(
     entry: PoolEntry<S>,
     reason: StaleReason,
 ) {
-    let _release = entry.slot_index.is_some().then_some(SenderSlotRelease {
+    let _release = entry.slot_index.is_some().then(|| SenderSlotRelease {
         inner: inner.as_ref(),
         slot_index: entry.slot_index,
         decrement_in_use: false,
@@ -3883,7 +3883,7 @@ fn drain_sfa_before_drop(inner: &DbInner, sender: &mut PooledSenderCore, abort_f
     }
     sender.begin_close();
     let deadline = Some(saturating_deadline(Instant::now(), timeout));
-    if let Err(err) = sender.drain_to_deadline(deadline)
+    if let Err(err) = sender.drain_to_deadline_for_drop(deadline)
         && !already_delivered
     {
         if fork_aborted {
@@ -3946,7 +3946,7 @@ fn drain_sfa_senders_bounded(inner: &DbInner, senders: &mut [PooledSenderCore]) 
     }
     for sender in senders.iter_mut() {
         let already_delivered = sender.sfa_fully_delivered(durable) && !sender.has_aborted_flush();
-        if let Err(err) = sender.drain_to_deadline(deadline)
+        if let Err(err) = sender.drain_to_deadline_for_drop(deadline)
             && !already_delivered
         {
             if fork_aborted {
@@ -4002,7 +4002,7 @@ fn return_sfa_to_pool(
             state.in_use = state.in_use.saturating_sub(1);
         }
     }
-    let _release = release_slot.then_some(SenderSlotRelease {
+    let _release = release_slot.then(|| SenderSlotRelease {
         inner: inner.as_ref(),
         slot_index,
         decrement_in_use: true,
@@ -6642,6 +6642,69 @@ mod tests {
             err.managed_handshake_refusal().and_then(|r| r.error_code()),
             Some("authority_unavailable")
         );
+        db.close();
+    }
+
+    #[test]
+    fn lazy_sender_slot_release_does_not_corrupt_counters_when_slot_index_is_none() {
+        // Guard against `bool::then_some(SenderSlotRelease { .. })` eagerly
+        // constructing and immediately dropping a release guard when
+        // `slot_index` is `None`. Exercises the real `retire_stale_entry` path
+        // with a dummy `PoolableSender` so a regression back to `then_some`
+        // fails directly.
+        struct DummyPoolable;
+        impl super::PoolableSender for DummyPoolable {
+            fn stale_reason(&self, _inner: &super::DbInner) -> Option<super::StaleReason> {
+                Some(super::StaleReason::HubPrimaryInvalidated)
+            }
+            fn fork_retire_reason() -> super::StaleReason {
+                super::StaleReason::HubRaftFork
+            }
+            fn drain_for_retire(&mut self, _inner: &super::DbInner, _reason: super::StaleReason) {}
+        }
+
+        let client = FakeHubDiscoveryClient::new(crate::discovery::DiscoveryOutcome::Unavailable {
+            reason: crate::discovery::ReasonCode::BootPending,
+            quorum_unavailable: false,
+            detail: "unused".to_owned(),
+        });
+        let (events, _) = make_recording_connection_events();
+        let db = make_test_discovery_db_with_conf(
+            client,
+            events,
+            "sender_pool_min=0;sender_pool_max=2;pool_reap=manual;",
+        );
+        {
+            let mut st = super::lock_state(&db.inner.state);
+            st.in_use = 2;
+            st.closing = 1;
+        }
+        super::retire_stale_entry(
+            &db.inner,
+            super::PoolEntry {
+                sender: DummyPoolable,
+                slot_index: None,
+                last_idle_at: None,
+            },
+            super::StaleReason::HubPrimaryInvalidated,
+        );
+        {
+            let st = super::lock_state(&db.inner.state);
+            assert_eq!(
+                st.in_use, 2,
+                "retire_stale_entry with slot_index=None must not decrement in_use"
+            );
+            assert_eq!(
+                st.closing, 1,
+                "retire_stale_entry with slot_index=None must not decrement closing"
+            );
+        }
+        // Reset synthetic counters before close.
+        {
+            let mut st = super::lock_state(&db.inner.state);
+            st.in_use = 0;
+            st.closing = 0;
+        }
         db.close();
     }
 }

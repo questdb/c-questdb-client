@@ -1955,6 +1955,23 @@ fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut pred: F) -> bool {
     pred()
 }
 
+fn wait_for_file_with_prefix(path: &Path, prefix: &str, timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(content) = fs::read_to_string(path)
+            && content.starts_with(prefix)
+        {
+            return Some(content);
+        }
+        if Instant::now() >= deadline {
+            return fs::read_to_string(path)
+                .ok()
+                .filter(|c| c.starts_with(prefix));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 // ===========================================================================
 // Fencing, Delayed Watch, Election & Crash Recovery
 // ===========================================================================
@@ -3409,15 +3426,12 @@ fn t016_orphan_preservation_cancel_tls_reload_symlink_and_close_flush_timeout() 
         .expect("async drainer start");
 
         let last_err_path = slot_dir.join(".last_error");
-        assert!(
-            wait_until(Duration::from_secs(5), || last_err_path.exists()),
-            "orphan terminal failure must write .last_error"
-        );
-        let content = fs::read_to_string(&last_err_path).expect("read .last_error");
-        assert!(
-            content.starts_with("[terminal, preserved] "),
-            "expected [terminal, preserved] prefix, got: {content:?}"
-        );
+        let content = wait_for_file_with_prefix(
+            &last_err_path,
+            "[terminal, preserved] ",
+            Duration::from_secs(5),
+        )
+        .expect("orphan terminal failure must write [terminal, preserved] .last_error");
         assert!(content.len() <= 1_024);
         assert!(
             content
@@ -3601,15 +3615,10 @@ fn t016_orphan_preservation_cancel_tls_reload_symlink_and_close_flush_timeout() 
             .expect("async drainer");
 
         let last_err_path = slot_dir.join(".last_error");
-        assert!(
-            wait_until(Duration::from_secs(5), || last_err_path.exists()),
-            "orphan TlsError must write [retry_later] .last_error"
-        );
-        let content = fs::read_to_string(&last_err_path).expect("read .last_error");
-        assert!(
-            content.starts_with("[retry_later] "),
-            "expected [retry_later] prefix on TlsError, got: {content:?}"
-        );
+        let content =
+            wait_for_file_with_prefix(&last_err_path, "[retry_later] ", Duration::from_secs(5))
+                .expect("orphan TlsError must write [retry_later] .last_error");
+        assert!(content.starts_with("[retry_later] "));
         assert!(!slot_dir.join(".failed").exists());
 
         // Restore valid data-plane CA -> orphan reloads CA, drains row to p_live,

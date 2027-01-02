@@ -469,8 +469,20 @@ impl ColumnConn {
     /// failure proven to precede transmission ([`PublishError::BeforeWrite`]).
     /// Publish-only callers treat both alike; the ACKing flush path uses the
     /// distinction to classify delivery certainty (see `FlushFailure`).
+    #[cfg_attr(not(any(test, feature = "arrow-ingress")), allow(dead_code))]
     pub(crate) fn publish_qwp<F>(
         &mut self,
+        encode: F,
+    ) -> std::result::Result<PublishedFrame, PublishError>
+    where
+        F: FnOnce(&mut Vec<u8>) -> Result<()>,
+    {
+        self.publish_qwp_with_timeout(None, encode)
+    }
+
+    pub(crate) fn publish_qwp_with_timeout<F>(
+        &mut self,
+        io_timeout_cap: Option<Duration>,
         encode: F,
     ) -> std::result::Result<PublishedFrame, PublishError>
     where
@@ -530,7 +542,7 @@ impl ColumnConn {
         );
 
         // Arming the write timeout still precedes any byte hitting the wire.
-        let io_timeout = socket_timeout_opt(self.request_timeout);
+        let io_timeout = effective_sync_timeout(self.request_timeout, io_timeout_cap);
         if let Err(e) = self.set_timeouts(io_timeout, io_timeout) {
             return Err(PublishError::BeforeWrite(e));
         }
@@ -628,7 +640,15 @@ impl ColumnConn {
     /// frees nothing, so the loop waits for `in_flight` to actually fall rather
     /// than for the first OK. One monotonic deadline bounds the wait across
     /// every inbound frame including Ping/Pong chatter.
+    #[cfg_attr(not(any(test, feature = "arrow-ingress")), allow(dead_code))]
     pub(crate) fn drain_one_ack_blocking(&mut self) -> Result<()> {
+        self.drain_one_ack_blocking_capped(None)
+    }
+
+    pub(crate) fn drain_one_ack_blocking_capped(
+        &mut self,
+        max_wait: Option<Duration>,
+    ) -> Result<()> {
         if self.must_close || self.stream.is_none() {
             return Err(error::fmt!(
                 SocketError,
@@ -640,7 +660,8 @@ impl ColumnConn {
             return Ok(());
         }
         let base_timeout = socket_timeout_opt(self.request_timeout);
-        let overall_deadline = WaitDeadline::from_budget(base_timeout, WaitTimeoutKind::SlotAck);
+        let effective = effective_sync_timeout(self.request_timeout, max_wait);
+        let overall_deadline = WaitDeadline::from_budget(effective, WaitTimeoutKind::SlotAck);
         loop {
             let response = self.recv_qwp_response(overall_deadline)?;
             self.process_response(response)?;
@@ -1209,9 +1230,7 @@ impl ColumnConn {
                 }
                 Err(FrameError::Incomplete) => {
                     self.arm_blocking_timeouts(deadline, None)?;
-                    let map_timeout = deadline.is_some_and(|d| {
-                        self.is_discovery || matches!(d.kind, WaitTimeoutKind::SlotAck)
-                    });
+                    let map_timeout = deadline.is_some();
                     if !self.read_into_leftover(map_timeout)? {
                         self.remaining_or_timeout(deadline)?;
                     }
@@ -1244,8 +1263,7 @@ impl ColumnConn {
                     )));
                 }
             };
-            let map_timeout = deadline
-                .is_some_and(|d| self.is_discovery || matches!(d.kind, WaitTimeoutKind::SlotAck));
+            let map_timeout = deadline.is_some();
             let n = match read_res {
                 Ok(n) => n,
                 Err(e)
@@ -2178,7 +2196,8 @@ mod tests {
         let elapsed = started.elapsed();
         assert_eq!(err.code(), crate::ErrorCode::SocketError);
         assert!(
-            err.msg().contains("socket read failed"),
+            err.msg().contains("durable sync stalled")
+                && err.msg().contains("no watermark progress"),
             "expected a read timeout, got: {}",
             err.msg()
         );
@@ -3070,7 +3089,6 @@ mod tests {
     fn static_sync_resets_progress_deadline_while_discovery_enforces_single_overall_budget() {
         use crate::ws::nosigpipe::NoSigpipeTcp;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::mpsc;
         use std::thread;
 
         // 1. Static Phase 1 (deterministic virtual clock, 0 ms wall time):
@@ -3135,28 +3153,10 @@ mod tests {
             assert!(!conn.must_close());
         }
 
-        // 3a. Static Phase 1 with explicit max_wait cap still enforces the overall ceiling
-        // despite progress. Initial progress frames are written BEFORE sync_all_acks_capped and
-        // the final frames are held behind a condvar until after timeout (zero two-sided race).
+        // 3a. Static Phase 1 with explicit max_wait cap (deterministic virtual clock,
+        // 0 ms wall time) still enforces the overall ceiling despite progress resets.
         {
-            let (client, mut server) = loopback_pair();
-            server
-                .write_all(&ws_ok_frame(0, &[]))
-                .expect("write initial progress fsn 0");
-            server
-                .write_all(&ws_ok_frame(1, &[]))
-                .expect("write initial progress fsn 1");
-            let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-            let release_peer = Arc::clone(&release);
-            let peer = thread::spawn(move || {
-                let (lock, cv) = &*release_peer;
-                let mut done = lock.lock().unwrap();
-                while !*done {
-                    done = cv.wait(done).unwrap();
-                }
-                let _ = server.write_all(&ws_ok_frame(2, &[]));
-                let _ = server.write_all(&ws_ok_frame(3, &[]));
-            });
+            let (client, _server) = loopback_pair();
             let mut conn = ColumnConn::for_test(
                 WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
                 DurableAckTiers::Off,
@@ -3164,60 +3164,35 @@ mod tests {
             conn.request_timeout = Duration::from_millis(1_000);
             for fsn in 0..4u64 {
                 conn.push_pending(fsn);
+                conn.leftover.extend_from_slice(&ws_ok_frame(fsn, &[]));
             }
+            let clock = TestClockGuard::with_steps(&[
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+            ]);
             let err = conn
                 .sync_all_acks_capped(AckLevel::Ok, Some(Duration::from_millis(250)))
                 .expect_err("explicit max_wait must cap static progressing sync");
-            {
-                let (lock, cv) = &*release;
-                *lock.lock().unwrap() = true;
-                cv.notify_all();
-            }
+            assert_eq!(clock.elapsed(), Duration::from_millis(300));
+            assert_eq!(clock.remaining_steps(), 0);
             assert_eq!(
                 conn.in_flight(),
                 2,
                 "initial progress frames must be consumed before overall cap fires"
             );
-            drop(conn);
-            peer.join().expect("peer");
             assert_eq!(err.code(), crate::ErrorCode::SocketError);
             assert!(
-                !err.msg().contains("with no progress"),
-                "overall cap error should not report no-progress: {}",
+                err.msg().contains("sync stalled") && !err.msg().contains("with no progress"),
+                "overall cap error should report SyncAck without no-progress: {}",
                 err.msg()
             );
         }
 
-        // 3b. Static Phase 2 with explicit max_wait cap still enforces the overall ceiling
-        // despite watermark progress. `t1` is written BEFORE sync_all_acks_capped and `t2` is
-        // held until `stop` after timeout (zero two-sided race).
+        // 3b. Static Phase 2 with explicit max_wait cap (deterministic virtual clock,
+        // 0 ms wall time) still enforces the overall ceiling despite watermark progress.
         {
-            let (client, mut server) = loopback_pair();
-            server
-                .write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t1", 1)]))
-                .expect("write initial durable progress t1");
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_peer = Arc::clone(&stop);
-            let peer = thread::spawn(move || {
-                let _ = server.set_read_timeout(Some(Duration::from_millis(30)));
-                let mut buf = [0u8; 64];
-                while !stop_peer.load(Ordering::Relaxed) {
-                    match server.read(&mut buf) {
-                        Ok(0) => return,
-                        Ok(_) => {}
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::WouldBlock
-                                    | io::ErrorKind::TimedOut
-                                    | io::ErrorKind::Interrupted
-                            ) => {}
-                        Err(_) => return,
-                    }
-                }
-                let _ =
-                    server.write_all(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t2", 1)]));
-            });
+            let (client, _server) = loopback_pair();
             let mut conn = ColumnConn::for_test(
                 WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
                 DurableAckTiers::LegacyReplicated,
@@ -3226,14 +3201,21 @@ mod tests {
             conn.durable_ack_keepalive_interval = Duration::from_millis(40);
             conn.pending_durable_targets.insert("t1".to_owned(), 1);
             conn.pending_durable_targets.insert("t2".to_owned(), 1);
+            conn.leftover
+                .extend_from_slice(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t1", 1)]));
+            conn.leftover
+                .extend_from_slice(&ws_durable_ack_frame(QWP_STATUS_DURABLE_ACK, &[("t2", 1)]));
+            let clock = TestClockGuard::with_steps(&[
+                Duration::from_millis(150),
+                Duration::from_millis(150),
+            ]);
             let err = conn
                 .sync_all_acks_capped(AckLevel::Durable, Some(Duration::from_millis(250)))
                 .expect_err(
                     "explicit max_wait must cap static Phase 2 durable sync despite progress",
                 );
-            stop.store(true, Ordering::Relaxed);
-            drop(conn);
-            peer.join().expect("peer");
+            assert_eq!(clock.elapsed(), Duration::from_millis(300));
+            assert_eq!(clock.remaining_steps(), 0);
             assert_eq!(err.code(), crate::ErrorCode::SocketError);
             assert!(
                 err.msg().contains("durable sync stalled")
@@ -3244,45 +3226,31 @@ mod tests {
             );
         }
 
-        // 4. Static Ping/Pong chatter still times out without hanging.
+        // 4. Static Ping/Pong chatter (deterministic virtual clock, 0 ms wall time)
+        // still times out with SyncAckNoProgress without resetting progress_deadline.
         {
-            let (client, mut server) = loopback_pair();
-            let _ = server.set_write_timeout(Some(Duration::from_millis(100)));
-            server.write_all(&[0x8Au8, 0]).expect("write initial pong");
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_peer = Arc::clone(&stop);
-            let (ready_tx, ready_rx) = mpsc::channel();
-            let peer = thread::spawn(move || {
-                let _ = ready_tx.send(());
-                while !stop_peer.load(Ordering::Relaxed) {
-                    if server.write_all(&[0x8Au8, 0]).is_err() {
-                        break;
-                    }
-                }
-            });
-            ready_rx.recv().expect("peer ready");
+            let (client, _server) = loopback_pair();
             let mut conn = ColumnConn::for_test(
                 WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
                 DurableAckTiers::Off,
             );
             conn.request_timeout = Duration::from_millis(250);
             conn.push_pending(0);
-            let (tx, rx) = mpsc::channel();
-            let worker = thread::spawn(move || {
-                let res = conn
-                    .sync_all_acks(AckLevel::Ok)
-                    .map_err(|e| (e.code(), e.msg().to_owned()));
-                let _ = tx.send(res);
-            });
-            let outcome = rx.recv_timeout(Duration::from_secs(6));
-            stop.store(true, Ordering::Relaxed);
-            let _ = worker.join();
-            let _ = peer.join();
-            let (code, msg) = outcome
-                .expect("static Ping/Pong chatter hung")
+            for _ in 0..4 {
+                conn.leftover.extend_from_slice(&[0x8Au8, 0]);
+            }
+            let clock = TestClockGuard::with_steps(&[
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+                Duration::from_millis(50),
+            ]);
+            let err = conn
+                .sync_all_acks(AckLevel::Ok)
                 .expect_err("static Ping/Pong chatter must fail");
-            assert_eq!(code, crate::ErrorCode::SocketError);
-            assert!(msg.contains("with no progress"), "got: {msg}");
+            assert_eq!(clock.elapsed(), Duration::from_millis(250));
+            assert_eq!(clock.remaining_steps(), 0);
+            assert_eq!(err.code(), crate::ErrorCode::SocketError);
+            assert!(err.msg().contains("with no progress"), "got: {}", err.msg());
         }
 
         // 5a. Contrast (deterministic virtual clock, 0 ms wall time): discovery mode enforces
@@ -4055,5 +4023,34 @@ mod tests {
             Some(("primary.internal", "9000"))
         );
         assert_eq!(core.bound_binding(), Some(&binding));
+    }
+
+    #[test]
+    fn publish_qwp_with_timeout_caps_socket_write_timeout_below_request_timeout() {
+        use crate::ws::nosigpipe::NoSigpipeTcp;
+
+        let (client, _server) = loopback_pair();
+        let mut conn = ColumnConn::for_test(
+            WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+            DurableAckTiers::LegacyReplicated,
+        );
+        conn.request_timeout = Duration::from_secs(30);
+
+        assert!(
+            conn.publish_qwp_with_timeout(Some(Duration::from_millis(120)), |out| {
+                out.extend_from_slice(b"QWP1commit");
+                Ok(())
+            })
+            .is_ok(),
+            "publish with tighter cap succeeds on open loopback"
+        );
+
+        let armed = plain_tcp(&conn)
+            .write_timeout()
+            .expect("write_timeout query");
+        assert!(
+            armed.is_some_and(|t| t <= Duration::from_millis(150)),
+            "publish_qwp_with_timeout must cap socket write timeout below request_timeout (30 s), got {armed:?}"
+        );
     }
 }

@@ -214,6 +214,12 @@ pub(crate) trait DiscoveryClient: Send + Sync + 'static {
         DEFAULT_DISCOVERY_LOOKUP_TIMEOUT
     }
 
+    /// Returns the latest committed topology snapshot if backed by a shared hub,
+    /// or `Err(ProtocolError)` if a Raft history fork has latched.
+    fn latest_snapshot(&self) -> Result<Option<Arc<DiscoverySnapshot>>> {
+        Ok(None)
+    }
+
     /// Marks the client closed and aborts in-flight work.
     fn close(&self);
 }

@@ -186,6 +186,10 @@ pub(crate) struct SharedDiscoveryHub {
     active_abort: LookupAbortHandle,
     watch: Mutex<WatchSlot>,
     watch_cv: Condvar,
+    /// Serializes snapshot fan-out deliveries across watch and lookup paths outside `state`,
+    /// holding the highest cursor index already delivered so listeners never observe
+    /// out-of-order snapshots. Lock ordering: strictly `snapshot_delivery_lock` -> `state`.
+    snapshot_delivery_lock: Mutex<u64>,
     state: Mutex<HubState>,
     refresh_cv: Arc<Condvar>,
     #[cfg(test)]
@@ -248,6 +252,7 @@ impl SharedDiscoveryHub {
                 joining: false,
             }),
             watch_cv: Condvar::new(),
+            snapshot_delivery_lock: Mutex::new(0),
             state: Mutex::new(HubState::new()),
             refresh_cv: Arc::new(Condvar::new()),
             #[cfg(test)]
@@ -461,6 +466,11 @@ impl SharedDiscoveryHub {
                                 _ => false,
                             };
                             if !should_elect_new_leader {
+                                if wait_outcome == AbortWaitOutcome::Aborted {
+                                    return DiscoveryOutcome::Cancelled(cancelled_err(
+                                        "discovery read refresh cancelled",
+                                    ));
+                                }
                                 return flight_outcome.outcome.clone();
                             }
                             if abort.is_aborted() {
@@ -693,7 +703,7 @@ impl SharedDiscoveryHub {
         match outcome {
             DiscoveryOutcome::Ok(snapshot) => {
                 let now = Instant::now();
-                let fork_to_latch = {
+                let (advanced, fork_to_latch) = {
                     let mut state = lock_unpoisoned(&self.state);
                     if state.shutdown {
                         return DiscoveryOutcome::Cancelled(cancelled_err(
@@ -703,11 +713,17 @@ impl SharedDiscoveryHub {
                     if let Some(fork) = state.latched_fork.as_ref() {
                         return DiscoveryOutcome::Protocol(fork.clone());
                     }
-                    apply_snapshot_update(&mut state, &snapshot, now, true).err()
+                    match apply_snapshot_update(&mut state, &snapshot, now, true) {
+                        Ok(advanced) => (advanced, None),
+                        Err(fork_err) => (false, Some(fork_err)),
+                    }
                 };
                 if let Some(fork_err) = fork_to_latch {
                     self.latch_fork(fork_err.clone(), false);
                     return DiscoveryOutcome::Protocol(fork_err);
+                }
+                if advanced {
+                    self.deliver_advanced_snapshot_outside_lock();
                 }
                 DiscoveryOutcome::Ok(snapshot)
             }
@@ -744,29 +760,55 @@ impl SharedDiscoveryHub {
         }
     }
 
+    /// Delivers the latest committed snapshot to active subscribers strictly outside
+    /// `self.state`, serialized by `snapshot_delivery_lock` so concurrent watch and lookup
+    /// commits never reach listeners out of cursor order.
+    fn deliver_advanced_snapshot_outside_lock(&self) {
+        let mut last_delivered = lock_unpoisoned(&self.snapshot_delivery_lock);
+        loop {
+            let (snapshot, subscribers) = {
+                let mut state = lock_unpoisoned(&self.state);
+                if state.shutdown || state.latched_fork.is_some() {
+                    return;
+                }
+                let Some(latest) = state.latest.as_ref() else {
+                    return;
+                };
+                let latest_idx = latest.cursor.index.get();
+                if latest_idx <= *last_delivered {
+                    return;
+                }
+                *last_delivered = latest_idx;
+                (Arc::clone(latest), state.snapshot_active_subscribers())
+            };
+            for (listener, sub_stop) in subscribers {
+                if !sub_stop.is_aborted() {
+                    listener.on_notification(WatchNotification::Snapshot(Arc::clone(&snapshot)));
+                }
+            }
+        }
+    }
+
     fn on_watch_notification(&self, event: WatchNotification) {
         match event {
             WatchNotification::Snapshot(snapshot) => {
                 let now = Instant::now();
-                let (subscribers, fork_to_latch) = {
+                let (advanced, fork_to_latch) = {
                     let mut state = lock_unpoisoned(&self.state);
                     if state.shutdown || state.latched_fork.is_some() {
                         return;
                     }
                     match apply_snapshot_update(&mut state, &snapshot, now, false) {
-                        Ok(()) => (state.snapshot_active_subscribers(), None),
-                        Err(fork_err) => (Vec::new(), Some(fork_err)),
+                        Ok(advanced) => (advanced, None),
+                        Err(fork_err) => (false, Some(fork_err)),
                     }
                 };
                 if let Some(fork_err) = fork_to_latch {
                     self.latch_fork(fork_err, true);
                     return;
                 }
-                for (listener, sub_stop) in subscribers {
-                    if !sub_stop.is_aborted() {
-                        listener
-                            .on_notification(WatchNotification::Snapshot(Arc::clone(&snapshot)));
-                    }
+                if advanced {
+                    self.deliver_advanced_snapshot_outside_lock();
                 }
             }
             WatchNotification::ConnectivityChanged {
@@ -868,19 +910,19 @@ fn apply_snapshot_update(
     snapshot: &Arc<DiscoverySnapshot>,
     now: Instant,
     advance_freshness_on_equal: bool,
-) -> Result<()> {
+) -> Result<bool> {
     match state.latest.as_ref() {
         None => {
             state.latest = Some(Arc::clone(snapshot));
             state.last_quorum_confirmed_at = Some(now);
-            Ok(())
+            Ok(true)
         }
         Some(prev) => {
             if snapshot.cursor.index > prev.cursor.index {
                 let _ = validate_cursor_progression(&prev.cursor, &snapshot.cursor)?;
                 state.latest = Some(Arc::clone(snapshot));
                 state.last_quorum_confirmed_at = Some(now);
-                Ok(())
+                Ok(true)
             } else if snapshot.cursor.index == prev.cursor.index {
                 if snapshot.cursor != prev.cursor || !snapshot.canonically_equal(prev) {
                     return Err(raft_fork_err(format!(
@@ -891,10 +933,10 @@ fn apply_snapshot_update(
                 if advance_freshness_on_equal {
                     state.last_quorum_confirmed_at = Some(now);
                 }
-                Ok(())
+                Ok(false)
             } else {
                 validate_historical_prefix(&snapshot.cursor, &prev.cursor)?;
-                Ok(())
+                Ok(false)
             }
         }
     }
@@ -969,6 +1011,10 @@ impl DiscoveryClient for SharedHubClient {
 
     fn lookup_timeout(&self) -> Duration {
         self.hub.client.lookup_timeout()
+    }
+
+    fn latest_snapshot(&self) -> Result<Option<Arc<DiscoverySnapshot>>> {
+        self.hub.latest_snapshot()
     }
 
     fn watch(
@@ -3473,5 +3519,66 @@ mod tests {
                 "subsequent staggered 5 s wave must coalesce to 1 additional lookup for ({reason:?}, quorum_unavailable={quorum_unavailable})"
             );
         }
+    }
+
+    #[test]
+    fn shared_client_lookup_advance_notifies_subscribers_outside_lock_in_cursor_order() {
+        let client = MockDiscoveryClient::new();
+        let hub = SharedDiscoveryHub::new(
+            Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+            test_data_plane_roots(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let shared = hub.shared_client();
+
+        // Register a subscriber whose callback re-enters hub.latest_snapshot() to prove
+        // `hub.state` is not held during lookup fan-out.
+        let hub_for_cb = Arc::clone(&hub);
+        let reentered = Arc::new(AtomicBool::new(false));
+        let reentered_cb = Arc::clone(&reentered);
+        let sub = RecordingListener::with_callback(move |ev| {
+            if matches!(ev, WatchNotification::Snapshot(_)) {
+                assert!(hub_for_cb.latest_snapshot().unwrap().is_some());
+                reentered_cb.store(true, Ordering::SeqCst);
+            }
+        });
+        let _h = shared
+            .watch(None, Duration::ZERO, sub.as_listener(), None)
+            .unwrap();
+
+        let snap1 = make_snapshot(1, vec![make_server(NODE_1, 9009, "az-1", true)]);
+        let snap1_hook = Arc::clone(&snap1);
+        client.set_lookup_hook(move |_, _, _| DiscoveryOutcome::Ok(Arc::clone(&snap1_hook)));
+        assert!(matches!(
+            shared.lookup_fresh(Duration::from_secs(1), &LookupAbortHandle::new()),
+            DiscoveryOutcome::Ok(_)
+        ));
+        assert!(reentered.load(Ordering::SeqCst));
+        let evs1 = sub.take_events();
+        assert_eq!(evs1.len(), 1);
+        assert!(matches!(&evs1[0], WatchNotification::Snapshot(s) if s.cursor.index == nz(1)));
+
+        // A second lookup advancing to index 2 (e.g. NoActive withdrawal while watch is disconnected)
+        // must immediately fan out to active subscribers.
+        let snap2 = make_snapshot(2, vec![]);
+        let snap2_hook = Arc::clone(&snap2);
+        client.set_lookup_hook(move |_, _, _| DiscoveryOutcome::Ok(Arc::clone(&snap2_hook)));
+        assert!(matches!(
+            shared.lookup_fresh(Duration::from_secs(1), &LookupAbortHandle::new()),
+            DiscoveryOutcome::Ok(_)
+        ));
+        let evs2 = sub.take_events();
+        assert_eq!(evs2.len(), 1);
+        assert!(matches!(&evs2[0], WatchNotification::Snapshot(s) if s.cursor.index == nz(2)));
+
+        // Equal cursor or historical-prefix lookup does not emit duplicate or regressed snapshots.
+        let snap1_old = Arc::clone(&snap1);
+        client.set_lookup_hook(move |_, _, _| DiscoveryOutcome::Ok(Arc::clone(&snap1_old)));
+        assert!(matches!(
+            shared.lookup_fresh(Duration::from_secs(1), &LookupAbortHandle::new()),
+            DiscoveryOutcome::Ok(_)
+        ));
+        assert!(sub.take_events().is_empty());
     }
 }

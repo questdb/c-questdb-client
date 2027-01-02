@@ -195,6 +195,12 @@ impl DnsPlaneGate {
 ///
 /// Even when the caller times out or aborts, the worker keeps counting against the plane's
 /// 16-worker cap until OS resolution finishes, preventing unbounded thread growth.
+#[cfg(test)]
+pub(crate) struct DnsWorkerPermit {
+    gate: Arc<DnsPlaneGate>,
+}
+
+#[cfg(not(test))]
 struct DnsWorkerPermit {
     gate: Arc<DnsPlaneGate>,
 }
@@ -222,6 +228,29 @@ fn gate_for(plane: DnsPlane) -> &'static Arc<DnsPlaneGate> {
             DATA_PLANE_DNS_GATE.get_or_init(|| DnsPlaneGate::new(MAX_DATA_PLANE_DNS_WORKERS))
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn acquire_production_dns_permits_for_test(
+    plane: DnsPlane,
+    count: usize,
+) -> Vec<DnsWorkerPermit> {
+    let gate = gate_for(plane);
+    let abort = LookupAbortHandle::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut permits = Vec::with_capacity(count);
+    for _ in 0..count {
+        permits.push(
+            gate.acquire(deadline, &abort)
+                .expect("acquire production DNS worker permit"),
+        );
+    }
+    permits
+}
+
+#[cfg(test)]
+pub(crate) fn production_dns_active_workers_for_test(plane: DnsPlane) -> usize {
+    gate_for(plane).active_workers()
 }
 
 /// Splits remaining monotonic budget linearly across `remaining_count` candidates:

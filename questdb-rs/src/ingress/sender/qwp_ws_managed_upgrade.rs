@@ -36,8 +36,9 @@ use crate::discovery::types::{
     MAX_BINDING_HEADER_BYTES as DISCOVERY_MAX_BINDING_HEADER_BYTES, TlsPeerName,
     validate_outbound_http_header, validate_outbound_http_host, validate_outbound_http_path,
 };
+use crate::display_text::sanitize_display_text;
 use crate::error::{self, Error, ErrorCode, ManagedHandshakeRefusal, Result};
-use crate::token_provider::bearer_challenge::sanitized_bearer_error;
+use crate::token_provider::bearer_challenge::sanitized_bearer_error_redacted;
 use crate::token_provider::redaction::sanitize_error_text;
 
 #[allow(dead_code)]
@@ -475,9 +476,11 @@ impl ManagedQwpUpgradeRequest {
         body: &[u8],
         auth_header: Option<&str>,
     ) -> Error {
+        let credential = auth_header.map_or("", authorization_credential);
         if status == 401 || status == 403 {
             let www_authenticate = join_all_headers_ci(headers, "www-authenticate");
-            let bearer_error = sanitized_bearer_error(www_authenticate.as_deref());
+            let bearer_error =
+                sanitized_bearer_error_redacted(www_authenticate.as_deref(), credential);
             let detail = bearer_error
                 .as_deref()
                 .map_or_else(String::new, |error| format!(" [error={error}]"));
@@ -490,7 +493,7 @@ impl ManagedQwpUpgradeRequest {
             .with_bearer_challenge_error(bearer_error);
         }
 
-        let error_code = sanitize_error_code(headers);
+        let error_code = sanitize_error_code_redacted(headers, credential);
         if (300..=399).contains(&status) {
             return managed_handshake_refused_error(
                 false,
@@ -521,18 +524,27 @@ impl ManagedQwpUpgradeRequest {
 /// caps at `MAX_ERROR_CODE_BYTES` (128 bytes), and trims leading/trailing ASCII spaces.
 #[allow(dead_code)]
 pub(crate) fn sanitize_error_code(headers: &[(&str, &str)]) -> Option<String> {
+    sanitize_error_code_redacted(headers, "")
+}
+
+/// Like [`sanitize_error_code`], while redacting `credential` both before and
+/// after control-byte stripping and strictly before truncation so an echoed
+/// credential cannot leak into `Error` messages or structured refusal fields.
+fn sanitize_error_code_redacted(headers: &[(&str, &str)], credential: &str) -> Option<String> {
     let raw = headers
         .iter()
         .filter(|&&(name, _)| name.eq_ignore_ascii_case(HEADER_QUESTDB_ERROR_CODE))
         .map(|&(_, value)| value.trim())
         .find(|value| !value.is_empty())?;
-    let filtered: String = raw
+    let pre = redact_credential(raw, credential);
+    let filtered: String = pre
         .bytes()
         .filter(|b| (0x20..=0x7E).contains(b))
-        .take(MAX_ERROR_CODE_BYTES)
         .map(char::from)
         .collect();
-    let trimmed = filtered.trim_matches(' ');
+    let post = redact_credential(&filtered, credential);
+    let bounded = &post[..post.floor_char_boundary(MAX_ERROR_CODE_BYTES)];
+    let trimmed = bounded.trim_matches(' ');
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
@@ -735,9 +747,14 @@ fn reject_reason_detail(
         return String::new();
     };
     let raw_body = String::from_utf8_lossy(body_slice);
-    // Redact before truncating so a boundary cut never leaves a partial credential.
-    let redacted = redact_credential(&raw_body, auth_header.map_or("", authorization_credential));
-    let bounded = &redacted[..redacted.floor_char_boundary(MAX_REJECT_REASON_BYTES)];
+    let credential = auth_header.map_or("", authorization_credential);
+    // Redact before AND after control-byte stripping (so inserted control bytes
+    // like BEL cannot split a credential and evade redaction), and strictly
+    // before truncating so a boundary cut never leaves a partial credential.
+    let pre_redacted = redact_credential(&raw_body, credential);
+    let normalized = sanitize_display_text(&pre_redacted);
+    let post_redacted = redact_credential(&normalized, credential);
+    let bounded = &post_redacted[..post_redacted.floor_char_boundary(MAX_REJECT_REASON_BYTES)];
     let clean = sanitize_error_text(bounded.trim());
     let clean = clean.trim();
     if clean.is_empty() {
@@ -1896,10 +1913,15 @@ mod tests {
             assert!(!err.msg().contains("sentinel"), "{err}");
             assert!(!err.msg().contains("secret"), "{err}");
             assert!(!err.msg().contains("token"), "{err}");
-            if padding.len() == 4_088 {
+            if padding.starts_with(' ') {
                 assert!(
                     err.msg().contains("[reason=[redacte]"),
                     "expected truncated redaction marker, got: {err}"
+                );
+            } else if padding.starts_with('\u{7}') {
+                assert!(
+                    err.msg().contains("[reason=[redacted credential]]"),
+                    "control-byte padding stripped before truncation keeps full redaction marker, got: {err}"
                 );
             }
         }
@@ -1989,6 +2011,70 @@ mod tests {
                 "Managed QWP handshake refused: HTTP 101 framing validation failed: {} [status=101, retriable=true]",
                 "x".repeat(256)
             )
+        );
+    }
+
+    #[test]
+    fn classify_non_101_redacts_credentials_in_headers_and_across_control_bytes() {
+        let secret = "SUPER_SECRET_TOKEN_987654";
+        let auth = format!("Bearer {secret}");
+
+        // 1. Echoed credential in WWW-Authenticate Bearer error (both direct and BEL-split).
+        for echoed in [
+            format!("Bearer error=\"{secret}\""),
+            "Bearer error=\"SUPER_SECRET_\x07TOKEN_987654\"".to_owned(),
+        ] {
+            let err = ManagedQwpUpgradeRequest::classify_non_101(
+                401,
+                &[("WWW-Authenticate", echoed.as_str())],
+                b"",
+                Some(&auth),
+            );
+            assert_eq!(err.code(), ErrorCode::AuthError);
+            assert!(!err.msg().contains(secret), "leaked in msg: {}", err.msg());
+            assert_eq!(err.bearer_challenge_error(), Some("[redacted credential]"));
+        }
+
+        // 2. Echoed credential in X-QuestDB-Error-Code (direct and BEL-split, before truncation).
+        for echoed in [
+            format!("err_{secret}_tail"),
+            "err_SUPER_SECRET_\x07TOKEN_987654_tail".to_owned(),
+        ] {
+            let err = ManagedQwpUpgradeRequest::classify_non_101(
+                409,
+                &[("X-QuestDB-Error-Code", echoed.as_str())],
+                b"",
+                Some(&auth),
+            );
+            assert_eq!(err.code(), ErrorCode::ManagedHandshakeRefused);
+            assert!(!err.msg().contains(secret), "leaked in msg: {}", err.msg());
+            let code = err
+                .managed_handshake_refusal()
+                .and_then(|r| r.error_code())
+                .expect("error_code present");
+            assert!(!code.contains(secret), "leaked in error_code: {code}");
+            assert!(
+                code.contains("[redacted credential]"),
+                "expected redaction: {code}"
+            );
+        }
+
+        // 3. BEL-split credential in text/plain rejection body cannot evade redaction.
+        let body = b"bad token SUPER_SECRET_\x07TOKEN_987654 rejected";
+        let len_str = body.len().to_string();
+        let err = ManagedQwpUpgradeRequest::classify_non_101(
+            401,
+            &[("Content-Type", "text/plain"), ("Content-Length", &len_str)],
+            body,
+            Some(&auth),
+        );
+        assert_eq!(err.code(), ErrorCode::AuthError);
+        assert!(!err.msg().contains(secret), "leaked in body: {}", err.msg());
+        assert!(
+            err.msg()
+                .contains("[reason=bad token [redacted credential] rejected]"),
+            "unexpected body diagnostic: {}",
+            err.msg()
         );
     }
 }

@@ -4218,6 +4218,57 @@ fn acquire_qwp_ws_provider_header(
     }
 }
 
+/// Acquires a Bearer header for a managed QWP write connect round within
+/// `overall_deadline` and the managed cancellation boundary (`root_abort` and
+/// optional `traffic_gate`).
+///
+/// Always uses isolated acquisition (or cancellation-aware refreshing waits) so
+/// a blocking provider can never hold a managed connect or pool borrow past
+/// its connect budget or cancellation, while preserving callback-reentrancy
+/// checks inside `TokenProvider::bearer_header_isolated_until`.
+fn acquire_managed_qwp_ws_provider_header(
+    provider: &crate::token_provider::TokenProvider,
+    overall_deadline: Instant,
+    traffic_gate: Option<&TrafficGate>,
+    root_abort: &LookupAbortHandle,
+) -> crate::Result<String> {
+    if root_abort.is_aborted() || traffic_gate.is_some_and(TrafficGate::is_shutdown) {
+        return Err(crate::Error::new(
+            crate::ErrorCode::Cancelled,
+            "managed QWP write connect cancelled",
+        ));
+    }
+    if Instant::now() >= overall_deadline {
+        return Err(crate::Error::new(
+            crate::ErrorCode::ConnectTimeout,
+            "managed QWP write connect budget exhausted during token acquisition",
+        ));
+    }
+    let result = provider.bearer_header_isolated_until(|| {
+        root_abort.is_aborted()
+            || traffic_gate.is_some_and(TrafficGate::is_shutdown)
+            || Instant::now() >= overall_deadline
+    });
+    if root_abort.is_aborted() || traffic_gate.is_some_and(TrafficGate::is_shutdown) {
+        return Err(crate::Error::new(
+            crate::ErrorCode::Cancelled,
+            "managed QWP write connect cancelled",
+        ));
+    }
+    match result {
+        Err(err)
+            if crate::token_provider::is_provider_shutdown_error(&err)
+                && Instant::now() >= overall_deadline =>
+        {
+            Err(crate::Error::new(
+                crate::ErrorCode::ConnectTimeout,
+                "managed QWP write connect budget exhausted during token acquisition",
+            ))
+        }
+        other => other,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn connect_qwp_ws_endpoint_round<A: QwpWsHealthAccess>(
     endpoints: &Arc<[QwpWsEndpoint]>,
@@ -4941,6 +4992,48 @@ fn register_managed_traffic_handle<'a>(
     Ok(registration)
 }
 
+#[cfg(test)]
+type BeforePost101CommitHook = Box<dyn FnMut()>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_POST_101_COMMIT_HOOK: std::cell::RefCell<Option<BeforePost101CommitHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct BeforePost101CommitHookGuard;
+
+#[cfg(test)]
+impl BeforePost101CommitHookGuard {
+    fn new(hook: BeforePost101CommitHook) -> Self {
+        BEFORE_POST_101_COMMIT_HOOK.with(|cell| *cell.borrow_mut() = Some(hook));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for BeforePost101CommitHookGuard {
+    fn drop(&mut self) {
+        BEFORE_POST_101_COMMIT_HOOK.with(|cell| {
+            let _ = cell.borrow_mut().take();
+        });
+    }
+}
+
+#[cfg(test)]
+fn invoke_before_post_101_commit_hook() {
+    let mut hook = BEFORE_POST_101_COMMIT_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(ref mut f) = hook {
+        f();
+    }
+    BEFORE_POST_101_COMMIT_HOOK.with(|cell| {
+        if cell.borrow().is_none() {
+            *cell.borrow_mut() = hook;
+        }
+    });
+}
+
 /// Dials, completes TLS with `binding.tls_identity` SAN verification and
 /// unconditionally disabled client auth, validates the strict Seam 2 HTTP `101`
 /// upgrade, and executes the atomic post-`101` fence commit check before any
@@ -4948,6 +5041,7 @@ fn register_managed_traffic_handle<'a>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn establish_managed_connection(
     attempt: ConnectAttempt,
+    sync_fencer: Option<(&Arc<dyn DiscoveryClient>, &ManagedConnectFencer)>,
     roots: &TlsRootsReloader,
     addr_offset: &mut usize,
     qwp_ws: &QwpWsConfig,
@@ -5127,6 +5221,27 @@ pub(crate) fn establish_managed_connection(
         .collect();
     let accepted = upgrade_req.validate_101_headers(&hdr_pairs)?;
 
+    #[cfg(test)]
+    invoke_before_post_101_commit_hook();
+
+    // Synchronize the fencer against the shared hub's latest committed snapshot
+    // (if backed by a hub) before the atomic post-101 commit check so a topology
+    // change committed by another pooled lookup can never race past commit_before_write.
+    if let Some((client, fencer)) = sync_fencer {
+        match client.latest_snapshot() {
+            Ok(Some(latest)) => {
+                fencer.observe_watch_snapshot(latest)?;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if err.is_raft_history_fork() {
+                    fencer.observe_raft_fork(err.clone());
+                }
+                return Err(err);
+            }
+        }
+    }
+
     // Atomic post-101 fence commit check before any QWP byte can be transmitted.
     if root_abort.is_aborted() || traffic_gate.is_some_and(TrafficGate::is_shutdown) {
         return Err(crate::Error::new(
@@ -5249,9 +5364,16 @@ pub(crate) fn connect_managed_write_round(
 
     let mut provided_header: Option<Zeroizing<String>> = match qwp_ws.token_provider.as_ref() {
         Some(provider) => {
-            let acquired = acquire_qwp_ws_provider_header(provider, connect_kind, traffic_gate);
+            let acquired = acquire_managed_qwp_ws_provider_header(
+                provider,
+                overall_deadline,
+                traffic_gate,
+                root_abort,
+            );
             Some(Zeroizing::new(acquired.map_err(|err| {
-                if provider_cancelled_by_shutdown(&err, traffic_gate) {
+                if err.code() == crate::ErrorCode::Cancelled
+                    || provider_cancelled_by_shutdown(&err, traffic_gate)
+                {
                     log::debug!(
                         "questdb: QWP/WebSocket token provider acquisition \
                          abandoned because the transport is shutting down"
@@ -5375,6 +5497,7 @@ pub(crate) fn connect_managed_write_round(
 
         let connected = establish_managed_connection(
             attempt,
+            Some((client, fencer)),
             roots,
             addr_offset,
             qwp_ws,
@@ -5401,10 +5524,22 @@ pub(crate) fn connect_managed_write_round(
             auth_rotation_retry_used = true;
             let rotated = match crate::token_provider::with_rejected_credential(
                 provided_header.as_deref().map(String::as_str),
-                || acquire_qwp_ws_provider_header(provider, connect_kind, traffic_gate),
+                || {
+                    acquire_managed_qwp_ws_provider_header(
+                        provider,
+                        overall_deadline,
+                        traffic_gate,
+                        root_abort,
+                    )
+                },
             ) {
                 Ok(rotated) => Zeroizing::new(rotated),
                 Err(err) => {
+                    if err.code() == crate::ErrorCode::Cancelled
+                        || provider_cancelled_by_shutdown(&err, traffic_gate)
+                    {
+                        return Err(err);
+                    }
                     let code = err.code();
                     let message = format!(
                         "QWP/WebSocket credential rejected with HTTP 401 at {}:{}; \
@@ -5413,9 +5548,8 @@ pub(crate) fn connect_managed_write_round(
                         endpoint_port,
                         err.msg()
                     );
-                    let shutdown = provider_cancelled_by_shutdown(&err, traffic_gate);
                     let err = err.reclassified(code, message);
-                    if let Some(events) = events.filter(|_| !shutdown) {
+                    if let Some(events) = events {
                         events.token_provider_failed(
                             Some((&endpoint_host, &endpoint_port)),
                             &err,
@@ -6846,7 +6980,14 @@ pub(crate) fn qwp_ws_close_drain_background(
 ) -> crate::Result<()> {
     let deadline = saturating_deadline(Instant::now(), state.close_drain_timeout);
     let result = state.runner.close_drain(state.close_drain_timeout);
-    state.runner.abort_connects();
+    // Only abort background connects once delivery actually drained cleanly and
+    // closed the queue (non-zero timeout returning Ok). When close_drain times
+    // out or close_drain_timeout == 0 skips waiting, the caller still owns the
+    // sender and pending frames must keep draining until either they finish or
+    // the sender is dropped (`SyncQwpWsRunner::drop` aborts connects on drop).
+    if result.is_ok() && !state.close_drain_timeout.is_zero() {
+        state.runner.abort_connects();
+    }
     if let Some(mut orphan_pool) = state.orphan_pool.take() {
         orphan_pool.close_by_deadline(deadline);
     }
@@ -6864,14 +7005,39 @@ pub(crate) fn qwp_ws_begin_close_background(state: &SyncQwpWsHandlerState) {
 /// frame, then close the queue and the orphan-drainer pool. A `None` deadline
 /// waits indefinitely; an already-elapsed deadline fails fast. Pairs with
 /// [`qwp_ws_begin_close_background`].
+///
+/// Leaves the background runner active if the drain times out while the caller
+/// still retains the sender; disposal paths that immediately drop the sender
+/// should call [`qwp_ws_drain_to_deadline_for_drop_background`].
+#[allow(dead_code)]
 pub(crate) fn qwp_ws_drain_to_deadline_background(
     state: &mut SyncQwpWsHandlerState,
     deadline: Option<Instant>,
 ) -> crate::Result<()> {
+    qwp_ws_drain_to_deadline_background_inner(state, deadline, false)
+}
+
+/// Pool-retirement disposal variant of [`qwp_ws_drain_to_deadline_background`]:
+/// unconditionally aborts pending runner connects after the drain attempt
+/// because the caller is immediately dropping the sender.
+pub(crate) fn qwp_ws_drain_to_deadline_for_drop_background(
+    state: &mut SyncQwpWsHandlerState,
+    deadline: Option<Instant>,
+) -> crate::Result<()> {
+    qwp_ws_drain_to_deadline_background_inner(state, deadline, true)
+}
+
+fn qwp_ws_drain_to_deadline_background_inner(
+    state: &mut SyncQwpWsHandlerState,
+    deadline: Option<Instant>,
+    disposing: bool,
+) -> crate::Result<()> {
     let orphan_deadline =
         deadline.unwrap_or_else(|| saturating_deadline(Instant::now(), state.close_drain_timeout));
     let result = state.runner.drain_to_deadline(deadline);
-    state.runner.abort_connects();
+    if disposing || result.is_ok() {
+        state.runner.abort_connects();
+    }
     if let Some(mut orphan_pool) = state.orphan_pool.take() {
         orphan_pool.close_by_deadline(orphan_deadline);
     }
@@ -11386,6 +11552,7 @@ mod tests {
 
         enum ManagedTlsServerAction {
             Accept101 { post_101_bytes: Arc<AtomicUsize> },
+            Accept101AndAckOneFrame,
             RawResponse(String),
             StallUntil(Arc<LookupAbortHandle>),
         }
@@ -11524,6 +11691,52 @@ mod tests {
                                 total += n;
                             }
                             post_101_bytes.store(total, Ordering::Release);
+                        }
+                        ManagedTlsServerAction::Accept101AndAckOneFrame => {
+                            let resp = build_valid_managed_101_response(&req_text);
+                            let _ = tls.write_all(resp.as_bytes());
+                            let _ = tls.flush();
+                            // Read the first client QWP WS binary frame, then reply with
+                            // QWP OK (0x00, seq=0, [("t", 1)]) + DurableAck (0x02, [("t", 1)]).
+                            if let Ok(n) = tls.read(&mut buf)
+                                && n > 0
+                            {
+                                let mut ok_payload = vec![0x00u8];
+                                ok_payload.extend_from_slice(&0u64.to_le_bytes());
+                                ok_payload.extend_from_slice(&1u16.to_le_bytes());
+                                ok_payload.extend_from_slice(&1u16.to_le_bytes());
+                                ok_payload.extend_from_slice(b"t");
+                                ok_payload.extend_from_slice(&1i64.to_le_bytes());
+
+                                let mut durable_payload = vec![0x02u8];
+                                durable_payload.extend_from_slice(&1u16.to_le_bytes());
+                                durable_payload.extend_from_slice(&1u16.to_le_bytes());
+                                durable_payload.extend_from_slice(b"t");
+                                durable_payload.extend_from_slice(&1i64.to_le_bytes());
+
+                                for payload in [ok_payload, durable_payload] {
+                                    let mut frame = Vec::with_capacity(2 + payload.len());
+                                    frame.push(0x82u8);
+                                    frame.push(payload.len() as u8);
+                                    frame.extend_from_slice(&payload);
+                                    let _ = tls.write_all(&frame);
+                                }
+                                let _ = tls.flush();
+                                while !shutdown_srv.load(Ordering::Acquire) {
+                                    match tls.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(_) => {}
+                                        Err(ref err)
+                                            if matches!(
+                                                err.kind(),
+                                                ErrorKind::WouldBlock
+                                                    | ErrorKind::TimedOut
+                                                    | ErrorKind::Interrupted
+                                            ) => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
                         }
                         ManagedTlsServerAction::RawResponse(resp) => {
                             let _ = tls.write_all(resp.as_bytes());
@@ -11850,6 +12063,7 @@ mod tests {
                 .unwrap();
             let connected = establish_managed_connection(
                 attempt0,
+                None,
                 &roots,
                 &mut addr_offset,
                 &qwp_ws,
@@ -11873,6 +12087,7 @@ mod tests {
                 .unwrap();
             let err = match establish_managed_connection(
                 attempt1,
+                None,
                 &roots,
                 &mut addr_offset,
                 &qwp_ws,
@@ -12252,7 +12467,7 @@ mod tests {
                 let started = Instant::now();
                 let _ = if use_drain_to_deadline {
                     qwp_ws_begin_close_background(&state);
-                    qwp_ws_drain_to_deadline_background(&mut state, Some(Instant::now()))
+                    qwp_ws_drain_to_deadline_for_drop_background(&mut state, Some(Instant::now()))
                 } else {
                     qwp_ws_close_drain_background(&mut state)
                 };
@@ -13357,6 +13572,375 @@ mod tests {
                     Some("authority_unavailable")
                 );
             }
+        }
+
+        #[test]
+        fn pooled_lookup_withdrawal_after_101_fences_first_qwp_byte_deterministically() {
+            use crate::discovery::hub::SharedDiscoveryHub;
+
+            let post_101_bytes = Arc::new(AtomicUsize::new(usize::MAX));
+            let post_101_bytes_s = Arc::clone(&post_101_bytes);
+            let (port, server) =
+                spawn_managed_tls_server(1, move |_idx, _req| ManagedTlsServerAction::Accept101 {
+                    post_101_bytes: Arc::clone(&post_101_bytes_s),
+                });
+
+            let snap1 = active_snapshot("127.0.0.1", port, 1, 1);
+            let snap2_no_active = Arc::new(DiscoverySnapshot {
+                cursor: test_cursor(2),
+                primary: PrimaryProjection::NoActive {
+                    reason: ReasonCode::CatchupPending,
+                },
+                servers: Vec::new(),
+            });
+            let snap3_refused = Arc::new(DiscoverySnapshot {
+                cursor: test_cursor(3),
+                primary: PrimaryProjection::BindingRefused {
+                    reason: ReasonCode::IdentityConflict,
+                },
+                servers: Vec::new(),
+            });
+
+            let raw_client = Arc::new(ScriptedDiscoveryClient::new(vec![
+                DiscoveryOutcome::Ok(snap1),
+                DiscoveryOutcome::Ok(snap2_no_active),
+                DiscoveryOutcome::Ok(snap3_refused),
+            ]));
+            let temp = TempDir::new().unwrap();
+            let ca_path = temp.path().join("ca.pem");
+            fs::write(&ca_path, tls_fixture_bytes("server_rootCA.pem")).unwrap();
+            let roots = test_roots_with_ca(Some(ca_path));
+            let hub = SharedDiscoveryHub::new(
+                raw_client as Arc<dyn DiscoveryClient>,
+                Arc::clone(&roots),
+                Duration::from_secs(30),
+            )
+            .expect("hub");
+            let shared = hub.shared_client();
+
+            // Strictly AFTER HTTP 101 is accepted and validated, simulate a concurrent
+            // pooled lookup committing index 2 (NoActive) into `hub.latest` while the
+            // watch stream is silent.
+            let hook_ran = Arc::new(AtomicBool::new(false));
+            let hook_ran_cb = Arc::clone(&hook_ran);
+            let shared_hook = Arc::clone(&shared);
+            let _hook_guard = BeforePost101CommitHookGuard::new(Box::new(move || {
+                hook_ran_cb.store(true, Ordering::Release);
+                let abort = LookupAbortHandle::new();
+                let outcome = shared_hook.lookup_fresh(Duration::from_secs(2), &abort);
+                assert!(matches!(outcome, DiscoveryOutcome::Ok(_)));
+            }));
+
+            let qwp_ws = QwpWsConfig::default().normalized_for_discovery().unwrap();
+            let fencer = ManagedConnectFencer::new();
+            let attempt_abort_slot = Arc::new(Mutex::new(None));
+            let root_abort = LookupAbortHandle::new();
+            let mut addr_offset = 0usize;
+
+            let err = match connect_managed_write_round(
+                &shared,
+                &fencer,
+                &roots,
+                Duration::ZERO,
+                &attempt_abort_slot,
+                &mut addr_offset,
+                QwpWsConnectKind::Foreground,
+                &qwp_ws,
+                None,
+                None,
+                None,
+                &root_abort,
+                Some(Duration::from_secs(5)),
+            ) {
+                Ok(_) => panic!("withdrawn primary must be fenced before first QWP byte"),
+                Err(err) => err,
+            };
+
+            server.stop_and_join();
+            hub.close(Duration::from_millis(100));
+
+            assert!(hook_ran.load(Ordering::Acquire), "post-101 hook must fire");
+            assert_eq!(
+                err.code(),
+                crate::ErrorCode::DiscoveryRefused,
+                "attempt 1 fenced by NoActive (idx 2), attempt 2 fails fast on idx 3: {err}"
+            );
+            assert_eq!(
+                post_101_bytes.load(Ordering::Acquire),
+                0,
+                "withdrawn primary must receive 0 QWP bytes after HTTP 101"
+            );
+        }
+
+        #[test]
+        fn close_drain_timeout_and_zero_timeout_keep_runner_alive_for_later_wait() {
+            use std::sync::Condvar;
+
+            for close_timeout in [Duration::from_millis(20), Duration::ZERO] {
+                let gate = Arc::new((Mutex::new(false), Condvar::new()));
+                let entered = Arc::new((Mutex::new(false), Condvar::new()));
+
+                struct GatedClient {
+                    gate: Arc<(Mutex<bool>, Condvar)>,
+                    entered: Arc<(Mutex<bool>, Condvar)>,
+                    snap: Arc<DiscoverySnapshot>,
+                }
+                impl DiscoveryClient for GatedClient {
+                    fn lookup_fresh(
+                        &self,
+                        timeout: Duration,
+                        abort: &LookupAbortHandle,
+                    ) -> DiscoveryOutcome {
+                        {
+                            let mut e = self.entered.0.lock().unwrap();
+                            *e = true;
+                            self.entered.1.notify_all();
+                        }
+                        let deadline = Instant::now() + timeout;
+                        let mut g = self.gate.0.lock().unwrap();
+                        while !*g && !abort.is_aborted() {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                return DiscoveryOutcome::Unavailable {
+                                    reason: ReasonCode::RequestTimeout,
+                                    quorum_unavailable: false,
+                                    detail: "gated lookup timeout".to_owned(),
+                                };
+                            }
+                            let (next, _) = self
+                                .gate
+                                .1
+                                .wait_timeout(g, rem.min(Duration::from_millis(20)))
+                                .unwrap();
+                            g = next;
+                        }
+                        if abort.is_aborted() {
+                            return DiscoveryOutcome::Cancelled(crate::Error::new(
+                                crate::ErrorCode::Cancelled,
+                                "cancelled",
+                            ));
+                        }
+                        DiscoveryOutcome::Ok(Arc::clone(&self.snap))
+                    }
+                    fn watch(
+                        &self,
+                        _: Option<Cursor>,
+                        _: Duration,
+                        _: Arc<dyn WatchListener>,
+                        parent_stop: Option<LookupAbortHandle>,
+                    ) -> crate::Result<WatchHandle> {
+                        Ok(WatchHandle::from_parts(
+                            parent_stop
+                                .as_ref()
+                                .map_or_else(LookupAbortHandle::new, LookupAbortHandle::child),
+                            None,
+                        ))
+                    }
+                    fn pinned_scope(&self) -> ObservedScopePins {
+                        ObservedScopePins::default()
+                    }
+                    fn close(&self) {}
+                }
+
+                // Server accepts 101, reads 1 QWP binary frame, and sends 0x00 OK + 0x02 DurableAck.
+                let (port, server) = spawn_managed_tls_server(1, move |_idx, _req| {
+                    ManagedTlsServerAction::Accept101AndAckOneFrame
+                });
+
+                let client = Arc::new(GatedClient {
+                    gate: Arc::clone(&gate),
+                    entered: Arc::clone(&entered),
+                    snap: active_snapshot("127.0.0.1", port, 1, 1),
+                });
+                let temp = TempDir::new().unwrap();
+                let ca_path = temp.path().join("ca.pem");
+                fs::write(&ca_path, tls_fixture_bytes("server_rootCA.pem")).unwrap();
+                let roots = test_roots_with_ca(Some(ca_path));
+                let qwp_ws = QwpWsConfig {
+                    initial_connect_retry: ConfigSetting::new_specified(
+                        QwpWsInitialConnectMode::Async,
+                    ),
+                    close_flush_timeout: ConfigSetting::new_specified(close_timeout),
+                    ..Default::default()
+                }
+                .normalized_for_discovery()
+                .unwrap();
+                let inputs = ManagedQwpWsInputs {
+                    client: client as Arc<dyn DiscoveryClient>,
+                    roots,
+                    attach_delay: Duration::from_millis(1_000),
+                };
+                let mut state =
+                    connect_managed_qwp_ws_background_state(inputs, &qwp_ws, None, None, None)
+                        .expect("start async background sender");
+
+                // Publish a frame before the server is reachable.
+                let fsn =
+                    publish_qwp_ws_payload_background(&mut state, b"QWP1pending", 65_536).unwrap();
+                assert_eq!(fsn, 0);
+
+                // Wait until the runner has entered its lookup.
+                {
+                    let mut e = entered.0.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while !*e {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        assert!(!rem.is_zero(), "runner did not enter lookup");
+                        let (next, _) = entered.1.wait_timeout(e, rem).unwrap();
+                        e = next;
+                    }
+                }
+
+                // close_drain times out (for 20 ms) or skips wait (for 0 ms),
+                // but MUST keep the runner active so delivery can still complete.
+                let drain_res = qwp_ws_close_drain_background(&mut state);
+                if close_timeout.is_zero() {
+                    assert!(drain_res.is_ok(), "zero timeout skips wait: {drain_res:?}");
+                } else {
+                    assert!(
+                        drain_res.is_err(),
+                        "finite timeout must fail while lookup is blocked"
+                    );
+                }
+
+                // Release lookup gate: runner must still connect and confirm fsn 0.
+                {
+                    let mut g = gate.0.lock().unwrap();
+                    *g = true;
+                    gate.1.notify_all();
+                }
+
+                let wait_deadline = Instant::now() + Duration::from_secs(5);
+                while qwp_ws_acked_fsn_background(&state).unwrap() != Some(0) {
+                    assert!(
+                        Instant::now() < wait_deadline,
+                        "runner stopped after close_drain({close_timeout:?}); fsn 0 never confirmed"
+                    );
+                    let progress_gen = qwp_ws_progress_generation_background(&state);
+                    qwp_ws_wait_for_progress_background(&state, progress_gen, Some(wait_deadline));
+                }
+
+                drop(state);
+                server.stop_and_join();
+            }
+        }
+
+        #[test]
+        fn managed_foreground_credential_acquisition_honors_abort_and_deadline() {
+            use std::sync::Condvar;
+
+            struct BlockingGuard {
+                gate: Arc<(Mutex<bool>, Condvar)>,
+            }
+            impl Drop for BlockingGuard {
+                fn drop(&mut self) {
+                    let mut g = self.gate.0.lock().unwrap();
+                    *g = true;
+                    self.gate.1.notify_all();
+                }
+            }
+
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let _release_on_drop = BlockingGuard {
+                gate: Arc::clone(&gate),
+            };
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+
+            let gate_p = Arc::clone(&gate);
+            let entered_p = Arc::clone(&entered);
+            let provider = crate::token_provider::TokenProvider::new(move || {
+                {
+                    let mut e = entered_p.0.lock().unwrap();
+                    *e = true;
+                    entered_p.1.notify_all();
+                }
+                let mut g = gate_p.0.lock().unwrap();
+                while !*g {
+                    g = gate_p.1.wait(g).unwrap();
+                }
+                Ok::<_, crate::Error>("NEVER_REACHED".to_owned())
+            });
+
+            let qwp_ws = QwpWsConfig {
+                token_provider: Some(provider),
+                connect_timeout: ConfigSetting::new_specified(Some(Duration::from_secs(10))),
+                ..Default::default()
+            }
+            .normalized_for_discovery()
+            .unwrap();
+
+            let client: Arc<dyn DiscoveryClient> = Arc::new(ScriptedDiscoveryClient::new(vec![]));
+            let roots = test_roots();
+
+            // 1. Pooled direct foreground connect (traffic_gate = None) wakes promptly on root_abort.
+            let root_abort = LookupAbortHandle::new();
+            let abort_trigger = root_abort.clone();
+            let entered_w = Arc::clone(&entered);
+            let aborter = thread::spawn(move || {
+                let mut e = entered_w.0.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !*e {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    assert!(!rem.is_zero(), "blocking token provider never entered");
+                    let (next, _) = entered_w.1.wait_timeout(e, rem).unwrap();
+                    e = next;
+                }
+                abort_trigger.abort();
+            });
+
+            let fencer = ManagedConnectFencer::new();
+            let slot = Arc::new(Mutex::new(None));
+            let mut offset = 0usize;
+            let err = match connect_managed_write_round(
+                &client,
+                &fencer,
+                &roots,
+                Duration::from_secs(1),
+                &slot,
+                &mut offset,
+                QwpWsConnectKind::Foreground,
+                &qwp_ws,
+                None,
+                None,
+                None,
+                &root_abort,
+                None,
+            ) {
+                Ok(_) => panic!("aborted blocking provider must fail"),
+                Err(err) => err,
+            };
+            aborter.join().unwrap();
+            assert_eq!(err.code(), crate::ErrorCode::Cancelled, "{err}");
+
+            // 2. Short outer budget bounds blocking provider acquisition with ConnectTimeout.
+            let root_abort2 = LookupAbortHandle::new();
+            let fencer2 = ManagedConnectFencer::new();
+            let slot2 = Arc::new(Mutex::new(None));
+            let t0 = Instant::now();
+            let err2 = match connect_managed_write_round(
+                &client,
+                &fencer2,
+                &roots,
+                Duration::from_secs(1),
+                &slot2,
+                &mut offset,
+                QwpWsConnectKind::Foreground,
+                &qwp_ws,
+                None,
+                None,
+                None,
+                &root_abort2,
+                Some(Duration::from_millis(30)),
+            ) {
+                Ok(_) => panic!("expired budget during blocking provider must fail"),
+                Err(err) => err,
+            };
+            assert_eq!(err2.code(), crate::ErrorCode::ConnectTimeout, "{err2}");
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "blocking provider overrun outer budget: {:?}",
+                t0.elapsed()
+            );
         }
     }
 }

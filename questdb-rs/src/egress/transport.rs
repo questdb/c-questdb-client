@@ -47,7 +47,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
 use crate::discovery::dns::dial_qwp_origin;
 use crate::discovery::os_wait::{AbortableTcpStream, is_abort_io_error};
@@ -62,9 +62,13 @@ use crate::egress::tls::{build_client_config, create_discovery_tls_connection};
 use crate::egress::wire::MsgKind;
 use crate::egress::wire::header::{FrameHeader, HEADER_LEN};
 use crate::egress::wire::roles;
-use crate::egress::ws::client::{Stream, WsClient, WsReadError};
+use crate::egress::ws::client::{Stream, WsClient, WsReadError, validated_frame_lens};
 use crate::error::{Error, ErrorCode, Result, fmt};
 use crate::ws::crypto::{b64_encode, compute_accept};
+use crate::ws::frame::{
+    FrameError as WsFrameError, FrameHeader as WsFrameHeader, Opcode as WsOpcode,
+    encode_client_frame,
+};
 use crate::ws::handshake::{self, HandshakeError as WsHandshakeError, Headers, HttpReject};
 use crate::ws::mask::MaskKeySource;
 use crate::ws::nosigpipe::NoSigpipeTcp;
@@ -286,6 +290,7 @@ impl WsTransport {
     /// Uses the server's non-root path verbatim and normalizes empty or bare-root
     /// `"/"` paths to [`DEFAULT_PATH`] (`/read/v1`).
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn connect_discovered<V: UpgradeHeaderValue>(
         config: &ReaderConfig,
         origin: &ParsedQwpOrigin,
@@ -296,88 +301,16 @@ impl WsTransport {
         deadline: Instant,
         abort: &LookupAbortHandle,
     ) -> Result<Self> {
-        let path = resolved_discovered_path(origin);
-        validate_outbound_http_path(path)?;
-        let host_header = TlsPeerName::format_http_host(&origin.host, origin.port);
-        validate_outbound_http_host(&host_header)?;
-        for (name, value) in extra_headers {
-            validate_outbound_http_header(name, value.as_header_str())?;
-        }
-
-        if abort.is_aborted() {
-            return Err(Error::new(
-                ErrorCode::Cancelled,
-                "discovered reader connect cancelled",
-            ));
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::new(
-                ErrorCode::ConnectTimeout,
-                "discovered reader connect deadline exceeded",
-            ));
-        }
-
-        let mut tls =
-            create_discovery_tls_connection(roots_reloader, tls_identity, deadline, abort)?;
-
-        let dialed = dial_qwp_origin(
-            DialTarget {
-                origin,
-                tls_identity,
-            },
+        let (tls_stream, handshake) = connect_discovered_upgraded(
+            config,
+            origin,
+            tls_identity,
+            roots_reloader,
             addr_offset,
+            extra_headers,
             deadline,
             abort,
         )?;
-
-        let mut tcp = AbortableTcpStream::new(dialed.tcp, deadline, abort)?;
-
-        // Complete the TLS handshake under the monotonic walk deadline before writing HTTP bytes.
-        while tls.is_handshaking() {
-            if let Err(e) = tls.complete_io(&mut tcp) {
-                return Err(map_discovered_io_error(e, "TLS handshake"));
-            }
-        }
-
-        // Clamp the HTTP upgrade phase to `min(auth_timeout_ms, remaining walk deadline)`.
-        let auth_deadline = Instant::now()
-            .checked_add(Duration::from_millis(config.auth_timeout_ms))
-            .map_or(deadline, |d| d.min(deadline));
-        tcp.set_phase_deadline(auth_deadline);
-
-        let borrowed_headers: Vec<(&str, &str)> = extra_headers
-            .iter()
-            .map(|(name, value)| (*name, value.as_header_str()))
-            .collect();
-
-        let mut tls_stream = TlsAbortableStream { tls, tcp };
-        let handshake = match upgrade_discovered_data_plane(
-            &mut tls_stream,
-            &host_header,
-            path,
-            &borrowed_headers,
-            auth_deadline,
-        ) {
-            Ok(hs) => hs,
-            Err(DataPlaneHandshakeError::PreResponseEof) => {
-                return Err(Error::new(
-                    ErrorCode::SocketError,
-                    "WebSocket handshake closed before HTTP response",
-                ));
-            }
-            Err(DataPlaneHandshakeError::Protocol(msg)) => {
-                return Err(Error::new(
-                    ErrorCode::HandshakeError,
-                    format!("WebSocket handshake protocol error: {msg}"),
-                ));
-            }
-            Err(DataPlaneHandshakeError::HttpStatus { status, headers }) => {
-                return Err(map_http_reject_parts(status, &headers));
-            }
-            Err(DataPlaneHandshakeError::Io(io_err)) => {
-                return Err(map_discovered_io_error(io_err, "HTTP upgrade"));
-            }
-        };
 
         let blocking_tcp = tls_stream.tcp.into_blocking()?;
         let stream = Stream::Tls(Box::new(rustls::StreamOwned::new(
@@ -386,6 +319,96 @@ impl WsTransport {
         )));
 
         finish_connected_transport(stream, &handshake.headers, handshake.leftover, config)
+    }
+
+    /// Connect to a coordinator-discovered QuestDB server and, when the
+    /// negotiated QWP version is `>= 1`, read the initial `SERVER_INFO` frame
+    /// while the stream is still abortable and bounded by one absolute deadline
+    /// `min(server_info_timeout_ms, min(candidate_deadline, walk_deadline))`.
+    ///
+    /// Keeps `abort` registration active and checks the absolute deadline across
+    /// every WebSocket control frame (Ping/Pong) and partial read so a slow or
+    /// chattering server cannot starve later candidates or outlive hub shutdown /
+    /// Raft-fork cancellation. Converts the socket to blocking mode only after
+    /// the initial frame is read.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn connect_discovered_with_initial_frame<V: UpgradeHeaderValue>(
+        config: &ReaderConfig,
+        origin: &ParsedQwpOrigin,
+        tls_identity: &TlsPeerName,
+        roots_reloader: &TlsRootsReloader,
+        addr_offset: &mut usize,
+        extra_headers: &[(&'static str, V)],
+        candidate_deadline: Instant,
+        walk_deadline: Instant,
+        abort: &LookupAbortHandle,
+    ) -> Result<(Self, Option<(FrameHeader, Bytes)>)> {
+        let effective_deadline = candidate_deadline.min(walk_deadline);
+        let (mut tls_stream, handshake) = connect_discovered_upgraded(
+            config,
+            origin,
+            tls_identity,
+            roots_reloader,
+            addr_offset,
+            extra_headers,
+            effective_deadline,
+            abort,
+        )?;
+
+        let server_version = validate_negotiated_headers(&handshake.headers, config)?;
+        let mut mask_keys = MaskKeySource::new().map_err(|e| fmt!(ConfigError, "{}", e.0))?;
+        let mut recv = BytesMut::with_capacity(handshake.leftover.len().max(4096));
+        recv.extend_from_slice(&handshake.leftover);
+
+        let initial_frame = if server_version >= 1 {
+            if abort.is_aborted() {
+                return Err(Error::new(
+                    ErrorCode::Cancelled,
+                    "discovered reader SERVER_INFO read cancelled",
+                ));
+            }
+            let now = Instant::now();
+            let rem = effective_deadline.saturating_duration_since(now);
+            if rem.is_zero() {
+                return Err(Error::new(
+                    ErrorCode::ConnectTimeout,
+                    "connect candidate deadline exceeded before SERVER_INFO",
+                ));
+            }
+            let si_budget = Duration::from_millis(config.server_info_timeout_ms).min(rem);
+            let si_deadline = now
+                .checked_add(si_budget)
+                .map_or(effective_deadline, |d| d.min(effective_deadline));
+            tls_stream.tcp.set_phase_deadline(si_deadline);
+
+            let raw_frame = read_initial_binary_frame_abortable(
+                &mut tls_stream,
+                &mut recv,
+                &mut mask_keys,
+                MAX_BATCH_WIRE_BYTES,
+                si_deadline,
+                abort,
+            )?;
+            Some(parse_qwp_frame_bytes(raw_frame, server_version)?)
+        } else {
+            None
+        };
+
+        let blocking_tcp = tls_stream.tcp.into_blocking()?;
+        let mut stream = Stream::Tls(Box::new(rustls::StreamOwned::new(
+            tls_stream.tls,
+            blocking_tcp,
+        )));
+        set_tcp_write_timeout(stream.tcp_mut(), Some(WRITE_TIMEOUT));
+        set_tcp_read_timeout(stream.tcp_mut(), None);
+        let socket = WsClient::new(stream, recv.to_vec(), mask_keys, MAX_BATCH_WIRE_BYTES);
+        Ok((
+            WsTransport {
+                socket,
+                server_version,
+            },
+            initial_frame,
+        ))
     }
 
     /// Negotiated QWP version. The frame header `version` byte must equal
@@ -417,51 +440,7 @@ impl WsTransport {
             Err(e) => return Err(map_ws_read_error(e)),
         };
 
-        if bytes.len() < HEADER_LEN {
-            return Err(fmt!(
-                ProtocolError,
-                "WS message too short for frame header: {} bytes",
-                bytes.len()
-            ));
-        }
-        let header = FrameHeader::parse(&bytes[..HEADER_LEN])?;
-        if header.version != self.server_version {
-            return Err(fmt!(
-                ProtocolError,
-                "frame header version {} != negotiated {}",
-                header.version,
-                self.server_version
-            ));
-        }
-        if header.payload_length as usize != bytes.len() - HEADER_LEN {
-            return Err(fmt!(
-                ProtocolError,
-                "header payload_length {} != actual {}",
-                header.payload_length,
-                bytes.len() - HEADER_LEN
-            ));
-        }
-        // Belt-and-suspenders check: `WsClient` already guards
-        // `max_payload`, but anchoring the protocol-level cap at the
-        // parser too makes the ceiling testable without standing up a
-        // socket. Spec §16 caps RESULT_BATCH at 16 MiB; our 4x-margin
-        // cap surfaces server bugs / wire corruption as a clean
-        // ProtocolError instead of either a silent multi-GiB
-        // allocation or a transport-layer error that's harder to map
-        // to "frame too large".
-        if bytes.len() > MAX_BATCH_WIRE_BYTES {
-            return Err(fmt!(
-                LimitExceeded,
-                "frame size {} bytes exceeds client cap {} (spec §16: \
-                 RESULT_BATCH max 16 MiB; client allows 4x margin)",
-                bytes.len(),
-                MAX_BATCH_WIRE_BYTES
-            ));
-        }
-        // Zero-copy slice: `Bytes` is ref-counted, so `slice` only
-        // bumps the refcount and updates the offset/length.
-        let payload = bytes.slice(HEADER_LEN..);
-        Ok((header, payload))
+        parse_qwp_frame_bytes(bytes, self.server_version)
     }
 
     /// Apply (or clear) a TCP read timeout on the underlying stream.
@@ -554,8 +533,281 @@ impl Write for TlsAbortableStream<'_> {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        rustls::Stream::new(&mut self.tls, &mut self.tcp).flush()
+        rustls::Stream::new(&mut self.tls, &mut self.tcp).flush()?;
+        while self.tls.wants_write() {
+            let n = self.tls.write_tls(&mut self.tcp)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to flush TLS ciphertext to socket",
+                ));
+            }
+        }
+        self.tcp.flush()
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn connect_discovered_upgraded<'a, V: UpgradeHeaderValue>(
+    config: &ReaderConfig,
+    origin: &ParsedQwpOrigin,
+    tls_identity: &TlsPeerName,
+    roots_reloader: &TlsRootsReloader,
+    addr_offset: &mut usize,
+    extra_headers: &[(&'static str, V)],
+    deadline: Instant,
+    abort: &'a LookupAbortHandle,
+) -> Result<(TlsAbortableStream<'a>, DataPlaneHandshake)> {
+    let path = resolved_discovered_path(origin);
+    validate_outbound_http_path(path)?;
+    let host_header = TlsPeerName::format_http_host(&origin.host, origin.port);
+    validate_outbound_http_host(&host_header)?;
+    for (name, value) in extra_headers {
+        validate_outbound_http_header(name, value.as_header_str())?;
+    }
+
+    if abort.is_aborted() {
+        return Err(Error::new(
+            ErrorCode::Cancelled,
+            "discovered reader connect cancelled",
+        ));
+    }
+    if Instant::now() >= deadline {
+        return Err(Error::new(
+            ErrorCode::ConnectTimeout,
+            "discovered reader connect deadline exceeded",
+        ));
+    }
+
+    let mut tls = create_discovery_tls_connection(roots_reloader, tls_identity, deadline, abort)?;
+
+    let dialed = dial_qwp_origin(
+        DialTarget {
+            origin,
+            tls_identity,
+        },
+        addr_offset,
+        deadline,
+        abort,
+    )?;
+
+    let mut tcp = AbortableTcpStream::new(dialed.tcp, deadline, abort)?;
+
+    // Complete the TLS handshake under the monotonic walk deadline before writing HTTP bytes.
+    while tls.is_handshaking() {
+        if let Err(e) = tls.complete_io(&mut tcp) {
+            return Err(map_discovered_io_error(e, "TLS handshake"));
+        }
+    }
+
+    // Clamp the HTTP upgrade phase to `min(auth_timeout_ms, remaining candidate deadline)`.
+    let auth_deadline = Instant::now()
+        .checked_add(Duration::from_millis(config.auth_timeout_ms))
+        .map_or(deadline, |d| d.min(deadline));
+    tcp.set_phase_deadline(auth_deadline);
+
+    let borrowed_headers: Vec<(&str, &str)> = extra_headers
+        .iter()
+        .map(|(name, value)| (*name, value.as_header_str()))
+        .collect();
+
+    let mut tls_stream = TlsAbortableStream { tls, tcp };
+    let handshake = match upgrade_discovered_data_plane(
+        &mut tls_stream,
+        &host_header,
+        path,
+        &borrowed_headers,
+        auth_deadline,
+    ) {
+        Ok(hs) => hs,
+        Err(DataPlaneHandshakeError::PreResponseEof) => {
+            return Err(Error::new(
+                ErrorCode::SocketError,
+                "WebSocket handshake closed before HTTP response",
+            ));
+        }
+        Err(DataPlaneHandshakeError::Protocol(msg)) => {
+            return Err(Error::new(
+                ErrorCode::HandshakeError,
+                format!("WebSocket handshake protocol error: {msg}"),
+            ));
+        }
+        Err(DataPlaneHandshakeError::HttpStatus { status, headers }) => {
+            return Err(map_http_reject_parts(status, &headers));
+        }
+        Err(DataPlaneHandshakeError::Io(io_err)) => {
+            return Err(map_discovered_io_error(io_err, "HTTP upgrade"));
+        }
+    };
+
+    Ok((tls_stream, handshake))
+}
+
+fn read_initial_binary_frame_abortable(
+    tls_stream: &mut TlsAbortableStream<'_>,
+    recv: &mut BytesMut,
+    mask_keys: &mut MaskKeySource,
+    max_payload: usize,
+    deadline: Instant,
+    abort: &LookupAbortHandle,
+) -> Result<Bytes> {
+    let mut chunk = [0u8; 8 * 1024];
+    loop {
+        if abort.is_aborted() {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "discovered reader SERVER_INFO read cancelled",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::new(
+                ErrorCode::ConnectTimeout,
+                "discovered reader SERVER_INFO read timed out",
+            ));
+        }
+
+        let header = match WsFrameHeader::parse(recv) {
+            Ok(h) => h,
+            Err(WsFrameError::Incomplete) => {
+                let n = tls_stream
+                    .read(&mut chunk)
+                    .map_err(|e| map_discovered_io_error(e, "SERVER_INFO read"))?;
+                if n == 0 {
+                    return Err(Error::new(
+                        ErrorCode::SocketError,
+                        "WebSocket peer closed connection before SERVER_INFO",
+                    ));
+                }
+                recv.extend_from_slice(&chunk[..n]);
+                continue;
+            }
+            Err(WsFrameError::Protocol(msg)) => {
+                return Err(fmt!(ProtocolError, "WebSocket protocol error: {}", msg));
+            }
+        };
+
+        let (payload_len, total) =
+            validated_frame_lens(header.header_len, header.payload_len, max_payload)
+                .map_err(map_ws_read_error)?;
+        if recv.len() < total {
+            let n = tls_stream
+                .read(&mut chunk)
+                .map_err(|e| map_discovered_io_error(e, "SERVER_INFO read"))?;
+            if n == 0 {
+                return Err(Error::new(
+                    ErrorCode::SocketError,
+                    "WebSocket peer closed connection mid-SERVER_INFO frame",
+                ));
+            }
+            recv.extend_from_slice(&chunk[..n]);
+            continue;
+        }
+
+        let _ = recv.split_to(header.header_len);
+        let payload = recv.split_to(payload_len).freeze();
+
+        match header.opcode {
+            WsOpcode::Binary => {
+                if !header.fin {
+                    return Err(fmt!(
+                        ProtocolError,
+                        "fragmented binary frame; QWP frames are never fragmented"
+                    ));
+                }
+                return Ok(payload);
+            }
+            WsOpcode::Continuation | WsOpcode::Text => {
+                return Err(fmt!(
+                    ProtocolError,
+                    "unexpected non-binary WS data opcode on QWP stream"
+                ));
+            }
+            WsOpcode::Ping => {
+                if abort.is_aborted() {
+                    return Err(Error::new(
+                        ErrorCode::Cancelled,
+                        "discovered reader SERVER_INFO read cancelled",
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    return Err(Error::new(
+                        ErrorCode::ConnectTimeout,
+                        "discovered reader SERVER_INFO read timed out",
+                    ));
+                }
+                let mask_key = mask_keys
+                    .next_key()
+                    .map_err(|e| fmt!(SocketError, "{}", e.0))?;
+                let mut out = Vec::with_capacity(payload.len() + 14);
+                encode_client_frame(&mut out, WsOpcode::Pong, mask_key, &payload);
+                tls_stream
+                    .write_all(&out)
+                    .and_then(|()| tls_stream.flush())
+                    .map_err(|e| map_discovered_io_error(e, "SERVER_INFO pong write"))?;
+                continue;
+            }
+            WsOpcode::Pong => {
+                // Drop unsolicited Pong without extending the absolute deadline.
+                continue;
+            }
+            WsOpcode::Close => {
+                let code = if payload.len() >= 2 {
+                    Some(u16::from_be_bytes([payload[0], payload[1]]))
+                } else {
+                    None
+                };
+                return Err(map_ws_read_error(WsReadError::ServerClose { code }));
+            }
+        }
+    }
+}
+
+fn parse_qwp_frame_bytes(bytes: Bytes, server_version: u8) -> Result<(FrameHeader, Bytes)> {
+    if bytes.len() < HEADER_LEN {
+        return Err(fmt!(
+            ProtocolError,
+            "WS message too short for frame header: {} bytes",
+            bytes.len()
+        ));
+    }
+    let header = FrameHeader::parse(&bytes[..HEADER_LEN])?;
+    if header.version != server_version {
+        return Err(fmt!(
+            ProtocolError,
+            "frame header version {} != negotiated {}",
+            header.version,
+            server_version
+        ));
+    }
+    if header.payload_length as usize != bytes.len() - HEADER_LEN {
+        return Err(fmt!(
+            ProtocolError,
+            "header payload_length {} != actual {}",
+            header.payload_length,
+            bytes.len() - HEADER_LEN
+        ));
+    }
+    // Belt-and-suspenders check: `WsClient` already guards
+    // `max_payload`, but anchoring the protocol-level cap at the
+    // parser too makes the ceiling testable without standing up a
+    // socket. Spec §16 caps RESULT_BATCH at 16 MiB; our 4x-margin
+    // cap surfaces server bugs / wire corruption as a clean
+    // ProtocolError instead of either a silent multi-GiB
+    // allocation or a transport-layer error that's harder to map
+    // to "frame too large".
+    if bytes.len() > MAX_BATCH_WIRE_BYTES {
+        return Err(fmt!(
+            LimitExceeded,
+            "frame size {} bytes exceeds client cap {} (spec §16: \
+             RESULT_BATCH max 16 MiB; client allows 4x margin)",
+            bytes.len(),
+            MAX_BATCH_WIRE_BYTES
+        ));
+    }
+    // Zero-copy slice: `Bytes` is ref-counted, so `slice` only
+    // bumps the refcount and updates the offset/length.
+    let payload = bytes.slice(HEADER_LEN..);
+    Ok((header, payload))
 }
 
 fn map_discovered_io_error(io_err: std::io::Error, stage: &str) -> Error {
@@ -982,29 +1234,11 @@ fn upgrade_discovered_data_plane<S: Read + Write>(
     Ok(DataPlaneHandshake { headers, leftover })
 }
 
-fn finish_connected_transport<H: HeaderLookup>(
-    mut stream: Stream,
-    headers: &H,
-    leftover: Vec<u8>,
-    config: &ReaderConfig,
-) -> Result<WsTransport> {
-    // Validate negotiated headers BEFORE we hand the stream over to
-    // WsClient — if either check fails we want to tear down here
-    // and surface the diagnostic, not stash the new state.
-    let server_version = match read_version_header(headers)
-        .and_then(|v| validate_content_encoding(headers).map(|_| v))
-    {
-        Ok(v) => v,
-        Err(e) => {
-            set_tcp_write_timeout(stream.tcp_mut(), Some(CLOSE_TIMEOUT));
-            stream.shutdown();
-            return Err(e);
-        }
-    };
+fn validate_negotiated_headers<H: HeaderLookup>(headers: &H, config: &ReaderConfig) -> Result<u8> {
+    let server_version =
+        read_version_header(headers).and_then(|v| validate_content_encoding(headers).map(|_| v))?;
 
     if server_version > config.max_version {
-        set_tcp_write_timeout(stream.tcp_mut(), Some(CLOSE_TIMEOUT));
-        stream.shutdown();
         // Per failover.md §6 (2026-05-08 change): version-out-of-range
         // is per-endpoint transient, not cluster-wide terminal. One
         // mid-rolling-upgrade node speaking a newer version while
@@ -1020,6 +1254,26 @@ fn finish_connected_transport<H: HeaderLookup>(
             config.max_version
         ));
     }
+    Ok(server_version)
+}
+
+fn finish_connected_transport<H: HeaderLookup>(
+    mut stream: Stream,
+    headers: &H,
+    leftover: Vec<u8>,
+    config: &ReaderConfig,
+) -> Result<WsTransport> {
+    // Validate negotiated headers BEFORE we hand the stream over to
+    // WsClient — if either check fails we want to tear down here
+    // and surface the diagnostic, not stash the new state.
+    let server_version = match validate_negotiated_headers(headers, config) {
+        Ok(v) => v,
+        Err(e) => {
+            set_tcp_write_timeout(stream.tcp_mut(), Some(CLOSE_TIMEOUT));
+            stream.shutdown();
+            return Err(e);
+        }
+    };
 
     // Bound every subsequent write to the peer. Without this, a
     // stuck/blackholed peer can hang the WS Close in `Drop` /

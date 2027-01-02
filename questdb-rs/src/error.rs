@@ -1011,6 +1011,11 @@ impl Error {
         self
     }
 
+    #[cfg(all(test, any(feature = "_sender-qwp-ws", feature = "_egress")))]
+    pub(crate) fn bearer_challenge_error(&self) -> Option<&str> {
+        self.0.bearer_challenge_error.as_deref()
+    }
+
     /// Whether a 401 on a WebSocket upgrade is worth a token refresh: there is
     /// no Bearer challenge with an `error` parameter, or its error is
     /// `invalid_token` (design/qwp-token-provider-spec.md §8.2).

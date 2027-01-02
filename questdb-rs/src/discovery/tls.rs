@@ -33,9 +33,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64ct::{Base64, Encoding};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use rustls_pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::discovery::abort::LookupAbortHandle;
@@ -135,6 +138,105 @@ impl Drop for ZeroizeKeyOnDrop {
             key.zeroize();
         }
     }
+}
+
+/// Parses a single PEM-encoded private key (`PRIVATE KEY`, `RSA PRIVATE KEY`,
+/// or `EC PRIVATE KEY`) while storing both the intermediate Base64 body and the
+/// decoded DER bytes inside [`Zeroizing`] buffers so every temporary copy of
+/// key material is scrubbed on both success and error paths.
+fn parse_single_private_key_pem_zeroizing(
+    key_bytes: &[u8],
+) -> std::result::Result<ZeroizeKeyOnDrop, ReloadError> {
+    const BEGIN_PREFIX: &[u8] = b"-----BEGIN ";
+    const END_PREFIX: &[u8] = b"-----END ";
+    const BOUNDARY_SUFFIX: &[u8] = b"-----";
+
+    let parse_err = || {
+        ReloadError::Retryable(tls_err(
+            "failed to parse PEM private key in discovery_tls_key",
+            true,
+        ))
+    };
+
+    let mut found: Option<ZeroizeKeyOnDrop> = None;
+    let mut lines = key_bytes.split(|&b| b == b'\n');
+
+    while let Some(raw_line) = lines.next() {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Some(rest) = line.strip_prefix(BEGIN_PREFIX) else {
+            continue;
+        };
+        let Some(label) = rest.strip_suffix(BOUNDARY_SUFFIX) else {
+            return Err(parse_err());
+        };
+        if label.is_empty() {
+            return Err(parse_err());
+        }
+
+        // Pre-allocate to the upper bound so `b64_buf` never reallocates and
+        // leaves an unzeroized intermediate copy on the heap.
+        let mut b64_buf = Zeroizing::new(Vec::with_capacity(key_bytes.len()));
+        let mut closed = false;
+        for body_raw in lines.by_ref() {
+            let body_line = body_raw.strip_suffix(b"\r").unwrap_or(body_raw);
+            if let Some(end_rest) = body_line.strip_prefix(END_PREFIX) {
+                if let Some(end_label) = end_rest.strip_suffix(BOUNDARY_SUFFIX)
+                    && end_label == label
+                {
+                    closed = true;
+                    break;
+                }
+                return Err(parse_err());
+            }
+            for &b in body_line {
+                if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    b64_buf.push(b);
+                }
+            }
+        }
+        if !closed || b64_buf.is_empty() {
+            return Err(parse_err());
+        }
+
+        let max_decoded = (b64_buf.len() / 4).saturating_mul(3).saturating_add(3);
+        let mut der_buf = Zeroizing::new(vec![0u8; max_decoded]);
+        let decoded_len = Base64::decode(&b64_buf, &mut der_buf)
+            .map_err(|_| parse_err())?
+            .len();
+        der_buf.truncate(decoded_len);
+        if der_buf.is_empty() {
+            return Err(parse_err());
+        }
+
+        let key = match label {
+            b"PRIVATE KEY" => {
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::mem::take(&mut *der_buf)))
+            }
+            b"RSA PRIVATE KEY" => {
+                PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(std::mem::take(&mut *der_buf)))
+            }
+            b"EC PRIVATE KEY" => {
+                PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(std::mem::take(&mut *der_buf)))
+            }
+            _ => continue,
+        };
+
+        if found.is_some() {
+            let _scrub = ZeroizeKeyOnDrop::new(key);
+            return Err(ReloadError::Fatal(tls_err(
+                "discovery_tls_key must contain exactly one private key",
+                true,
+            )));
+        }
+        found = Some(ZeroizeKeyOnDrop::new(key));
+    }
+
+    found.ok_or_else(|| {
+        ReloadError::Retryable(tls_err(
+            "discovery_tls_key contains no PEM private key",
+            true,
+        ))
+    })
 }
 
 /// Opens a symlink-following regular file safely without blocking on FIFOs or Windows devices
@@ -485,6 +587,9 @@ fn run_with_one_abortable_retry_inner<T>(
                     if abort.sleep_until(retry_until) {
                         return Err(ReloadOutcomeErr::Cancelled);
                     }
+                    if Instant::now() >= deadline {
+                        return Err(ReloadOutcomeErr::Failed(err));
+                    }
                     continue;
                 }
                 return Err(ReloadOutcomeErr::Failed(err));
@@ -808,38 +913,7 @@ impl CoordinatorTlsReloader {
                     select_x_questdb_identity(certs[0].as_ref(), self.paths.identity.as_deref())
                         .map_err(ReloadError::Retryable)?;
 
-                let mut key_iter = PrivateKeyDer::pem_slice_iter(key_bytes);
-                let mut key_guard = match key_iter.next() {
-                    Some(Ok(k)) => ZeroizeKeyOnDrop::new(k),
-                    Some(Err(_)) => {
-                        return Err(ReloadError::Retryable(tls_err(
-                            "failed to parse PEM private key in discovery_tls_key",
-                            true,
-                        )));
-                    }
-                    None => {
-                        return Err(ReloadError::Retryable(tls_err(
-                            "discovery_tls_key contains no PEM private key",
-                            true,
-                        )));
-                    }
-                };
-                match key_iter.next() {
-                    Some(Ok(mut extra)) => {
-                        extra.zeroize();
-                        return Err(ReloadError::Fatal(tls_err(
-                            "discovery_tls_key must contain exactly one private key",
-                            true,
-                        )));
-                    }
-                    Some(Err(_)) => {
-                        return Err(ReloadError::Retryable(tls_err(
-                            "failed to parse PEM private key in discovery_tls_key",
-                            true,
-                        )));
-                    }
-                    None => {}
-                }
+                let mut key_guard = parse_single_private_key_pem_zeroizing(key_bytes)?;
                 let key = key_guard.take().ok_or_else(|| {
                     ReloadError::Fatal(tls_err(
                         "discovery_tls_key contains no PEM private key",
@@ -2451,5 +2525,68 @@ mod tests {
         assert!(formatted.contains("permission denied"), "{formatted}");
         assert!(!formatted.contains("secret-tenant"), "{formatted}");
         assert!(!formatted.contains("custom-ca.pem"), "{formatted}");
+    }
+
+    #[test]
+    fn retry_helper_does_not_start_second_attempt_when_sleep_reaches_deadline() {
+        let abort = LookupAbortHandle::new();
+        let mut attempts = 0usize;
+        // Budget shorter than retry_delay: retry_until clamps to deadline, so once
+        // the sleep completes the deadline has elapsed and attempt 2 must not run.
+        let res: std::result::Result<(), ReloadOutcomeErr> = run_with_one_abortable_retry_inner(
+            Instant::now() + Duration::from_millis(5),
+            &abort,
+            Duration::from_millis(50),
+            None,
+            || {
+                attempts += 1;
+                Err(ReloadError::Retryable(tls_err("transient failure", true)))
+            },
+        );
+        assert_eq!(
+            attempts, 1,
+            "second attempt must not start after caller deadline elapsed during retry sleep"
+        );
+        assert!(matches!(res, Err(ReloadOutcomeErr::Failed(_))));
+    }
+
+    #[test]
+    fn zeroizing_private_key_pem_parser_handles_valid_and_malformed_inputs() {
+        let valid_pem = fixture_bytes("server.key");
+        let mut parsed = parse_single_private_key_pem_zeroizing(&valid_pem)
+            .expect("valid server.key must parse");
+        assert!(parsed.take().is_some());
+
+        // Non-key PEM block + valid key succeeds.
+        let mut cert_and_key = fixture_bytes("server.crt");
+        cert_and_key.extend_from_slice(&valid_pem);
+        let mut parsed2 = parse_single_private_key_pem_zeroizing(&cert_and_key)
+            .expect("certificate block followed by key must succeed");
+        assert!(parsed2.take().is_some());
+
+        // Empty / no key -> Retryable.
+        assert!(matches!(
+            parse_single_private_key_pem_zeroizing(b""),
+            Err(ReloadError::Retryable(_))
+        ));
+        assert!(matches!(
+            parse_single_private_key_pem_zeroizing(&fixture_bytes("server.crt")),
+            Err(ReloadError::Retryable(_))
+        ));
+
+        // Invalid Base64 -> Retryable.
+        let bad_b64 = b"-----BEGIN PRIVATE KEY-----\n@@@not-base64@@@\n-----END PRIVATE KEY-----\n";
+        assert!(matches!(
+            parse_single_private_key_pem_zeroizing(bad_b64),
+            Err(ReloadError::Retryable(_))
+        ));
+
+        // Two keys -> Fatal.
+        let mut two_keys = valid_pem.clone();
+        two_keys.extend_from_slice(&valid_pem);
+        assert!(matches!(
+            parse_single_private_key_pem_zeroizing(&two_keys),
+            Err(ReloadError::Fatal(_))
+        ));
     }
 }

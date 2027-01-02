@@ -1996,35 +1996,40 @@ fn t025_20_hanging_qwp_origin_dns_isolated_from_coordinator_dns_and_ip_literals(
         let _ = tcp.read(&mut buf);
     });
 
-    // Launch 20 concurrent data-plane DNS lookups exceeding the 16-worker data-plane pool cap.
-    let dp_abort = LookupAbortHandle::new();
-    let start_barrier = TestRendezvous::new(21);
-    let _start_guard = start_barrier.abort_guard();
-    let mut dp_handles = Vec::with_capacity(20);
-    for i in 0..20usize {
-        let abort_i = dp_abort.clone();
-        let barrier_i = Arc::clone(&start_barrier);
-        dp_handles.push(thread::spawn(move || {
-            let _worker_guard = barrier_i.abort_guard();
-            let origin =
-                ParsedQwpOrigin::parse(&format!("wss://qwp-hang-{i}.example.invalid:9009/read/v1"))
-                    .expect("parse origin");
-            let tls_id = TlsPeerName::parse("localhost").expect("tls id");
-            let mut off = 0usize;
-            barrier_i.wait();
-            let _ = dial_qwp_origin(
-                DialTarget {
-                    origin: &origin,
-                    tls_identity: &tls_id,
-                },
-                &mut off,
-                Instant::now() + Duration::from_secs(2),
-                &abort_i,
-            );
-        }));
-    }
+    // Deterministically occupy ALL 16 production data-plane DNS worker slots via
+    // `gate_for(DnsPlane::DataPlane)` so isolation is tested under guaranteed saturation
+    // rather than racing OS `.invalid` lookups that may return NXDOMAIN immediately.
+    let _saturated_dp_permits = crate::discovery::dns::acquire_production_dns_permits_for_test(
+        DnsPlane::DataPlane,
+        crate::discovery::dns::MAX_DATA_PLANE_DNS_WORKERS,
+    );
+    assert_eq!(
+        crate::discovery::dns::production_dns_active_workers_for_test(DnsPlane::DataPlane),
+        crate::discovery::dns::MAX_DATA_PLANE_DNS_WORKERS,
+        "all 16 production data-plane DNS slots must be occupied during isolation checks"
+    );
 
-    start_barrier.wait();
+    // Confirm a 17th data-plane DNS lookup genuinely blocks on the saturated production gate
+    // and wakes promptly on abort.
+    let dp_waiter_abort = LookupAbortHandle::new();
+    let dp_waiter_abort_w = dp_waiter_abort.clone();
+    let dp_waiter = thread::spawn(move || {
+        let mut off = 0usize;
+        resolve_host_port(
+            DnsPlane::DataPlane,
+            "saturated-check.example.invalid",
+            9009,
+            &mut off,
+            Instant::now() + Duration::from_secs(10),
+            &dp_waiter_abort_w,
+        )
+    });
+    dp_waiter_abort.abort();
+    let dp_waiter_err = dp_waiter
+        .join()
+        .expect("dp waiter join")
+        .expect_err("saturated data-plane DNS lookup must abort");
+    assert_eq!(dp_waiter_err.code(), ErrorCode::Cancelled);
 
     // 1. Coordinator IP-literal lookup succeeds immediately (bypasses DNS).
     let coord_abort = LookupAbortHandle::new();
@@ -2057,7 +2062,7 @@ fn t025_20_hanging_qwp_origin_dns_isolated_from_coordinator_dns_and_ip_literals(
         other => panic!("expected coordinator DNS lookup Ok, got {other:?}"),
     }
 
-    // 3. Data-plane IP-literal dial also bypasses the data-plane DNS worker pool.
+    // 3. Data-plane IP-literal dial also bypasses the saturated data-plane DNS worker pool.
     let ip_origin = ParsedQwpOrigin::parse(&format!("wss://127.0.0.1:{}/read/v1", data_srv.port()))
         .expect("parse IP literal origin");
     let tls_id = TlsPeerName::parse("localhost").expect("tls id");
@@ -2075,10 +2080,12 @@ fn t025_20_hanging_qwp_origin_dns_isolated_from_coordinator_dns_and_ip_literals(
     assert_eq!(dialed.peer_addr.port(), data_srv.port());
     drop(dialed);
 
-    dp_abort.abort();
-    for h in dp_handles {
-        h.join().expect("join data-plane DNS worker");
-    }
+    assert_eq!(
+        crate::discovery::dns::production_dns_active_workers_for_test(DnsPlane::DataPlane),
+        crate::discovery::dns::MAX_DATA_PLANE_DNS_WORKERS,
+        "all 16 production data-plane DNS slots must stay occupied throughout isolation checks"
+    );
+    drop(_saturated_dp_permits);
 }
 
 #[test]
@@ -2345,8 +2352,12 @@ fn t025_slowloris_error_body_deadline_and_zero_window_write_timeout() {
     let slowloris_elapsed = t0.elapsed();
     slowloris_stop.set();
     assert!(
-        matches!(conn_err, WsConnectError::TimedOut(_)),
-        "slowloris 503 must time out at monotonic deadline, got {conn_err:?}"
+        matches!(
+            conn_err,
+            WsConnectError::HttpStatus { ref reject, .. }
+                if reject.status == 503 && reject.body.len() < 65_536
+        ),
+        "slowloris 503 must stop at monotonic deadline while preserving HTTP 503 status, got {conn_err:?}"
     );
     assert!(
         slowloris_elapsed < Duration::from_secs(3),
