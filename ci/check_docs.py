@@ -26,6 +26,7 @@ ACTIVE_DOCS = (
     ROOT / "doc" / "COMPATIBILITY.md",
     ROOT / "doc" / "CONSIDERATIONS.md",
     ROOT / "doc" / "DEPENDENCY.md",
+    ROOT / "doc" / "MANAGED_FAILOVER.md",
     ROOT / "doc" / "RELEASING.md",
     ROOT / "doc" / "RELEASE_RUNBOOK.md",
     ROOT / "doc" / "SECURITY.md",

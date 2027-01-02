@@ -210,16 +210,49 @@ macro_rules! generate_array_dims_branches {
 ///   copy is still needed.
 macro_rules! upd_opts {
     ($opts:expr, $err_out:expr, $func:ident $(, $($args:expr),*)?) => {{
-        let builder_ref: &mut SenderBuilder = &mut (*$opts).0;
-        match builder_ref.clone().$func($($($args),*)?) {
-            Ok(builder) => {
-                *builder_ref = builder;
-                true
+        let opts_ptr: *mut line_sender_opts = $opts;
+        if opts_ptr.is_null() {
+            set_err_out(
+                $err_out,
+                ErrorCode::InvalidApiCall,
+                concat!("line_sender_opts_", stringify!($func), " requires non-NULL opts")
+                    .to_string(),
+            );
+            false
+        } else {
+            let builder_ref: &mut SenderBuilder = &mut (*opts_ptr).0;
+            match builder_ref.clone().$func($($($args),*)?) {
+                Ok(builder) => {
+                    *builder_ref = builder;
+                    true
+                }
+                Err(err) => {
+                    set_err_out_from_error($err_out, err);
+                    false
+                }
             }
-            Err(err) => {
-                set_err_out_from_error($err_out, err);
-                false
-            }
+        }
+    }};
+}
+
+macro_rules! upd_opts_utf8 {
+    ($opts:expr, $err_out:expr, $func:ident, $value:expr) => {{
+        let opts_ptr: *mut line_sender_opts = $opts;
+        if opts_ptr.is_null() {
+            set_err_out(
+                $err_out,
+                ErrorCode::InvalidApiCall,
+                concat!(
+                    "line_sender_opts_",
+                    stringify!($func),
+                    " requires non-NULL opts"
+                )
+                .to_string(),
+            );
+            false
+        } else {
+            let value_str = bubble_err_to_c!($err_out, ($value).validated_utf8(), false);
+            upd_opts!(opts_ptr, $err_out, $func, value_str)
         }
     }};
 }
@@ -550,6 +583,22 @@ pub enum line_sender_error_code {
     /// tell by code a flush that stopped part way from a failure of the
     /// connection.
     line_sender_error_flush_aborted = 39,
+
+    /// Coordinator discovery could not reach quorum or obtain a usable
+    /// topology snapshot within the timeout. Transient and retryable.
+    line_sender_error_discovery_unavailable = 40,
+
+    /// The coordinator refused the discovery request or authentication.
+    /// Non-retryable configuration, policy, or authentication refusal.
+    line_sender_error_discovery_refused = 41,
+
+    /// Discovery returned a valid topology snapshot, but no server matched
+    /// the configured target role, readiness, or zone policy.
+    line_sender_error_no_eligible_server = 42,
+
+    /// A QuestDB data-plane server refused a managed handshake, such as for
+    /// a binding mismatch, stale epoch, or policy refusal.
+    line_sender_error_managed_handshake_refused = 43,
 }
 
 /// Neutral spelling of the client-wide error category. The released
@@ -643,6 +692,18 @@ impl From<ErrorCode> for line_sender_error_code {
             ErrorCode::SymbolDictFull => line_sender_error_code::line_sender_error_symbol_dict_full,
             ErrorCode::QueryTimeout => line_sender_error_code::line_sender_error_query_timeout,
             ErrorCode::FlushAborted => line_sender_error_code::line_sender_error_flush_aborted,
+            ErrorCode::DiscoveryUnavailable => {
+                line_sender_error_code::line_sender_error_discovery_unavailable
+            }
+            ErrorCode::DiscoveryRefused => {
+                line_sender_error_code::line_sender_error_discovery_refused
+            }
+            ErrorCode::NoEligibleServer => {
+                line_sender_error_code::line_sender_error_no_eligible_server
+            }
+            ErrorCode::ManagedHandshakeRefused => {
+                line_sender_error_code::line_sender_error_managed_handshake_refused
+            }
             _ => line_sender_error_code::line_sender_error_invalid_api_call,
         }
     }
@@ -874,6 +935,16 @@ pub unsafe extern "C" fn questdb_error_is_qwp_ws_role_reject(error: *const quest
     unsafe { (*error).error.is_qwp_ws_role_reject() }
 }
 
+/// Whether the error was caused by a coordinator Raft history fork or
+/// authority/scope pin mismatch. NULL-safe: passing `NULL` returns `false`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn questdb_error_is_raft_history_fork(error: *const questdb_error) -> bool {
+    if error.is_null() {
+        return false;
+    }
+    unsafe { (*error).error.is_raft_history_fork() }
+}
+
 /// Clean up the error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn questdb_error_free(error: *mut questdb_error) {
@@ -938,32 +1009,43 @@ impl line_sender_utf8 {
         unsafe { str::from_utf8_unchecked(slice::from_raw_parts(self.buf as *const u8, self.len)) }
     }
 
-    /// Re-validate the buffer as UTF-8 and return a borrowed `&str`.
-    /// Egress entry points that receive a `line_sender_utf8` from C
-    /// MUST consume the parameter via this method (typically through the
-    /// `egress::utf8_in` chokepoint) rather than `as_str()`: the public
-    /// C struct layout means a misbehaving caller can hand-roll a
-    /// `line_sender_utf8` with arbitrary bytes (skipping
-    /// `line_sender_utf8_init`'s validation), and `as_str()` would
-    /// silently feed those bytes to `from_utf8_unchecked` — instant UB
-    /// the moment upstream walks the slice.
+    /// Validate pointer/length invariants and UTF-8 encoding, returning a
+    /// borrowed `&str` or an `InvalidApiCall` / redacted `InvalidUtf8` error
+    /// that never echoes raw bytes.
     ///
-    /// Returning `Result<&str, Utf8Error>` (rather than a raw byte slice
-    /// for the caller to re-validate) is deliberate: there is no
-    /// `as_bytes()` escape hatch for egress to misuse. The only ways to
-    /// extract content from a `line_sender_utf8` are this method
-    /// (always validates) and `as_str()` (trusted-caller-only, used by
-    /// ingress where the inputs went through `line_sender_utf8_init`).
-    pub(crate) fn validated_utf8(&self) -> Result<&str, std::str::Utf8Error> {
-        // Same NULL-guard as `as_str`: `slice::from_raw_parts` is UB on a
-        // null pointer even with `len == 0`. Treat NULL+0 as the empty
-        // string (which is valid UTF-8).
-        let bytes: &[u8] = if self.buf.is_null() {
+    /// Accepts `(buf == NULL, len == 0)` as `""`; rejects
+    /// `(buf == NULL, len > 0)` and `len > isize::MAX` with `InvalidApiCall`.
+    pub(crate) fn validated_utf8(&self) -> Result<&str, Error> {
+        if self.buf.is_null() {
+            if self.len == 0 {
+                return Ok("");
+            }
+            return Err(Error::new(
+                ErrorCode::InvalidApiCall,
+                "line_sender_utf8 has NULL buffer with non-zero length",
+            ));
+        }
+        if self.len > isize::MAX as usize {
+            return Err(Error::new(
+                ErrorCode::InvalidApiCall,
+                "line_sender_utf8 length exceeds the maximum addressable size",
+            ));
+        }
+        let bytes: &[u8] = if self.len == 0 {
             &[]
         } else {
             unsafe { slice::from_raw_parts(self.buf as *const u8, self.len) }
         };
-        std::str::from_utf8(bytes)
+        std::str::from_utf8(bytes).map_err(|e| {
+            Error::new(
+                ErrorCode::InvalidUtf8,
+                format!(
+                    "line_sender_utf8 payload is not valid UTF-8: {} (at byte {})",
+                    e,
+                    e.valid_up_to()
+                ),
+            )
+        })
     }
 }
 
@@ -1083,6 +1165,37 @@ unsafe fn unwrap_utf8(buf: &[u8], err_out: *mut *mut line_sender_error) -> Optio
     }
 }
 
+unsafe fn checked_c_byte_slice<'a>(
+    buf: *const c_char,
+    len: size_t,
+    err_out: *mut *mut line_sender_error,
+) -> Option<&'a [u8]> {
+    if buf.is_null() && len > 0 {
+        unsafe {
+            set_err_out(
+                err_out,
+                ErrorCode::InvalidApiCall,
+                "string buffer is NULL with non-zero length".to_string(),
+            );
+        }
+        return None;
+    }
+    if len > isize::MAX as usize {
+        unsafe {
+            set_err_out(
+                err_out,
+                ErrorCode::InvalidApiCall,
+                "string length exceeds the maximum addressable size".to_string(),
+            );
+        }
+        return None;
+    }
+    if len == 0 {
+        return Some(&[]);
+    }
+    Some(unsafe { slice::from_raw_parts(buf as *const u8, len) })
+}
+
 /// Check the provided buffer is a valid UTF-8 encoded string.
 ///
 /// @param[out] str The object to be initialized.
@@ -1098,10 +1211,20 @@ pub unsafe extern "C" fn line_sender_utf8_init(
     err_out: *mut *mut line_sender_error,
 ) -> bool {
     unsafe {
-        let slice = slice::from_raw_parts(buf as *const u8, len);
-        if let Some(str_ref) = unwrap_utf8(slice, err_out) {
-            (*string).len = str_ref.len();
-            (*string).buf = str_ref.as_ptr() as *const c_char;
+        if string.is_null() {
+            set_err_out(
+                err_out,
+                ErrorCode::InvalidApiCall,
+                "line_sender_utf8_init requires non-NULL str".to_string(),
+            );
+            return false;
+        }
+        let Some(slice) = checked_c_byte_slice(buf, len, err_out) else {
+            return false;
+        };
+        if unwrap_utf8(slice, err_out).is_some() {
+            (*string).len = len;
+            (*string).buf = buf;
             true
         } else {
             false
@@ -1115,12 +1238,21 @@ pub unsafe extern "C" fn line_sender_utf8_assert(
     buf: *const c_char,
 ) -> line_sender_utf8 {
     unsafe {
-        let slice = slice::from_raw_parts(buf as *const u8, len);
+        assert!(
+            !(buf.is_null() && len > 0),
+            "line_sender_utf8_assert called with NULL buf and non-zero len"
+        );
+        assert!(
+            len <= isize::MAX as usize,
+            "line_sender_utf8_assert length exceeds isize::MAX"
+        );
+        let slice: &[u8] = if len == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(buf as *const u8, len)
+        };
         match unwrap_utf8_or_str(slice) {
-            Ok(str_ref) => line_sender_utf8 {
-                len: str_ref.len(),
-                buf: str_ref.as_ptr() as *const c_char,
-            },
+            Ok(_) => line_sender_utf8 { len, buf },
             Err(msg) => {
                 panic!("{}", msg);
             }
@@ -1195,6 +1327,14 @@ pub unsafe extern "C" fn line_sender_table_name_init(
     err_out: *mut *mut line_sender_error,
 ) -> bool {
     unsafe {
+        if name.is_null() {
+            set_err_out(
+                err_out,
+                ErrorCode::InvalidApiCall,
+                "line_sender_table_name_init requires non-NULL name".to_string(),
+            );
+            return false;
+        }
         let mut u8str = line_sender_utf8 {
             len: 0usize,
             buf: ptr::null_mut(),
@@ -1203,7 +1343,7 @@ pub unsafe extern "C" fn line_sender_table_name_init(
             return false;
         }
 
-        let str_name = str::from_utf8_unchecked(slice::from_raw_parts(buf as *const u8, len));
+        let str_name = u8str.as_str();
 
         bubble_err_to_c!(err_out, TableName::new(str_name));
 
@@ -1245,6 +1385,14 @@ pub unsafe extern "C" fn line_sender_column_name_init(
     err_out: *mut *mut line_sender_error,
 ) -> bool {
     unsafe {
+        if name.is_null() {
+            set_err_out(
+                err_out,
+                ErrorCode::InvalidApiCall,
+                "line_sender_column_name_init requires non-NULL name".to_string(),
+            );
+            return false;
+        }
         let mut u8str = line_sender_utf8 {
             len: 0usize,
             buf: ptr::null_mut(),
@@ -1253,7 +1401,7 @@ pub unsafe extern "C" fn line_sender_column_name_init(
             return false;
         }
 
-        let str_name = str::from_utf8_unchecked(slice::from_raw_parts(buf as *const u8, len));
+        let str_name = u8str.as_str();
 
         bubble_err_to_c!(err_out, ColumnName::new(str_name));
 
@@ -2704,12 +2852,26 @@ impl line_sender_opts {
 /// `line_sender_opts_new`, so there's no function with a matching name.
 ///
 /// For the full list of keys, search this module for `fn line_sender_opts_`.
+fn sender_builder_from_env_zeroized() -> Result<SenderBuilder, Error> {
+    let conf = zeroize::Zeroizing::new(std::env::var("QDB_CLIENT_CONF").map_err(|e| match e {
+        std::env::VarError::NotPresent => Error::new(
+            ErrorCode::ConfigError,
+            "Environment variable QDB_CLIENT_CONF not set.",
+        ),
+        std::env::VarError::NotUnicode(_) => Error::new(
+            ErrorCode::InvalidUtf8,
+            "Environment variable QDB_CLIENT_CONF is set but its value is not valid UTF-8.",
+        ),
+    })?);
+    SenderBuilder::from_conf(conf.as_str())
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn line_sender_opts_from_conf(
     config: line_sender_utf8,
     err_out: *mut *mut line_sender_error,
 ) -> *mut line_sender_opts {
-    let config = config.as_str();
+    let config = bubble_err_to_c!(err_out, config.validated_utf8(), ptr::null_mut());
     let builder = bubble_err_to_c!(err_out, SenderBuilder::from_conf(config), ptr::null_mut());
     let builder = with_c_qwp_ws_default_error_handler(builder);
     Box::into_raw(Box::new(line_sender_opts(builder)))
@@ -2721,7 +2883,7 @@ pub unsafe extern "C" fn line_sender_opts_from_conf(
 pub unsafe extern "C" fn line_sender_opts_from_env(
     err_out: *mut *mut line_sender_error,
 ) -> *mut line_sender_opts {
-    let builder = bubble_err_to_c!(err_out, SenderBuilder::from_env(), ptr::null_mut());
+    let builder = bubble_err_to_c!(err_out, sender_builder_from_env_zeroized(), ptr::null_mut());
     let builder = with_c_qwp_ws_default_error_handler(builder);
     Box::into_raw(Box::new(line_sender_opts(builder)))
 }
@@ -2740,7 +2902,10 @@ pub unsafe extern "C" fn line_sender_opts_new(
     let Ok(protocol) = Protocol::try_from(protocol) else {
         return ptr::null_mut();
     };
-    let builder = SenderBuilder::new(protocol, host.as_str(), port);
+    let Ok(host) = host.validated_utf8() else {
+        return ptr::null_mut();
+    };
+    let builder = SenderBuilder::new(protocol, host, port);
     let builder = match builder.user_agent(concat!("questdb/c/", env!("CARGO_PKG_VERSION"))) {
         Ok(builder) => builder,
         Err(_) => return ptr::null_mut(),
@@ -2760,7 +2925,13 @@ pub unsafe extern "C" fn line_sender_opts_new_service(
     let Ok(protocol) = Protocol::try_from(protocol) else {
         return ptr::null_mut();
     };
-    let builder = SenderBuilder::new(protocol, host.as_str(), port.as_str());
+    let Ok(host) = host.validated_utf8() else {
+        return ptr::null_mut();
+    };
+    let Ok(port) = port.validated_utf8() else {
+        return ptr::null_mut();
+    };
+    let builder = SenderBuilder::new(protocol, host, port);
     let builder = match builder.user_agent(concat!("questdb/c/", env!("CARGO_PKG_VERSION"))) {
         Ok(builder) => builder,
         Err(_) => return ptr::null_mut(),
@@ -2780,7 +2951,7 @@ pub unsafe extern "C" fn line_sender_opts_bind_interface(
     bind_interface: line_sender_utf8,
     err_out: *mut *mut line_sender_error,
 ) -> bool {
-    unsafe { upd_opts!(opts, err_out, bind_interface, bind_interface.as_str()) }
+    unsafe { upd_opts_utf8!(opts, err_out, bind_interface, bind_interface) }
 }
 
 /// Set the maximum QWP/UDP datagram size in bytes.
@@ -2841,7 +3012,7 @@ pub unsafe extern "C" fn line_sender_opts_qwpws_progress(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn line_sender_opts_connection_event_handler(
     opts: *mut line_sender_opts,
-    cb: crate::column_sender::questdb_connection_event_cb,
+    cb: Option<crate::column_sender::questdb_connection_event_cb>,
     user_data: *mut c_void,
     inbox_capacity: size_t,
     err_out: *mut *mut line_sender_error,
@@ -2855,6 +3026,14 @@ pub unsafe extern "C" fn line_sender_opts_connection_event_handler(
             );
             return false;
         }
+        let Some(cb) = cb else {
+            set_err_out(
+                err_out,
+                ErrorCode::InvalidApiCall,
+                "line_sender_opts_connection_event_handler requires non-NULL callback".to_string(),
+            );
+            return false;
+        };
         let builder_ref: &mut SenderBuilder = &mut (*opts).0;
         let current = builder_ref.clone();
         let listener = crate::column_sender::connection_listener_from_c(cb, user_data);
@@ -2947,7 +3126,7 @@ pub unsafe extern "C" fn line_sender_opts_username(
     username: line_sender_utf8,
     err_out: *mut *mut line_sender_error,
 ) -> bool {
-    unsafe { upd_opts!(opts, err_out, username, username.as_str()) }
+    unsafe { upd_opts_utf8!(opts, err_out, username, username) }
 }
 
 /// Set the password for basic HTTP authentication.
@@ -2958,7 +3137,7 @@ pub unsafe extern "C" fn line_sender_opts_password(
     password: line_sender_utf8,
     err_out: *mut *mut line_sender_error,
 ) -> bool {
-    unsafe { upd_opts!(opts, err_out, password, password.as_str()) }
+    unsafe { upd_opts_utf8!(opts, err_out, password, password) }
 }
 
 /// Set the bearer-token authentication parameter for HTTP or QWP/WebSocket,
@@ -2970,7 +3149,7 @@ pub unsafe extern "C" fn line_sender_opts_token(
     token: line_sender_utf8,
     err_out: *mut *mut line_sender_error,
 ) -> bool {
-    unsafe { upd_opts!(opts, err_out, token, token.as_str()) }
+    unsafe { upd_opts_utf8!(opts, err_out, token, token) }
 }
 
 /// Set the ECDSA public key X for TCP authentication.
@@ -2980,7 +3159,7 @@ pub unsafe extern "C" fn line_sender_opts_token_x(
     token_x: line_sender_utf8,
     err_out: *mut *mut line_sender_error,
 ) -> bool {
-    unsafe { upd_opts!(opts, err_out, token_x, token_x.as_str()) }
+    unsafe { upd_opts_utf8!(opts, err_out, token_x, token_x) }
 }
 
 /// Set the ECDSA public key Y for TCP authentication.
@@ -2990,7 +3169,7 @@ pub unsafe extern "C" fn line_sender_opts_token_y(
     token_y: line_sender_utf8,
     err_out: *mut *mut line_sender_error,
 ) -> bool {
-    unsafe { upd_opts!(opts, err_out, token_y, token_y.as_str()) }
+    unsafe { upd_opts_utf8!(opts, err_out, token_y, token_y) }
 }
 
 /// Name the owner of the tables and columns the sender auto-creates, the way
@@ -3022,7 +3201,7 @@ pub unsafe extern "C" fn line_sender_opts_owned_by(
     owner: line_sender_utf8,
     err_out: *mut *mut line_sender_error,
 ) -> bool {
-    unsafe { upd_opts!(opts, err_out, owned_by, owner.as_str()) }
+    unsafe { upd_opts_utf8!(opts, err_out, owned_by, owner) }
 }
 
 /// Sets the ingestion protocol version.
@@ -3063,6 +3242,8 @@ pub unsafe extern "C" fn line_sender_opts_auth_timeout(
 /// For testing consider specifying a path to a `.pem` file instead via
 /// the `tls_roots` setting.
 ///
+/// Disabling verification is always rejected for `wss::discovery=...` configs.
+///
 /// On builds without the `insecure-skip-verify` Cargo feature, calling
 /// this with `verify=false` returns an `InvalidApiCall` error and leaves
 /// the options unchanged. `verify=true` is a no-op (verification is the
@@ -3073,13 +3254,22 @@ pub unsafe extern "C" fn line_sender_opts_tls_verify(
     verify: bool,
     err_out: *mut *mut line_sender_error,
 ) -> bool {
+    if opts.is_null() {
+        unsafe {
+            set_err_out(
+                err_out,
+                ErrorCode::InvalidApiCall,
+                "line_sender_opts_tls_verify requires non-NULL opts".to_string(),
+            );
+        }
+        return false;
+    }
     #[cfg(feature = "insecure-skip-verify")]
     {
         unsafe { upd_opts!(opts, err_out, tls_verify, verify) }
     }
     #[cfg(not(feature = "insecure-skip-verify"))]
     {
-        let _ = opts;
         if verify {
             true
         } else {
@@ -3127,7 +3317,16 @@ pub unsafe extern "C" fn line_sender_opts_tls_roots(
     err_out: *mut *mut line_sender_error,
 ) -> bool {
     unsafe {
-        let path = PathBuf::from(path.as_str());
+        if opts.is_null() {
+            set_err_out(
+                err_out,
+                ErrorCode::InvalidApiCall,
+                "line_sender_opts_tls_roots requires non-NULL opts".to_string(),
+            );
+            return false;
+        }
+        let path = bubble_err_to_c!(err_out, path.validated_utf8(), false);
+        let path = PathBuf::from(path);
         upd_opts!(opts, err_out, tls_roots, path)
     }
 }
@@ -3150,10 +3349,7 @@ pub unsafe extern "C" fn line_sender_opts_tls_roots_password(
     password: line_sender_utf8,
     err_out: *mut *mut line_sender_error,
 ) -> bool {
-    unsafe {
-        let password = password.as_str().to_string();
-        upd_opts!(opts, err_out, tls_roots_password, password)
-    }
+    unsafe { upd_opts_utf8!(opts, err_out, tls_roots_password, password) }
 }
 
 /// Set the maximum buffered size that the client will flush to the server.
@@ -3233,9 +3429,12 @@ pub unsafe extern "C" fn line_sender_opts_request_min_throughput(
     unsafe { upd_opts!(opts, err_out, request_min_throughput, bytes_per_sec) }
 }
 
-/// Set the additional time to wait on top of that calculated from the minimum
-/// throughput. This accounts for the fixed latency of the HTTP request-response
-/// roundtrip. The value is in milliseconds, and the default is 10 seconds.
+/// Set the request timeout in milliseconds.
+///
+/// For ILP over HTTP this is the additional time to wait on top of the budget
+/// calculated from `request_min_throughput` (default: 10 seconds).
+/// For QWP over WebSocket (`ws::` / `wss::`) this sets the per-request socket
+/// and sync timeout (default: 30 seconds).
 ///
 /// See also: `line_sender_opts_request_min_throughput()`
 #[unsafe(no_mangle)]
@@ -3258,7 +3457,7 @@ pub unsafe extern "C" fn line_sender_opts_user_agent(
     user_agent: line_sender_utf8,
     err_out: *mut *mut line_sender_error,
 ) -> bool {
-    unsafe { upd_opts!(opts, err_out, user_agent, user_agent.as_str()) }
+    unsafe { upd_opts_utf8!(opts, err_out, user_agent, user_agent) }
 }
 
 /// Duplicate the `line_sender_opts` object.
@@ -3606,6 +3805,14 @@ pub unsafe extern "C" fn line_sender_build(
     err_out: *mut *mut line_sender_error,
 ) -> *mut line_sender {
     unsafe {
+        if opts.is_null() {
+            set_err_out(
+                err_out,
+                ErrorCode::InvalidApiCall,
+                "line_sender_build requires non-NULL opts".to_string(),
+            );
+            return ptr::null_mut();
+        }
         let builder = &(*opts).0;
         let sender = bubble_err_to_c!(err_out, builder.build(), ptr::null_mut());
         Box::into_raw(Box::new(line_sender(sender)))
@@ -3638,7 +3845,7 @@ pub unsafe extern "C" fn line_sender_from_conf(
     config: line_sender_utf8,
     err_out: *mut *mut line_sender_error,
 ) -> *mut line_sender {
-    let config = config.as_str();
+    let config = bubble_err_to_c!(err_out, config.validated_utf8(), ptr::null_mut());
     let builder = bubble_err_to_c!(err_out, SenderBuilder::from_conf(config), ptr::null_mut());
     let builder = bubble_err_to_c!(
         err_out,
@@ -3663,7 +3870,7 @@ pub unsafe extern "C" fn line_sender_from_conf(
 pub unsafe extern "C" fn line_sender_from_env(
     err_out: *mut *mut line_sender_error,
 ) -> *mut line_sender {
-    let builder = bubble_err_to_c!(err_out, SenderBuilder::from_env(), ptr::null_mut());
+    let builder = bubble_err_to_c!(err_out, sender_builder_from_env_zeroized(), ptr::null_mut());
     let builder = bubble_err_to_c!(
         err_out,
         builder.user_agent(concat!("questdb/c/", env!("CARGO_PKG_VERSION"))),
@@ -5956,7 +6163,7 @@ pub(crate) fn arrow_err_to_c_box(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -6120,6 +6327,22 @@ mod tests {
             (E::SymbolDictFull, line_sender_error_symbol_dict_full, 37),
             (E::QueryTimeout, line_sender_error_query_timeout, 38),
             (E::FlushAborted, line_sender_error_flush_aborted, 39),
+            (
+                E::DiscoveryUnavailable,
+                line_sender_error_discovery_unavailable,
+                40,
+            ),
+            (E::DiscoveryRefused, line_sender_error_discovery_refused, 41),
+            (
+                E::NoEligibleServer,
+                line_sender_error_no_eligible_server,
+                42,
+            ),
+            (
+                E::ManagedHandshakeRefused,
+                line_sender_error_managed_handshake_refused,
+                43,
+            ),
         ]
     }
 
@@ -6422,7 +6645,7 @@ mod tests {
         state.calls.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn read_request_until_blank(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    fn read_request_until_blank<R: Read>(stream: &mut R) -> std::io::Result<Vec<u8>> {
         // The mock server sets a short per-read timeout (~50ms) on accepted
         // sockets so the post-handshake read loop can poll for shutdown. That
         // same timeout applies to this handshake read, so a slow CI agent can
@@ -6914,7 +7137,7 @@ mod tests {
             let db = questdb_db_connect_with_event_handler(
                 conf.as_ptr() as *const c_char,
                 conf.len(),
-                record_pool_connection_event,
+                Some(record_pool_connection_event),
                 &callback_state as *const PoolConnectionEventState as *mut libc::c_void,
                 0,
                 &mut err,
@@ -7470,6 +7693,93 @@ mod tests {
             );
 
             egress::qwp_reader_close(reader);
+        }
+    }
+
+    #[test]
+    fn double_close_leaked_active_cursor_reader_preserves_pool_slot_cap() {
+        let server = PooledQwpMock::spawn(6);
+        let conf = format!(
+            "ws::addr=127.0.0.1:{};sender_pool_min=0;query_pool_min=0;\
+             query_pool_max=2;acquire_timeout_ms=0;pool_reap=manual;",
+            server.port
+        );
+        unsafe {
+            let mut err: *mut questdb_error = ptr::null_mut();
+            let db = questdb_db_connect(conf.as_ptr() as *const c_char, conf.len(), &mut err);
+            assert!(!db.is_null(), "pool connect must succeed");
+            assert!(err.is_null());
+
+            // Fill query_pool_max=2.
+            let r1 = egress::questdb_db_borrow_reader(db, &mut err);
+            assert!(!r1.is_null());
+            assert!(err.is_null());
+            let r2 = egress::questdb_db_borrow_reader(db, &mut err);
+            assert!(!r2.is_null());
+            assert!(err.is_null());
+
+            // 3rd borrow fails while at cap=2.
+            let r_over = egress::questdb_db_borrow_reader(db, &mut err);
+            assert!(r_over.is_null());
+            assert!(!err.is_null());
+            questdb_error_free(err);
+            err = ptr::null_mut();
+
+            // Open an active query on r1 so qwp_reader_close takes the leak path.
+            let q1 = egress::qwp_reader_prepare(r1, utf8(b"select 1"), &mut err);
+            assert!(!q1.is_null());
+            assert!(err.is_null());
+            assert_eq!(egress::qwp_reader_has_active_query(r1), 1);
+
+            // First close leaks r1 and releases its single pool slot (in_use: 2 -> 1).
+            egress::qwp_reader_close(r1);
+            assert_eq!(egress::qwp_reader_has_active_query(r1), 1);
+
+            // Second close on the leaked reader must be a no-op (must NOT
+            // decrement in_use a second time).
+            egress::qwp_reader_close(r1);
+
+            // Exactly one slot should now be available (r2 still holds the other).
+            let r3 = egress::questdb_db_borrow_reader(db, &mut err);
+            assert!(!r3.is_null(), "single leaked slot must be reusable");
+            assert!(err.is_null());
+            let r_over2 = egress::questdb_db_borrow_reader(db, &mut err);
+            assert!(
+                r_over2.is_null(),
+                "double-close must not release more than one pool slot"
+            );
+            assert!(!err.is_null());
+            questdb_error_free(err);
+            err = ptr::null_mut();
+
+            // Freeing q1 must keep cursor_active latched on the leaked reader
+            // so a third close cannot recycle r1 into state.free or decrement
+            // in_use again, and new queries on r1 remain rejected.
+            egress::qwp_reader_query_free(q1);
+            assert_eq!(egress::qwp_reader_has_active_query(r1), 1);
+
+            let q_after = egress::qwp_reader_prepare(r1, utf8(b"select 1"), &mut err);
+            assert!(q_after.is_null());
+            assert!(!err.is_null());
+            assert_eq!(
+                questdb_error_get_code(err) as u32,
+                questdb_error_code::line_sender_error_invalid_api_call as u32
+            );
+            questdb_error_free(err);
+            err = ptr::null_mut();
+
+            egress::qwp_reader_close(r1);
+            let r_over3 = egress::questdb_db_borrow_reader(db, &mut err);
+            assert!(
+                r_over3.is_null(),
+                "close after query_free on leaked reader must not return reader to pool"
+            );
+            assert!(!err.is_null());
+            questdb_error_free(err);
+
+            egress::qwp_reader_close(r2);
+            egress::qwp_reader_close(r3);
+            questdb_db_close(db);
         }
     }
 
@@ -10308,6 +10618,2126 @@ mod tests {
                     "expected nested FixedSizeList child-slice error, got: {}",
                     err.msg()
                 );
+            }
+        }
+    }
+
+    mod discovery_ffi_guards {
+        use super::*;
+
+        unsafe fn take_err_code_and_msg(err: *mut line_sender_error) -> (u32, String) {
+            assert!(!err.is_null(), "expected non-NULL error");
+            let code = unsafe { questdb_error_get_code(err) as u32 };
+            let mut len: size_t = 0;
+            let ptr = unsafe { questdb_error_msg(err, &mut len) };
+            let msg = if len == 0 {
+                String::new()
+            } else {
+                unsafe {
+                    std::str::from_utf8(slice::from_raw_parts(ptr as *const u8, len))
+                        .unwrap()
+                        .to_string()
+                }
+            };
+            unsafe { questdb_error_free(err) };
+            (code, msg)
+        }
+
+        fn utf8_raw(bytes: &[u8]) -> line_sender_utf8 {
+            line_sender_utf8 {
+                len: bytes.len(),
+                buf: bytes.as_ptr() as *const c_char,
+            }
+        }
+
+        #[test]
+        fn raft_history_fork_accessor_is_null_safe_and_header_mirrored() {
+            assert!(!unsafe { questdb_error_is_raft_history_fork(ptr::null()) });
+
+            for code in [
+                ErrorCode::ProtocolError,
+                ErrorCode::DiscoveryUnavailable,
+                ErrorCode::DiscoveryRefused,
+                ErrorCode::NoEligibleServer,
+                ErrorCode::ManagedHandshakeRefused,
+            ] {
+                let err = Box::into_raw(Box::new(line_sender_error::from_error(Error::new(
+                    code,
+                    "plain error",
+                ))));
+                unsafe {
+                    assert!(!questdb_error_is_raft_history_fork(err));
+                    questdb_error_free(err);
+                }
+            }
+
+            let c_header = include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../include/questdb/ingress/line_sender.h"
+            ));
+            assert!(
+                c_header.contains("bool questdb_error_is_raft_history_fork("),
+                "line_sender.h must declare questdb_error_is_raft_history_fork"
+            );
+
+            let cpp_header = include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../include/questdb/ingress/line_sender_core.hpp"
+            ));
+            assert!(
+                cpp_header.contains("bool is_raft_history_fork() const noexcept"),
+                "line_sender_core.hpp must declare questdb::error::is_raft_history_fork()"
+            );
+            assert!(
+                cpp_header.contains("::questdb_error_is_raft_history_fork("),
+                "line_sender_core.hpp must populate _is_raft_history_fork from C ABI"
+            );
+        }
+
+        #[test]
+        fn raft_history_fork_accessor_returns_true_on_101_authority_mismatch() {
+            use rustls_pki_types::pem::PemObject;
+            use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+            use std::path::PathBuf;
+
+            const EXPECTED_AUTH: &str = "11111111-1111-4111-8111-111111111111";
+            const FORKED_AUTH: &str = "99999999-9999-4999-8999-999999999999";
+
+            let mut cert_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            cert_dir.pop();
+            cert_dir.push("tls_certs");
+            let cert_bytes = std::fs::read(cert_dir.join("server.crt")).expect("read server.crt");
+            let key_bytes = std::fs::read(cert_dir.join("server.key")).expect("read server.key");
+            let ca_path = cert_dir.join("server_rootCA.pem");
+
+            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .expect("parse server.crt");
+            let key = PrivateKeyDer::from_pem_slice(&key_bytes).expect("parse server.key");
+            let tls_cfg = Arc::new(
+                rustls::ServerConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("TLS 1.3 protocol versions")
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .expect("server cert/key"),
+            );
+
+            let (listener_v4, listener_v6) =
+                super::managed_failover_test_support::bind_dual_loopback();
+            let v4_addr = listener_v4.local_addr().expect("v4 local_addr");
+            let v6_addr = listener_v6.as_ref().and_then(|l| l.local_addr().ok());
+            let stop = Arc::new(AtomicBool::new(false));
+
+            struct ServerGuard {
+                v4_addr: std::net::SocketAddr,
+                v6_addr: Option<std::net::SocketAddr>,
+                stop: Arc<AtomicBool>,
+                handles: Vec<std::thread::JoinHandle<()>>,
+            }
+            impl Drop for ServerGuard {
+                fn drop(&mut self) {
+                    self.stop.store(true, Ordering::Release);
+                    let _ = TcpStream::connect_timeout(&self.v4_addr, Duration::from_millis(200));
+                    if let Some(a) = self.v6_addr {
+                        let _ = TcpStream::connect_timeout(&a, Duration::from_millis(200));
+                    }
+                    for h in self.handles.drain(..) {
+                        let _ = h.join();
+                    }
+                }
+            }
+
+            let spawn_accept = |listener: TcpListener| {
+                let stop_srv = Arc::clone(&stop);
+                let tls_cfg_srv = Arc::clone(&tls_cfg);
+                std::thread::spawn(move || {
+                    while !stop_srv.load(Ordering::Acquire) {
+                        let Ok((mut tcp, _)) = listener.accept() else {
+                            break;
+                        };
+                        if stop_srv.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _ = tcp.set_nodelay(true);
+                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+                        let Ok(mut conn) = rustls::ServerConnection::new(Arc::clone(&tls_cfg_srv))
+                        else {
+                            continue;
+                        };
+                        let mut hs_ok = true;
+                        while conn.is_handshaking() {
+                            if conn.complete_io(&mut tcp).is_err() {
+                                hs_ok = false;
+                                break;
+                            }
+                        }
+                        if !hs_ok {
+                            continue;
+                        }
+                        let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+                        let Ok(req_bytes) = read_request_until_blank(&mut tls) else {
+                            continue;
+                        };
+                        let req = String::from_utf8_lossy(&req_bytes);
+                        let Some(ws_key) = parse_header(&req, "Sec-WebSocket-Key") else {
+                            continue;
+                        };
+                        let accept = compute_accept(&ws_key);
+                        let response = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\n\
+                             Upgrade: websocket\r\n\
+                             Connection: Upgrade\r\n\
+                             Sec-WebSocket-Accept: {accept}\r\n\
+                             X-QuestDB-Authority: {FORKED_AUTH}\r\n\
+                             \r\n"
+                        );
+                        let _ = tls.write_all(response.as_bytes());
+                        let _ = tls.flush();
+                        super::managed_failover_test_support::graceful_close_tls(
+                            &mut conn, &mut tcp,
+                        );
+                    }
+                })
+            };
+            let mut handles = vec![spawn_accept(listener_v4)];
+            if let Some(l6) = listener_v6 {
+                handles.push(spawn_accept(l6));
+            }
+            let _guard = ServerGuard {
+                v4_addr,
+                v6_addr,
+                stop,
+                handles,
+            };
+
+            let conf = format!(
+                "wss::discovery=localhost:{};tls_roots={};discovery_authority={EXPECTED_AUTH};",
+                v4_addr.port(),
+                ca_path.display()
+            );
+            let mut err: *mut questdb_error = ptr::null_mut();
+            unsafe {
+                let reader = egress::qwp_reader_from_conf(utf8_raw(conf.as_bytes()), &mut err);
+                assert!(
+                    reader.is_null(),
+                    "qwp_reader_from_conf must fail on 101 X-QuestDB-Authority mismatch"
+                );
+                assert!(!err.is_null(), "expected non-NULL error on Raft fork");
+                assert_eq!(
+                    questdb_error_get_code(err) as u32,
+                    line_sender_error_code::line_sender_error_protocol_error as u32,
+                    "Raft history fork must surface ProtocolError"
+                );
+                assert!(
+                    questdb_error_is_raft_history_fork(err),
+                    "questdb_error_is_raft_history_fork must return true on 101 authority mismatch"
+                );
+                questdb_error_free(err);
+            }
+        }
+
+        #[test]
+        fn utf8_init_guards_null_oversized_and_preserves_legacy_bad_utf8() {
+            unsafe {
+                let mut err = ptr::null_mut();
+                let mut view = line_sender_utf8 {
+                    len: 99,
+                    buf: ptr::null(),
+                };
+
+                // NULL output struct -> InvalidApiCall
+                assert!(!line_sender_utf8_init(
+                    ptr::null_mut(),
+                    0,
+                    ptr::null(),
+                    &mut err
+                ));
+                let (code, _) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                // (buf == NULL, len > 0) -> InvalidApiCall
+                err = ptr::null_mut();
+                assert!(!line_sender_utf8_init(&mut view, 4, ptr::null(), &mut err));
+                let (code, _) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                // len > isize::MAX -> InvalidApiCall
+                err = ptr::null_mut();
+                let ok_buf = b"abc";
+                assert!(!line_sender_utf8_init(
+                    &mut view,
+                    (isize::MAX as usize) + 1,
+                    ok_buf.as_ptr() as *const c_char,
+                    &mut err,
+                ));
+                let (code, _) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                // (buf == NULL, len == 0) -> accepted as empty ""
+                err = ptr::null_mut();
+                assert!(line_sender_utf8_init(&mut view, 0, ptr::null(), &mut err));
+                assert!(err.is_null());
+                assert_eq!(view.len, 0);
+                assert!(view.buf.is_null());
+                assert_eq!(view.validated_utf8().unwrap(), "");
+
+                // Invalid UTF-8 keeps legacy "Bad string" diagnostic text
+                err = ptr::null_mut();
+                let bad = [0xffu8, 0xffu8];
+                assert!(!line_sender_utf8_init(
+                    &mut view,
+                    bad.len(),
+                    bad.as_ptr() as *const c_char,
+                    &mut err,
+                ));
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_invalid_utf8 as u32
+                );
+                assert!(
+                    msg.starts_with("Bad string \"\\xff\\xff\": Invalid UTF-8."),
+                    "legacy diagnostic changed: {msg}"
+                );
+
+                // table_name_init and column_name_init reject NULL output pointers
+                err = ptr::null_mut();
+                assert!(!line_sender_table_name_init(
+                    ptr::null_mut(),
+                    1,
+                    b"t".as_ptr() as *const c_char,
+                    &mut err,
+                ));
+                let (code, _) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                err = ptr::null_mut();
+                assert!(!line_sender_column_name_init(
+                    ptr::null_mut(),
+                    1,
+                    b"c".as_ptr() as *const c_char,
+                    &mut err,
+                ));
+                let (code, _) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+            }
+        }
+
+        #[test]
+        fn discovery_entry_points_guard_null_oversized_and_redact_utf8() {
+            let null_nonzero = line_sender_utf8 {
+                len: 5,
+                buf: ptr::null(),
+            };
+            let oversized = line_sender_utf8 {
+                len: (isize::MAX as usize) + 1,
+                buf: b"x".as_ptr() as *const c_char,
+            };
+            let secret_bad_utf8 = b"token=TOPSECRET_FFI_LEAK_987\xff";
+            let bad_view = utf8_raw(secret_bad_utf8);
+
+            unsafe {
+                // line_sender_opts_from_conf and line_sender_from_conf reject bad pointer/length
+                for bad in [null_nonzero, oversized] {
+                    let mut err = ptr::null_mut();
+                    assert!(line_sender_opts_from_conf(bad, &mut err).is_null());
+                    let (code, _) = take_err_code_and_msg(err);
+                    assert_eq!(
+                        code,
+                        line_sender_error_code::line_sender_error_invalid_api_call as u32
+                    );
+
+                    err = ptr::null_mut();
+                    assert!(line_sender_from_conf(bad, &mut err).is_null());
+                    let (code, _) = take_err_code_and_msg(err);
+                    assert_eq!(
+                        code,
+                        line_sender_error_code::line_sender_error_invalid_api_call as u32
+                    );
+                }
+
+                // Invalid UTF-8 echoes zero raw secret bytes
+                let mut err = ptr::null_mut();
+                assert!(line_sender_opts_from_conf(bad_view, &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_invalid_utf8 as u32
+                );
+                assert!(
+                    !msg.contains("TOPSECRET_FFI_LEAK_987"),
+                    "leaked secret: {msg}"
+                );
+
+                err = ptr::null_mut();
+                assert!(line_sender_from_conf(bad_view, &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_invalid_utf8 as u32
+                );
+                assert!(
+                    !msg.contains("TOPSECRET_FFI_LEAK_987"),
+                    "leaked secret: {msg}"
+                );
+
+                // NULL opts rejected across setters and line_sender_build
+                let ok_val = utf8_raw(b"val");
+                let mut err = ptr::null_mut();
+                assert!(line_sender_build(ptr::null(), &mut err).is_null());
+                assert_eq!(
+                    take_err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                let assert_invalid_api = |call: &dyn Fn(*mut *mut line_sender_error) -> bool| {
+                    let mut e = ptr::null_mut();
+                    assert!(!call(&mut e));
+                    assert_eq!(
+                        take_err_code_and_msg(e).0,
+                        line_sender_error_code::line_sender_error_invalid_api_call as u32
+                    );
+                };
+                assert_invalid_api(&|e| line_sender_opts_username(ptr::null_mut(), ok_val, e));
+                assert_invalid_api(&|e| line_sender_opts_password(ptr::null_mut(), ok_val, e));
+                assert_invalid_api(&|e| line_sender_opts_token(ptr::null_mut(), ok_val, e));
+                assert_invalid_api(&|e| line_sender_opts_token_x(ptr::null_mut(), ok_val, e));
+                assert_invalid_api(&|e| line_sender_opts_token_y(ptr::null_mut(), ok_val, e));
+                assert_invalid_api(&|e| line_sender_opts_owned_by(ptr::null_mut(), ok_val, e));
+                assert_invalid_api(&|e| line_sender_opts_tls_verify(ptr::null_mut(), true, e));
+                assert_invalid_api(&|e| {
+                    line_sender_opts_tls_ca(
+                        ptr::null_mut(),
+                        line_sender_ca::line_sender_ca_webpki_roots,
+                        e,
+                    )
+                });
+                assert_invalid_api(&|e| line_sender_opts_tls_roots(ptr::null_mut(), ok_val, e));
+                assert_invalid_api(&|e| {
+                    line_sender_opts_tls_roots_password(ptr::null_mut(), ok_val, e)
+                });
+                assert_invalid_api(&|e| {
+                    line_sender_opts_qwpws_progress(
+                        ptr::null_mut(),
+                        line_sender_qwpws_progress::LINE_SENDER_QWPWS_PROGRESS_MANUAL,
+                        e,
+                    )
+                });
+                assert_invalid_api(&|e| line_sender_opts_auth_timeout(ptr::null_mut(), 1000, e));
+                assert_invalid_api(&|e| line_sender_opts_request_timeout(ptr::null_mut(), 1000, e));
+                assert_invalid_api(&|e| {
+                    line_sender_opts_connection_event_handler(
+                        ptr::null_mut(),
+                        None,
+                        ptr::null_mut(),
+                        0,
+                        e,
+                    )
+                });
+
+                // NULL err_out is safely ignored across failure paths
+                assert!(line_sender_opts_from_conf(null_nonzero, ptr::null_mut()).is_null());
+                assert!(line_sender_from_conf(bad_view, ptr::null_mut()).is_null());
+                assert!(line_sender_build(ptr::null(), ptr::null_mut()).is_null());
+                assert!(!line_sender_opts_qwpws_progress(
+                    ptr::null_mut(),
+                    line_sender_qwpws_progress::LINE_SENDER_QWPWS_PROGRESS_MANUAL,
+                    ptr::null_mut(),
+                ));
+                assert!(!line_sender_opts_tls_verify(
+                    ptr::null_mut(),
+                    false,
+                    ptr::null_mut()
+                ));
+
+                // Live discovery opts: invalid UTF-8 on setters echoes zero secrets and leaves opts intact
+                let disc_conf = utf8_raw(b"wss::discovery=coord1.internal:9093;");
+                err = ptr::null_mut();
+                let opts = line_sender_opts_from_conf(disc_conf, &mut err);
+                assert!(!opts.is_null());
+                assert!(err.is_null());
+
+                let assert_redacted_utf8 = |call: &dyn Fn(*mut *mut line_sender_error) -> bool| {
+                    let mut e = ptr::null_mut();
+                    assert!(!call(&mut e));
+                    let (code, msg) = take_err_code_and_msg(e);
+                    assert_eq!(
+                        code,
+                        line_sender_error_code::line_sender_error_invalid_utf8 as u32
+                    );
+                    assert!(
+                        !msg.contains("TOPSECRET_FFI_LEAK_987"),
+                        "leaked secret: {msg}"
+                    );
+                };
+                assert_redacted_utf8(&|e| line_sender_opts_username(opts, bad_view, e));
+                assert_redacted_utf8(&|e| line_sender_opts_password(opts, bad_view, e));
+                assert_redacted_utf8(&|e| line_sender_opts_token(opts, bad_view, e));
+                assert_redacted_utf8(&|e| line_sender_opts_tls_roots(opts, bad_view, e));
+                assert_redacted_utf8(&|e| line_sender_opts_tls_roots_password(opts, bad_view, e));
+                assert_redacted_utf8(&|e| line_sender_opts_owned_by(opts, bad_view, e));
+
+                // NULL callback rejected on live opts
+                err = ptr::null_mut();
+                assert!(!line_sender_opts_connection_event_handler(
+                    opts,
+                    None,
+                    ptr::null_mut(),
+                    0,
+                    &mut err,
+                ));
+                assert_eq!(
+                    take_err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                // Programmatic tls_roots_password without both explicit root paths fails at
+                // line_sender_build with ConfigError, opening zero sockets and echoing no secret.
+                let secret_pw = utf8_raw(b"SECRET_KEYSTORE_PW_881");
+                err = ptr::null_mut();
+                assert!(line_sender_opts_tls_roots_password(
+                    opts, secret_pw, &mut err
+                ));
+                assert!(err.is_null());
+                assert!(line_sender_build(opts, &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                assert!(
+                    !msg.contains("SECRET_KEYSTORE_PW_881"),
+                    "leaked password: {msg}"
+                );
+
+                line_sender_opts_free(opts);
+            }
+        }
+
+        #[test]
+        fn discovery_write_mode_security_guards_on_opts_and_build() {
+            use super::managed_failover_test_support::AcceptCounterProbe;
+
+            let probe = AcceptCounterProbe::bind();
+            let port = probe.port();
+
+            unsafe {
+                // Option setter guards on a live discovery opts handle.
+                let base_conf = format!("wss::discovery=127.0.0.1:{port};connect_timeout=500;");
+                let mut err = ptr::null_mut();
+                let opts = line_sender_opts_from_conf(utf8_raw(base_conf.as_bytes()), &mut err);
+                assert!(!opts.is_null());
+                assert!(err.is_null());
+
+                // manual progress -> ConfigError, opts left intact
+                assert!(!line_sender_opts_qwpws_progress(
+                    opts,
+                    line_sender_qwpws_progress::LINE_SENDER_QWPWS_PROGRESS_MANUAL,
+                    &mut err,
+                ));
+                assert_eq!(
+                    take_err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                err = ptr::null_mut();
+                assert!(line_sender_opts_qwpws_progress(
+                    opts,
+                    line_sender_qwpws_progress::LINE_SENDER_QWPWS_PROGRESS_BACKGROUND,
+                    &mut err,
+                ));
+                assert!(err.is_null());
+
+                // tls_verify=false -> InvalidApiCall without feature, ConfigError with feature
+                assert!(!line_sender_opts_tls_verify(opts, false, &mut err));
+                let (code, _) = take_err_code_and_msg(err);
+                #[cfg(feature = "insecure-skip-verify")]
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                #[cfg(not(feature = "insecure-skip-verify"))]
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                // zero auth_timeout / request_timeout -> ConfigError; u64::MAX -> overflow-safe Ok
+                err = ptr::null_mut();
+                assert!(!line_sender_opts_auth_timeout(opts, 0, &mut err));
+                assert_eq!(
+                    take_err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                err = ptr::null_mut();
+                assert!(line_sender_opts_auth_timeout(opts, u64::MAX, &mut err));
+                assert!(err.is_null());
+
+                err = ptr::null_mut();
+                assert!(!line_sender_opts_request_timeout(opts, 0, &mut err));
+                assert_eq!(
+                    take_err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                err = ptr::null_mut();
+                assert!(line_sender_opts_request_timeout(opts, u64::MAX, &mut err));
+                assert!(err.is_null());
+
+                // Empty or control-byte tls_roots path rejected without echoing path
+                err = ptr::null_mut();
+                assert!(!line_sender_opts_tls_roots(opts, utf8_raw(b""), &mut err));
+                assert_eq!(
+                    take_err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                err = ptr::null_mut();
+                let bad_path = b"/secret/path\nwith_ctrl.pem";
+                assert!(!line_sender_opts_tls_roots(
+                    opts,
+                    utf8_raw(bad_path),
+                    &mut err
+                ));
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                assert!(!msg.contains("/secret/path"), "leaked path: {msg}");
+
+                // tls_roots + tls_roots_password without discovery_tls_roots fails at build
+                // without opening any socket and without echoing secret path or password.
+                err = ptr::null_mut();
+                assert!(line_sender_opts_tls_roots(
+                    opts,
+                    utf8_raw(b"/private/secret_keystore.p12"),
+                    &mut err,
+                ));
+                assert!(err.is_null());
+                assert!(line_sender_opts_tls_roots_password(
+                    opts,
+                    utf8_raw(b"SECRET_P12_PW_441"),
+                    &mut err,
+                ));
+                assert!(err.is_null());
+                assert!(line_sender_build(opts, &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                assert!(!msg.contains("SECRET_P12_PW_441"), "leaked password: {msg}");
+                assert!(
+                    !msg.contains("/private/secret_keystore.p12"),
+                    "leaked path: {msg}"
+                );
+                line_sender_opts_free(opts);
+
+                // tls_ca=pem_file without roots fails at build with 0 sockets opened
+                err = ptr::null_mut();
+                let opts2 = line_sender_opts_from_conf(utf8_raw(base_conf.as_bytes()), &mut err);
+                assert!(!opts2.is_null());
+                assert!(line_sender_opts_tls_ca(
+                    opts2,
+                    line_sender_ca::line_sender_ca_pem_file,
+                    &mut err,
+                ));
+                assert!(err.is_null());
+                assert!(line_sender_build(opts2, &mut err).is_null());
+                assert_eq!(
+                    take_err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                line_sender_opts_free(opts2);
+
+                // Connect-string guards across both line_sender_opts_from_conf and
+                // line_sender_from_conf: zero sockets opened and zero secret/path echo.
+                let bad_configs = [
+                    format!("ws::discovery=127.0.0.1:{port};token=TOK_SECRET_01;"),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};tls_verify=unsafe_off;token=TOK_SECRET_01;"
+                    ),
+                    format!("wss::discovery=127.0.0.1:{port};path=/custom;token=TOK_SECRET_01;"),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};qwp_ws_progress=manual;token=TOK_SECRET_01;"
+                    ),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};request_durable_ack=off;token=TOK_SECRET_01;"
+                    ),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};request_durable_ack=local;token=TOK_SECRET_01;"
+                    ),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};request_durable_ack=local,replicated;token=TOK_SECRET_01;"
+                    ),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};durable_ack_keepalive_interval_millis=0;token=TOK_SECRET_01;"
+                    ),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};connect_timeout=0;token=TOK_SECRET_01;"
+                    ),
+                    format!("wss::discovery=127.0.0.1:{port};auth_timeout=0;token=TOK_SECRET_01;"),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};auth_timeout_ms=0;token=TOK_SECRET_01;"
+                    ),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};request_timeout=0;token=TOK_SECRET_01;"
+                    ),
+                    format!(
+                        "wss::discovery=127.0.0.1:{port};tls_roots=/secret/ks.p12;tls_roots_password=TOK_SECRET_01;"
+                    ),
+                ];
+
+                for conf in &bad_configs {
+                    let view = utf8_raw(conf.as_bytes());
+                    err = ptr::null_mut();
+                    let opts_res = line_sender_opts_from_conf(view, &mut err);
+                    if !opts_res.is_null() {
+                        assert!(err.is_null());
+                        assert!(line_sender_build(opts_res, &mut err).is_null());
+                        line_sender_opts_free(opts_res);
+                    }
+                    let (code, msg) = take_err_code_and_msg(err);
+                    assert_eq!(
+                        code,
+                        line_sender_error_code::line_sender_error_config_error as u32,
+                        "opts/build config {conf} -> {msg}"
+                    );
+                    assert!(!msg.contains("TOK_SECRET_01"), "leaked secret in: {msg}");
+                    assert!(!msg.contains("/secret/ks.p12"), "leaked path in: {msg}");
+
+                    err = ptr::null_mut();
+                    assert!(line_sender_from_conf(view, &mut err).is_null());
+                    let (code, msg) = take_err_code_and_msg(err);
+                    assert_eq!(
+                        code,
+                        line_sender_error_code::line_sender_error_config_error as u32,
+                        "from_conf config {conf} -> {msg}"
+                    );
+                    assert!(!msg.contains("TOK_SECRET_01"), "leaked secret in: {msg}");
+                    assert!(!msg.contains("/secret/ks.p12"), "leaked path in: {msg}");
+                }
+
+                // Static parity: ws::addr= and wss::addr= still accept manual progress,
+                // request_durable_ack=off/local, and (when feature enabled) tls_verify=false.
+                for static_conf in [
+                    b"ws::addr=localhost:9000;request_durable_ack=off;" as &[u8],
+                    b"wss::addr=localhost:9000;request_durable_ack=local;",
+                ] {
+                    err = ptr::null_mut();
+                    let s_opts = line_sender_opts_from_conf(utf8_raw(static_conf), &mut err);
+                    assert!(!s_opts.is_null(), "static parity broken");
+                    assert!(err.is_null());
+                    assert!(line_sender_opts_qwpws_progress(
+                        s_opts,
+                        line_sender_qwpws_progress::LINE_SENDER_QWPWS_PROGRESS_MANUAL,
+                        &mut err,
+                    ));
+                    assert!(err.is_null());
+                    #[cfg(feature = "insecure-skip-verify")]
+                    if static_conf.starts_with(b"wss::") {
+                        assert!(line_sender_opts_tls_verify(s_opts, false, &mut err));
+                        assert!(err.is_null());
+                    }
+                    line_sender_opts_free(s_opts);
+                }
+            }
+
+            assert_eq!(
+                probe.accepted(),
+                0,
+                "config guards must fail before opening any TCP socket"
+            );
+        }
+
+        #[test]
+        fn managed_handshake_refused_43_formats_refusal_details_across_ffi() {
+            use super::managed_failover_test_support::{
+                CoordReply, DataPlaneBehavior, MockManagedCluster,
+            };
+
+            let cluster = MockManagedCluster::start();
+            let ca_path = cluster.ca_path();
+
+            unsafe {
+                // 1. Non-retriable 503 unsupported_configuration -> fails fast with code 43.
+                cluster.set_dp_behavior(DataPlaneBehavior::Reject {
+                    status: 503,
+                    reason: "Service Unavailable".to_string(),
+                    error_code_raw: Some(b"unsupported_configuration".to_vec()),
+                });
+                cluster.reset_counts();
+                let conf = format!(
+                    "wss::discovery=localhost:{};tls_roots={};connect_timeout=5000;",
+                    cluster.coord_port(),
+                    ca_path.display()
+                );
+                let mut err = ptr::null_mut();
+                assert!(line_sender_from_conf(utf8_raw(conf.as_bytes()), &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_managed_handshake_refused as u32,
+                    "msg: {msg}"
+                );
+                assert!(msg.is_ascii(), "error must be ASCII: {msg}");
+                assert!(msg.contains("status=503"), "missing status=503: {msg}");
+                assert!(
+                    msg.contains("retriable=false"),
+                    "missing retriable=false: {msg}"
+                );
+                assert!(
+                    msg.contains("error_code=unsupported_configuration"),
+                    "missing error_code: {msg}"
+                );
+                assert_eq!(
+                    cluster.dp_dials(),
+                    1,
+                    "503 unsupported_configuration must not retry"
+                );
+
+                // 2. Non-retriable 500 unsupported_configuration -> fails fast with code 43.
+                cluster.set_dp_behavior(DataPlaneBehavior::Reject {
+                    status: 500,
+                    reason: "Internal Server Error".to_string(),
+                    error_code_raw: Some(b"unsupported_configuration".to_vec()),
+                });
+                cluster.reset_counts();
+                err = ptr::null_mut();
+                assert!(line_sender_from_conf(utf8_raw(conf.as_bytes()), &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_managed_handshake_refused as u32
+                );
+                assert!(msg.contains("status=500"), "missing status=500: {msg}");
+                assert!(
+                    msg.contains("retriable=false"),
+                    "missing retriable=false: {msg}"
+                );
+                assert!(
+                    msg.contains("error_code=unsupported_configuration"),
+                    "missing error_code: {msg}"
+                );
+                assert_eq!(
+                    cluster.dp_dials(),
+                    1,
+                    "500 unsupported_configuration must not retry"
+                );
+
+                // 3. Non-retriable 400 with dirty non-ASCII and >128B X-QuestDB-Error-Code ->
+                // sanitized printable ASCII capped at 128 bytes.
+                let mut dirty_code = b"invalid_msg_\xc3\xa9_".to_vec();
+                dirty_code.extend(std::iter::repeat_n(b'z', 180));
+                cluster.set_dp_behavior(DataPlaneBehavior::Reject {
+                    status: 400,
+                    reason: "Bad Request".to_string(),
+                    error_code_raw: Some(dirty_code),
+                });
+                cluster.reset_counts();
+                err = ptr::null_mut();
+                assert!(line_sender_from_conf(utf8_raw(conf.as_bytes()), &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_managed_handshake_refused as u32
+                );
+                assert!(msg.is_ascii(), "must strip non-ASCII bytes: {msg}");
+                assert!(msg.contains("status=400"), "missing status=400: {msg}");
+                assert!(
+                    msg.contains("retriable=false"),
+                    "missing retriable=false: {msg}"
+                );
+                let ec_start = msg.find("error_code=").expect("missing error_code=") + 11;
+                let ec_end = msg[ec_start..]
+                    .find([',', ']'])
+                    .map_or(msg.len(), |i| ec_start + i);
+                let ec_val = &msg[ec_start..ec_end];
+                assert!(ec_val.starts_with("invalid_msg__"), "ec_val: {ec_val}");
+                assert_eq!(ec_val.len(), 128, "error_code must be capped at 128 B");
+                assert_eq!(cluster.dp_dials(), 1);
+
+                // 4a. Retriable 429 overloaded -> deterministically retries with a fresh
+                // coordinator lookup and succeeds when attempt 2 accepts.
+                cluster.set_dp_behavior(DataPlaneBehavior::Accept);
+                cluster.reset_counts();
+                cluster.set_dp_script([
+                    DataPlaneBehavior::Reject {
+                        status: 429,
+                        reason: "Too Many Requests".to_string(),
+                        error_code_raw: Some(b"overloaded".to_vec()),
+                    },
+                    DataPlaneBehavior::Accept,
+                ]);
+                err = ptr::null_mut();
+                let recovered_429 = line_sender_from_conf(utf8_raw(conf.as_bytes()), &mut err);
+                assert!(
+                    !recovered_429.is_null(),
+                    "429 overloaded must retry and succeed on attempt 2"
+                );
+                assert!(err.is_null());
+                assert_eq!(
+                    cluster.coord_lookups(),
+                    2,
+                    "retriable 429 must perform a fresh coordinator lookup before retrying"
+                );
+                assert_eq!(cluster.dp_dials(), 2);
+                line_sender_close(recovered_429);
+
+                // 4b. Persistent retriable 429 overloaded -> exhausts budget with code 43,
+                // status=429, retriable=true, error_code=overloaded.
+                cluster.set_dp_behavior(DataPlaneBehavior::Reject {
+                    status: 429,
+                    reason: "Too Many Requests".to_string(),
+                    error_code_raw: Some(b"overloaded".to_vec()),
+                });
+                cluster.reset_counts();
+                let short_conf = format!(
+                    "wss::discovery=localhost:{};tls_roots={};connect_timeout=1200;",
+                    cluster.coord_port(),
+                    ca_path.display()
+                );
+                err = ptr::null_mut();
+                assert!(line_sender_from_conf(utf8_raw(short_conf.as_bytes()), &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_managed_handshake_refused as u32,
+                    "msg: {msg}"
+                );
+                assert!(msg.contains("status=429"), "missing status=429: {msg}");
+                assert!(
+                    msg.contains("retriable=true"),
+                    "missing retriable=true: {msg}"
+                );
+                assert!(
+                    msg.contains("error_code=overloaded"),
+                    "missing error_code=overloaded: {msg}"
+                );
+                assert!(
+                    cluster.coord_lookups() >= 2,
+                    "retriable 429 must retry with fresh coordinator lookup"
+                );
+
+                // 5a. Retriable HTTP 101 binding mismatch -> retries via fresh lookup and succeeds
+                // once the server echoes the matching binding.
+                cluster.set_dp_behavior(DataPlaneBehavior::Accept);
+                cluster.reset_counts();
+                cluster.set_dp_script([
+                    DataPlaneBehavior::MismatchEpoch101,
+                    DataPlaneBehavior::Accept,
+                ]);
+                err = ptr::null_mut();
+                let recovered_101 = line_sender_from_conf(utf8_raw(conf.as_bytes()), &mut err);
+                assert!(
+                    !recovered_101.is_null(),
+                    "retriable 101 mismatch must retry and succeed on attempt 2"
+                );
+                assert!(err.is_null());
+                assert_eq!(cluster.coord_lookups(), 2);
+                assert_eq!(cluster.dp_dials(), 2);
+                line_sender_close(recovered_101);
+
+                // 5b. Persistent HTTP 101 binding mismatch -> exhausts budget with code 43 and
+                // reports mismatch_field=epoch.
+                cluster.set_dp_behavior(DataPlaneBehavior::MismatchEpoch101);
+                cluster.reset_counts();
+                err = ptr::null_mut();
+                assert!(line_sender_from_conf(utf8_raw(short_conf.as_bytes()), &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_managed_handshake_refused as u32,
+                    "msg: {msg}"
+                );
+                assert!(msg.contains("status=101"), "missing status=101: {msg}");
+                assert!(
+                    msg.contains("retriable=true"),
+                    "missing retriable=true: {msg}"
+                );
+                assert!(
+                    msg.contains("error_code=binding_mismatch"),
+                    "missing error_code=binding_mismatch: {msg}"
+                );
+                assert!(
+                    msg.contains("mismatch_field=epoch"),
+                    "missing mismatch_field=epoch: {msg}"
+                );
+
+                // 6. Non-retriable HTTP 302 redirect -> fails fast with code 43, retriable=false.
+                cluster.set_dp_behavior(DataPlaneBehavior::Reject {
+                    status: 302,
+                    reason: "Found".to_string(),
+                    error_code_raw: Some(b"redirect_blocked".to_vec()),
+                });
+                cluster.reset_counts();
+                err = ptr::null_mut();
+                assert!(line_sender_from_conf(utf8_raw(conf.as_bytes()), &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_managed_handshake_refused as u32,
+                    "msg: {msg}"
+                );
+                assert!(msg.contains("status=302"), "missing status=302: {msg}");
+                assert!(
+                    msg.contains("retriable=false"),
+                    "missing retriable=false: {msg}"
+                );
+                assert!(
+                    msg.contains("error_code=redirect_blocked"),
+                    "missing error_code=redirect_blocked: {msg}"
+                );
+                assert_eq!(cluster.dp_dials(), 1, "3xx redirect must not retry");
+
+                // 6b. Wire oversized qwp_origin (> 2,048 B) fails closed before any QuestDB dial.
+                cluster.set_dp_behavior(DataPlaneBehavior::Accept);
+                cluster.set_coord_default(CoordReply::OversizedBinding);
+                cluster.reset_counts();
+                err = ptr::null_mut();
+                assert!(line_sender_from_conf(utf8_raw(conf.as_bytes()), &mut err).is_null());
+                let (code, msg) = take_err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_protocol_error as u32,
+                    "msg: {msg}"
+                );
+                assert_eq!(
+                    cluster.dp_dials(),
+                    0,
+                    "oversized wire binding must open 0 data-plane sockets"
+                );
+
+                // 6c. Pre-dial ManagedHandshakeRefused (no HTTP status) is unreachable over the
+                // wire via line_sender_from_conf (decode_primary_projection caps canonical JSON at
+                // 4,096 B and MAX_RESPONSE_HEADER_BYTES is compile-time 32,768), so directly pin
+                // the ErrorCode::ManagedHandshakeRefused -> 43 FFI enum bridge.
+                let pre_dial_err =
+                    Box::into_raw(Box::new(line_sender_error::from_error(Error::new(
+                        ErrorCode::ManagedHandshakeRefused,
+                        "Managed QWP handshake refused before dial",
+                    ))));
+                assert!(!questdb_error_is_raft_history_fork(pre_dial_err));
+                let (code, msg) = take_err_code_and_msg(pre_dial_err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_managed_handshake_refused as u32
+                );
+                assert!(!msg.is_empty());
+
+                // 7. Valid managed 101 via line_sender_opts_from_conf + line_sender_opts_token +
+                // line_sender_build: connects cleanly, keeps token off coordinator :9093, and
+                // rejects LocalDurable waits with InvalidApiCall.
+                cluster.set_coord_default(CoordReply::Active);
+                cluster.set_dp_behavior(DataPlaneBehavior::Accept);
+                cluster.reset_counts();
+                err = ptr::null_mut();
+                let opts = line_sender_opts_from_conf(utf8_raw(conf.as_bytes()), &mut err);
+                assert!(!opts.is_null());
+                assert!(err.is_null());
+                assert!(line_sender_opts_token(
+                    opts,
+                    utf8_raw(b"MANAGED_WRITE_BEARER_TOKEN"),
+                    &mut err,
+                ));
+                assert!(err.is_null());
+                let sender = line_sender_build(opts, &mut err);
+                line_sender_opts_free(opts);
+                assert!(!sender.is_null(), "managed line_sender_build must succeed");
+                assert!(err.is_null());
+                assert!(!cluster.coord_saw_forbidden_header());
+                assert!(!cluster.dp_saw_forbidden_header());
+                assert_eq!(
+                    cluster.last_dp_auth().as_deref(),
+                    Some("Bearer MANAGED_WRITE_BEARER_TOKEN")
+                );
+
+                // LocalDurable wait is rejected in discovery mode with InvalidApiCall.
+                assert!(!line_sender_qwpws_wait(
+                    sender,
+                    qwpws_ack_level_local_durable,
+                    1_000,
+                    &mut err,
+                ));
+                assert_eq!(
+                    take_err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+                line_sender_close(sender);
+            }
+        }
+
+        #[test]
+        fn tls_verify_enforces_feature_gate_and_discovery_policy() {
+            unsafe {
+                let disc_conf = utf8_raw(b"wss::discovery=coord1.internal:9093;");
+                let mut err = ptr::null_mut();
+                let opts = line_sender_opts_from_conf(disc_conf, &mut err);
+                assert!(!opts.is_null());
+                assert!(err.is_null());
+
+                assert!(!line_sender_opts_tls_verify(opts, false, &mut err));
+                let (code, _) = take_err_code_and_msg(err);
+                #[cfg(feature = "insecure-skip-verify")]
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                #[cfg(not(feature = "insecure-skip-verify"))]
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                err = ptr::null_mut();
+                assert!(line_sender_opts_tls_verify(opts, true, &mut err));
+                assert!(err.is_null());
+
+                line_sender_opts_free(opts);
+            }
+        }
+
+        #[test]
+        fn request_timeout_widened_to_ws_and_wss_and_rejects_zero_or_tcp() {
+            unsafe {
+                for conf in [
+                    b"ws::addr=localhost:9000;" as &[u8],
+                    b"wss::addr=localhost:9000;",
+                    b"wss::discovery=coord1.internal:9093;",
+                ] {
+                    let mut err = ptr::null_mut();
+                    let opts = line_sender_opts_from_conf(utf8_raw(conf), &mut err);
+                    assert!(!opts.is_null());
+                    assert!(err.is_null());
+
+                    assert!(line_sender_opts_request_timeout(opts, 45_000, &mut err));
+                    assert!(err.is_null());
+
+                    assert!(!line_sender_opts_request_timeout(opts, 0, &mut err));
+                    assert_eq!(
+                        take_err_code_and_msg(err).0,
+                        line_sender_error_code::line_sender_error_config_error as u32
+                    );
+
+                    line_sender_opts_free(opts);
+                }
+
+                // TCP still rejects request_timeout with ConfigError
+                let mut err = ptr::null_mut();
+                let tcp_opts =
+                    line_sender_opts_from_conf(utf8_raw(b"tcp::addr=localhost:9009;"), &mut err);
+                assert!(!tcp_opts.is_null());
+                assert!(err.is_null());
+                assert!(!line_sender_opts_request_timeout(tcp_opts, 5_000, &mut err));
+                assert_eq!(
+                    take_err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                line_sender_opts_free(tcp_opts);
+            }
+        }
+
+        #[test]
+        fn discovery_from_env_smoke_connects_and_enforces_guards() {
+            const CHILD_MODE_ENV: &str = "QUESTDB_TEST_DISCOVERY_FROM_ENV_CHILD_MODE";
+            const TEST_NAME: &str = "tests::discovery_ffi_guards::discovery_from_env_smoke_connects_and_enforces_guards";
+
+            if let Ok(mode) = std::env::var(CHILD_MODE_ENV) {
+                unsafe {
+                    match mode.as_str() {
+                        "opts_from_env" => {
+                            let mut err = ptr::null_mut();
+                            let opts = line_sender_opts_from_env(&mut err);
+                            if !err.is_null() {
+                                let (code, msg) = take_err_code_and_msg(err);
+                                panic!("line_sender_opts_from_env failed (code={code}): {msg}");
+                            }
+                            assert!(!opts.is_null(), "line_sender_opts_from_env returned NULL");
+                            let sender = line_sender_build(opts, &mut err);
+                            line_sender_opts_free(opts);
+                            if !err.is_null() {
+                                let (code, msg) = take_err_code_and_msg(err);
+                                panic!(
+                                    "line_sender_build(opts_from_env) failed (code={code}): {msg}"
+                                );
+                            }
+                            assert!(
+                                !sender.is_null(),
+                                "line_sender_build(opts_from_env) returned NULL"
+                            );
+                            line_sender_close(sender);
+                        }
+                        "sender_from_env" => {
+                            let mut err = ptr::null_mut();
+                            let sender = line_sender_from_env(&mut err);
+                            if !err.is_null() {
+                                let (code, msg) = take_err_code_and_msg(err);
+                                panic!("line_sender_from_env failed (code={code}): {msg}");
+                            }
+                            assert!(!sender.is_null(), "line_sender_from_env returned NULL");
+                            line_sender_close(sender);
+                        }
+                        "invalid_conf" => {
+                            let mut err = ptr::null_mut();
+                            assert!(line_sender_from_env(&mut err).is_null());
+                            let (code, msg) = take_err_code_and_msg(err);
+                            assert_eq!(
+                                code,
+                                line_sender_error_code::line_sender_error_config_error as u32
+                            );
+                            assert!(!msg.contains("ENV_SECRET_999"), "leaked secret: {msg}");
+                        }
+                        other => panic!("unexpected child mode: {other}"),
+                    }
+                }
+                return;
+            }
+
+            use super::managed_failover_test_support::{
+                CoordReply, DataPlaneBehavior, MockManagedCluster,
+            };
+
+            let run_child = |mode: &str, conf: &str| {
+                // Do not mutate process-global environment while other tests run.
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST_NAME, "--test-threads=1"])
+                    .env(CHILD_MODE_ENV, mode)
+                    .env("QDB_CLIENT_CONF", conf)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    output.status.success(),
+                    "child mode `{mode}` failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                    output.status
+                );
+                assert!(
+                    stdout.contains("1 passed"),
+                    "child mode `{mode}` did not run test:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                );
+            };
+
+            let cluster = MockManagedCluster::start();
+            cluster.set_coord_default(CoordReply::Active);
+            cluster.set_dp_behavior(DataPlaneBehavior::Accept);
+
+            let conf = format!(
+                "wss::discovery=localhost:{};tls_roots={};token=ENV_DISC_TOK_77;connect_timeout=5000;",
+                cluster.coord_port(),
+                cluster.ca_path().display()
+            );
+
+            // 1. line_sender_opts_from_env + line_sender_build activates managed discovery
+            // write mode and keeps the bearer token off the coordinator.
+            cluster.reset_counts();
+            run_child("opts_from_env", &conf);
+            assert!(cluster.dp_dials() >= 1);
+            assert!(!cluster.coord_saw_forbidden_header());
+            assert!(!cluster.dp_saw_forbidden_header());
+            assert_eq!(
+                cluster.last_dp_auth().as_deref(),
+                Some("Bearer ENV_DISC_TOK_77")
+            );
+
+            // 2. line_sender_from_env directly connects in discovery write mode.
+            cluster.reset_counts();
+            run_child("sender_from_env", &conf);
+            assert!(cluster.dp_dials() >= 1);
+            assert!(!cluster.coord_saw_forbidden_header());
+            assert!(!cluster.dp_saw_forbidden_header());
+            assert_eq!(
+                cluster.last_dp_auth().as_deref(),
+                Some("Bearer ENV_DISC_TOK_77")
+            );
+
+            // 3. Invalid discovery config in QDB_CLIENT_CONF fails with ConfigError and zero
+            // secret echo.
+            run_child(
+                "invalid_conf",
+                "ws::discovery=127.0.0.1:1;token=ENV_SECRET_999;",
+            );
+        }
+    }
+
+    pub(crate) mod managed_failover_test_support {
+        use super::{compute_accept, parse_header, read_request_until_blank};
+        use rustls_pki_types::pem::PemObject;
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+        use std::collections::VecDeque;
+        use std::io::{Read, Write};
+        use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+        use std::time::Duration;
+
+        const AUTH_ID: &str = "11111111-1111-4111-8111-111111111111";
+        const DB_ID: &str = "22222222-2222-4222-8222-222222222222";
+        const NODE_ID: &str = "33333333-3333-4333-8333-333333333333";
+        const STORAGE_NS: &str =
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        const INTENT_DIGEST: &str =
+            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+        pub(crate) struct AcceptCounterProbe {
+            addr: SocketAddr,
+            stop: Arc<AtomicBool>,
+            accepted: Arc<AtomicUsize>,
+            handle: Option<thread::JoinHandle<()>>,
+        }
+
+        impl AcceptCounterProbe {
+            pub(crate) fn bind() -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+                let addr = listener.local_addr().expect("probe addr");
+                let stop = Arc::new(AtomicBool::new(false));
+                let accepted = Arc::new(AtomicUsize::new(0));
+                let stop_t = Arc::clone(&stop);
+                let accepted_t = Arc::clone(&accepted);
+                let handle = thread::spawn(move || {
+                    while let Ok((stream, _)) = listener.accept() {
+                        if stop_t.load(Ordering::Acquire) {
+                            break;
+                        }
+                        accepted_t.fetch_add(1, Ordering::AcqRel);
+                        drop(stream);
+                    }
+                });
+                Self {
+                    addr,
+                    stop,
+                    accepted,
+                    handle: Some(handle),
+                }
+            }
+
+            pub(crate) fn port(&self) -> u16 {
+                self.addr.port()
+            }
+
+            pub(crate) fn accepted(&self) -> usize {
+                self.accepted.load(Ordering::Acquire)
+            }
+        }
+
+        impl Drop for AcceptCounterProbe {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        pub(crate) enum CoordReply {
+            Active,
+            NoActive,
+            BindingRefused,
+            OversizedBinding,
+        }
+
+        #[derive(Clone, Debug)]
+        pub(crate) enum DataPlaneBehavior {
+            Accept,
+            Reject {
+                status: u16,
+                reason: String,
+                error_code_raw: Option<Vec<u8>>,
+            },
+            MismatchEpoch101,
+        }
+
+        struct ClusterState {
+            generation: u64,
+            dp_port: u16,
+            next_index: u64,
+            coord_default: CoordReply,
+            coord_script: VecDeque<CoordReply>,
+            dp_behavior: DataPlaneBehavior,
+            dp_script: VecDeque<DataPlaneBehavior>,
+            last_dp_auth: Option<String>,
+        }
+
+        pub(crate) struct MockManagedCluster {
+            coord_addr: SocketAddr,
+            coord_v6_addr: Option<SocketAddr>,
+            dp_addr: SocketAddr,
+            ca_path: PathBuf,
+            stop: Arc<AtomicBool>,
+            state: Arc<Mutex<ClusterState>>,
+            coord_lookups: Arc<AtomicUsize>,
+            dp_dials: Arc<AtomicUsize>,
+            coord_forbidden: Arc<AtomicBool>,
+            dp_forbidden: Arc<AtomicBool>,
+            coord_handle: Option<thread::JoinHandle<()>>,
+            coord_v6_handle: Option<thread::JoinHandle<()>>,
+            dp_handle: Option<thread::JoinHandle<()>>,
+        }
+
+        pub(crate) fn bind_dual_loopback() -> (TcpListener, Option<TcpListener>) {
+            for _ in 0..32 {
+                let v4 = TcpListener::bind("127.0.0.1:0").expect("bind coord v4");
+                let port = v4.local_addr().expect("coord v4 addr").port();
+                match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+                    Ok(v6) => return (v4, Some(v6)),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return (v4, None),
+                }
+            }
+            (
+                TcpListener::bind("127.0.0.1:0").expect("bind coord v4 fallback"),
+                None,
+            )
+        }
+
+        pub(crate) fn graceful_close_tls(conn: &mut rustls::ServerConnection, tcp: &mut TcpStream) {
+            conn.send_close_notify();
+            while conn.wants_write() {
+                if conn.write_tls(tcp).is_err() {
+                    break;
+                }
+            }
+            let _ = tcp.flush();
+            let _ = tcp.shutdown(std::net::Shutdown::Write);
+            let deadline = std::time::Instant::now() + Duration::from_millis(200);
+            let mut drain = [0u8; 256];
+            while let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) {
+                if rem.is_zero() {
+                    break;
+                }
+                let _ = tcp.set_read_timeout(Some(rem));
+                match tcp.read(&mut drain) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+
+        impl MockManagedCluster {
+            pub(crate) fn start() -> Self {
+                let mut cert_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+                cert_dir.pop();
+                cert_dir.push("tls_certs");
+                let cert_bytes =
+                    std::fs::read(cert_dir.join("server.crt")).expect("read server.crt");
+                let key_bytes =
+                    std::fs::read(cert_dir.join("server.key")).expect("read server.key");
+                let ca_path = cert_dir.join("server_rootCA.pem");
+
+                let certs: Vec<CertificateDer<'static>> =
+                    CertificateDer::pem_slice_iter(&cert_bytes)
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .expect("parse server.crt");
+                let key = PrivateKeyDer::from_pem_slice(&key_bytes).expect("parse server.key");
+                let tls_cfg = Arc::new(
+                    rustls::ServerConfig::builder_with_provider(Arc::new(
+                        rustls::crypto::aws_lc_rs::default_provider(),
+                    ))
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .expect("TLS 1.3")
+                    .with_no_client_auth()
+                    .with_single_cert(certs, key)
+                    .expect("server cert/key"),
+                );
+
+                // Bind both 127.0.0.1 and [::1] on the same coordinator port so dual-stack
+                // `localhost` resolution connects immediately on Windows and POSIX.
+                let (coord_listener, coord_v6_listener) = bind_dual_loopback();
+                let coord_addr = coord_listener.local_addr().expect("coord addr");
+                let coord_v6_addr = coord_v6_listener.as_ref().and_then(|l| l.local_addr().ok());
+                let dp_listener = TcpListener::bind("127.0.0.1:0").expect("bind dp");
+                let dp_addr = dp_listener.local_addr().expect("dp addr");
+
+                let stop = Arc::new(AtomicBool::new(false));
+                let state = Arc::new(Mutex::new(ClusterState {
+                    generation: 0,
+                    dp_port: dp_addr.port(),
+                    next_index: 1,
+                    coord_default: CoordReply::Active,
+                    coord_script: VecDeque::new(),
+                    dp_behavior: DataPlaneBehavior::Accept,
+                    dp_script: VecDeque::new(),
+                    last_dp_auth: None,
+                }));
+                let coord_lookups = Arc::new(AtomicUsize::new(0));
+                let dp_dials = Arc::new(AtomicUsize::new(0));
+                let coord_forbidden = Arc::new(AtomicBool::new(false));
+                let dp_forbidden = Arc::new(AtomicBool::new(false));
+
+                let spawn_coord_accept = |listener: TcpListener| {
+                    let stop = Arc::clone(&stop);
+                    let tls_cfg = Arc::clone(&tls_cfg);
+                    let state = Arc::clone(&state);
+                    let lookups = Arc::clone(&coord_lookups);
+                    let forbidden = Arc::clone(&coord_forbidden);
+                    thread::spawn(move || {
+                        let mut workers = Vec::new();
+                        while let Ok((tcp, _)) = listener.accept() {
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let conn_gen =
+                                state.lock().unwrap_or_else(|e| e.into_inner()).generation;
+                            let stop_w = Arc::clone(&stop);
+                            let tls_cfg_w = Arc::clone(&tls_cfg);
+                            let state_w = Arc::clone(&state);
+                            let lookups_w = Arc::clone(&lookups);
+                            let forbidden_w = Arc::clone(&forbidden);
+                            workers.push(thread::spawn(move || {
+                                handle_coord_conn(
+                                    tcp,
+                                    tls_cfg_w,
+                                    stop_w,
+                                    state_w,
+                                    lookups_w,
+                                    forbidden_w,
+                                    conn_gen,
+                                );
+                            }));
+                        }
+                        for w in workers {
+                            let _ = w.join();
+                        }
+                    })
+                };
+                let coord_handle = spawn_coord_accept(coord_listener);
+                let coord_v6_handle = coord_v6_listener.map(spawn_coord_accept);
+
+                let dp_handle = {
+                    let stop = Arc::clone(&stop);
+                    let tls_cfg = Arc::clone(&tls_cfg);
+                    let state = Arc::clone(&state);
+                    let dials = Arc::clone(&dp_dials);
+                    let forbidden = Arc::clone(&dp_forbidden);
+                    thread::spawn(move || {
+                        let mut workers = Vec::new();
+                        while let Ok((tcp, _)) = dp_listener.accept() {
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let conn_gen = {
+                                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                dials.fetch_add(1, Ordering::AcqRel);
+                                st.generation
+                            };
+                            let stop_w = Arc::clone(&stop);
+                            let tls_cfg_w = Arc::clone(&tls_cfg);
+                            let state_w = Arc::clone(&state);
+                            let forbidden_w = Arc::clone(&forbidden);
+                            workers.push(thread::spawn(move || {
+                                handle_dp_conn(
+                                    tcp,
+                                    tls_cfg_w,
+                                    stop_w,
+                                    state_w,
+                                    forbidden_w,
+                                    conn_gen,
+                                );
+                            }));
+                        }
+                        for w in workers {
+                            let _ = w.join();
+                        }
+                    })
+                };
+
+                Self {
+                    coord_addr,
+                    coord_v6_addr,
+                    dp_addr,
+                    ca_path,
+                    stop,
+                    state,
+                    coord_lookups,
+                    dp_dials,
+                    coord_forbidden,
+                    dp_forbidden,
+                    coord_handle: Some(coord_handle),
+                    coord_v6_handle,
+                    dp_handle: Some(dp_handle),
+                }
+            }
+
+            pub(crate) fn coord_port(&self) -> u16 {
+                self.coord_addr.port()
+            }
+
+            pub(crate) fn ca_path(&self) -> &PathBuf {
+                &self.ca_path
+            }
+
+            pub(crate) fn set_coord_default(&self, reply: CoordReply) {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.coord_default = reply;
+            }
+
+            pub(crate) fn set_coord_script(&self, replies: impl IntoIterator<Item = CoordReply>) {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.coord_script = replies.into_iter().collect();
+            }
+
+            pub(crate) fn set_dp_behavior(&self, behavior: DataPlaneBehavior) {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.dp_behavior = behavior;
+            }
+
+            pub(crate) fn set_dp_script(
+                &self,
+                behaviors: impl IntoIterator<Item = DataPlaneBehavior>,
+            ) {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.dp_script = behaviors.into_iter().collect();
+            }
+
+            pub(crate) fn reset_counts(&self) {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.generation = st.generation.wrapping_add(1);
+                self.coord_lookups.store(0, Ordering::Release);
+                self.dp_dials.store(0, Ordering::Release);
+                self.coord_forbidden.store(false, Ordering::Release);
+                self.dp_forbidden.store(false, Ordering::Release);
+                st.last_dp_auth = None;
+                st.coord_script.clear();
+                st.dp_script.clear();
+            }
+
+            pub(crate) fn coord_lookups(&self) -> usize {
+                self.coord_lookups.load(Ordering::Acquire)
+            }
+
+            pub(crate) fn dp_dials(&self) -> usize {
+                self.dp_dials.load(Ordering::Acquire)
+            }
+
+            pub(crate) fn coord_saw_forbidden_header(&self) -> bool {
+                self.coord_forbidden.load(Ordering::Acquire)
+            }
+
+            pub(crate) fn dp_saw_forbidden_header(&self) -> bool {
+                self.dp_forbidden.load(Ordering::Acquire)
+            }
+
+            pub(crate) fn last_dp_auth(&self) -> Option<String> {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .last_dp_auth
+                    .clone()
+            }
+        }
+
+        impl Drop for MockManagedCluster {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                let _ = TcpStream::connect_timeout(&self.coord_addr, Duration::from_millis(200));
+                if let Some(v6_addr) = self.coord_v6_addr {
+                    let _ = TcpStream::connect_timeout(&v6_addr, Duration::from_millis(200));
+                }
+                let _ = TcpStream::connect_timeout(&self.dp_addr, Duration::from_millis(200));
+                if let Some(h) = self.coord_handle.take() {
+                    let _ = h.join();
+                }
+                if let Some(h) = self.coord_v6_handle.take() {
+                    let _ = h.join();
+                }
+                if let Some(h) = self.dp_handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        fn binding_json(dp_port: u16, epoch: u64, extra_path: &str) -> String {
+            format!(
+                r#"{{"active_intent":{{"intent_digest":"{INTENT_DIGEST}","operation_id":"op-1"}},"database_id":"{DB_ID}","endpoint_revision":"1","epoch":"{epoch}","grant":{{"operation_id":"op-1","order":"1","owner":{{"generation":"1","node_id":"{NODE_ID}"}}}},"qwp_origin":"wss://127.0.0.1:{dp_port}/{extra_path}","scope":{{"authority_id":"{AUTH_ID}","cluster":"prod","storage_namespace":"{STORAGE_NS}"}},"tls_identity":"localhost"}}"#
+            )
+        }
+
+        fn projection_json(dp_port: u16, reply: &CoordReply) -> (Option<&'static str>, String) {
+            match reply {
+                CoordReply::Active => {
+                    let binding = binding_json(dp_port, 1, "");
+                    (
+                        Some(DB_ID),
+                        format!(
+                            r#"{{"primary":{{"binding":{binding},"outcome":"active"}},"servers":[{{"endpoint_revision":"1","generation":"1","node_id":"{NODE_ID}","qwp_origin":"wss://127.0.0.1:{dp_port}/","read_ready":true,"role":"primary","tls_identity":"localhost","zone":null}}]}}"#
+                        ),
+                    )
+                }
+                CoordReply::OversizedBinding => {
+                    let huge = "a".repeat(4_200);
+                    let binding = binding_json(dp_port, 1, &huge);
+                    (
+                        Some(DB_ID),
+                        format!(
+                            r#"{{"primary":{{"binding":{binding},"outcome":"active"}},"servers":[{{"endpoint_revision":"1","generation":"1","node_id":"{NODE_ID}","qwp_origin":"wss://127.0.0.1:{dp_port}/{huge}","read_ready":true,"role":"primary","tls_identity":"localhost","zone":null}}]}}"#
+                        ),
+                    )
+                }
+                CoordReply::NoActive => (
+                    Some(DB_ID),
+                    r#"{"primary":{"outcome":"no_active","reason":"boot_pending"},"servers":[]}"#
+                        .to_string(),
+                ),
+                CoordReply::BindingRefused => (
+                    Some(DB_ID),
+                    r#"{"primary":{"outcome":"binding_refused","reason":"catchup_refused"},"servers":[]}"#
+                        .to_string(),
+                ),
+            }
+        }
+
+        fn cursor_json(db_id: Option<&str>, index: u64) -> String {
+            let db = match db_id {
+                Some(id) => format!(r#""{id}""#),
+                None => "null".to_string(),
+            };
+            format!(
+                r#"{{"authority_id":"{AUTH_ID}","database_id":{db},"index":"{index}","leader_id":"1","term":"1"}}"#
+            )
+        }
+
+        fn extract_json_str(payload: &str, key: &str) -> Option<String> {
+            let needle = format!(r#""{key}":"#);
+            let start = payload.find(&needle)? + needle.len();
+            let rest = payload[start..].trim_start();
+            let rest = rest.strip_prefix('"')?;
+            let end = rest.find('"')?;
+            Some(rest[..end].to_string())
+        }
+
+        fn encode_server_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(payload.len() + 10);
+            out.push(0x80 | (opcode & 0x0F));
+            let len = payload.len();
+            if len < 126 {
+                out.push(len as u8);
+            } else if len <= u16::MAX as usize {
+                out.push(126);
+                out.extend_from_slice(&(len as u16).to_be_bytes());
+            } else {
+                out.push(127);
+                out.extend_from_slice(&(len as u64).to_be_bytes());
+            }
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn read_exact_until_stop<R: Read>(
+            r: &mut R,
+            mut dst: &mut [u8],
+            stop: &AtomicBool,
+        ) -> std::io::Result<()> {
+            while !dst.is_empty() {
+                match r.read(dst) {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "eof mid-frame",
+                        ));
+                    }
+                    Ok(n) => dst = &mut dst[n..],
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        if stop.load(Ordering::Acquire) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "stopped",
+                            ));
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+
+        fn read_client_ws_frame<R: Read>(
+            r: &mut R,
+            stop: &AtomicBool,
+        ) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+            let mut hdr = [0u8; 2];
+            loop {
+                match r.read(&mut hdr[..1]) {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "eof",
+                        ));
+                    }
+                    Ok(_) => break,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            read_exact_until_stop(r, &mut hdr[1..], stop)?;
+            let opcode = hdr[0] & 0x0F;
+            let masked = (hdr[1] & 0x80) != 0;
+            let mut len = (hdr[1] & 0x7F) as u64;
+            if len == 126 {
+                let mut ext = [0u8; 2];
+                read_exact_until_stop(r, &mut ext, stop)?;
+                len = u16::from_be_bytes(ext) as u64;
+            } else if len == 127 {
+                let mut ext = [0u8; 8];
+                read_exact_until_stop(r, &mut ext, stop)?;
+                len = u64::from_be_bytes(ext);
+            }
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                read_exact_until_stop(r, &mut m, stop)?;
+                Some(m)
+            } else {
+                None
+            };
+            let mut buf = vec![0u8; len as usize];
+            if !buf.is_empty() {
+                read_exact_until_stop(r, &mut buf, stop)?;
+            }
+            if let Some(m) = mask {
+                for (i, b) in buf.iter_mut().enumerate() {
+                    *b ^= m[i & 3];
+                }
+            }
+            Ok(Some((opcode, buf)))
+        }
+
+        fn base64url_encode_unpadded(input: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+            let mut i = 0;
+            while i + 3 <= input.len() {
+                let n = ((input[i] as u32) << 16)
+                    | ((input[i + 1] as u32) << 8)
+                    | (input[i + 2] as u32);
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                out.push(TABLE[((n >> 6) & 63) as usize] as char);
+                out.push(TABLE[(n & 63) as usize] as char);
+                i += 3;
+            }
+            let rem = input.len() - i;
+            if rem == 1 {
+                let n = (input[i] as u32) << 16;
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            } else if rem == 2 {
+                let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            }
+            out
+        }
+
+        fn handle_coord_conn(
+            mut tcp: TcpStream,
+            tls_cfg: Arc<rustls::ServerConfig>,
+            stop: Arc<AtomicBool>,
+            state: Arc<Mutex<ClusterState>>,
+            lookups: Arc<AtomicUsize>,
+            forbidden: Arc<AtomicBool>,
+            conn_gen: u64,
+        ) {
+            let _ = tcp.set_nodelay(true);
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+            let Ok(mut conn) = rustls::ServerConnection::new(tls_cfg) else {
+                return;
+            };
+            while conn.is_handshaking() {
+                if conn.complete_io(&mut tcp).is_err() {
+                    return;
+                }
+            }
+            let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+            let Ok(req_bytes) = read_request_until_blank(&mut tls) else {
+                return;
+            };
+            let req = String::from_utf8_lossy(&req_bytes);
+            let mut saw_forbidden = false;
+            for line in req.lines().skip(1) {
+                if let Some((name, _)) = line.split_once(':') {
+                    let lower = name.trim().to_ascii_lowercase();
+                    if lower == "authorization" || lower.starts_with("x-qwp-") {
+                        saw_forbidden = true;
+                    }
+                }
+            }
+            {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.generation != conn_gen {
+                    return;
+                }
+                if saw_forbidden {
+                    forbidden.store(true, Ordering::Release);
+                }
+            }
+            let Some(ws_key) = parse_header(&req, "Sec-WebSocket-Key") else {
+                return;
+            };
+            let accept = compute_accept(&ws_key);
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\
+                 X-QuestDB-Authority: {AUTH_ID}\r\n\
+                 \r\n"
+            );
+            if tls.write_all(response.as_bytes()).is_err() || tls.flush().is_err() {
+                return;
+            }
+            while conn.wants_write() {
+                if conn.write_tls(&mut tcp).is_err() {
+                    return;
+                }
+            }
+            let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
+            while !stop.load(Ordering::Acquire) {
+                let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+                match read_client_ws_frame(&mut tls, &stop) {
+                    Ok(Some((0x01, payload))) => {
+                        let text = String::from_utf8_lossy(&payload);
+                        let req_id =
+                            extract_json_str(&text, "request_id").unwrap_or_else(|| "1".into());
+                        let is_watch = text.contains("\"resume_after\":");
+                        if !is_watch {
+                            let Some((dp_port, index, reply)) = ({
+                                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                if st.generation != conn_gen {
+                                    None
+                                } else {
+                                    lookups.fetch_add(1, Ordering::AcqRel);
+                                    let r = st
+                                        .coord_script
+                                        .pop_front()
+                                        .unwrap_or_else(|| st.coord_default.clone());
+                                    let idx = st.next_index;
+                                    st.next_index = st.next_index.saturating_add(1);
+                                    Some((st.dp_port, idx, r))
+                                }
+                            }) else {
+                                break;
+                            };
+                            let (db_id, proj) = projection_json(dp_port, &reply);
+                            let cur = cursor_json(db_id, index);
+                            let body = format!(
+                                r#"{{"cursor":{cur},"format":"mc/1","outcome":"ok","projection":{proj},"reason":"none","request_id":"{req_id}"}}"#
+                            );
+                            let frame = encode_server_ws_frame(0x01, body.as_bytes());
+                            let _ = tls.write_all(&frame);
+                            let _ = tls.flush();
+                            graceful_close_tls(&mut conn, &mut tcp);
+                            break;
+                        } else {
+                            let Some((dp_port, index, reply)) = ({
+                                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                if st.generation != conn_gen {
+                                    None
+                                } else {
+                                    let idx = st.next_index;
+                                    st.next_index = st.next_index.saturating_add(1);
+                                    Some((st.dp_port, idx, st.coord_default.clone()))
+                                }
+                            }) else {
+                                break;
+                            };
+                            let (db_id, proj) = projection_json(dp_port, &reply);
+                            let cur = cursor_json(db_id, index);
+                            let body = format!(
+                                r#"{{"cursor":{cur},"format":"mc/1","kind":"snapshot","projection":{proj},"request_id":"{req_id}"}}"#
+                            );
+                            let frame = encode_server_ws_frame(0x01, body.as_bytes());
+                            if tls.write_all(&frame).is_err() || tls.flush().is_err() {
+                                break;
+                            }
+                            while conn.wants_write() {
+                                if conn.write_tls(&mut tcp).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some((0x09, payload))) => {
+                        let pong = encode_server_ws_frame(0x0A, &payload);
+                        let _ = tls.write_all(&pong);
+                        let _ = tls.flush();
+                    }
+                    Ok(Some((0x08, _))) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+
+        fn handle_dp_conn(
+            mut tcp: TcpStream,
+            tls_cfg: Arc<rustls::ServerConfig>,
+            stop: Arc<AtomicBool>,
+            state: Arc<Mutex<ClusterState>>,
+            forbidden: Arc<AtomicBool>,
+            conn_gen: u64,
+        ) {
+            let _ = tcp.set_nodelay(true);
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+            let Ok(mut conn) = rustls::ServerConnection::new(tls_cfg) else {
+                return;
+            };
+            while conn.is_handshaking() {
+                if conn.complete_io(&mut tcp).is_err() {
+                    return;
+                }
+            }
+            let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+            let Ok(req_bytes) = read_request_until_blank(&mut tls) else {
+                return;
+            };
+            let req = String::from_utf8_lossy(&req_bytes);
+            let mut saw_forbidden = false;
+            for line in req.lines().skip(1) {
+                if let Some((name, _)) = line.split_once(':') {
+                    let lower = name.trim().to_ascii_lowercase();
+                    if lower == "x-questdb-identity" || lower == "x-questdb-authority" {
+                        saw_forbidden = true;
+                    }
+                }
+            }
+            let auth = parse_header(&req, "Authorization");
+            let Some((dp_port, behavior)) = ({
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.generation != conn_gen {
+                    None
+                } else {
+                    if saw_forbidden {
+                        forbidden.store(true, Ordering::Release);
+                    }
+                    st.last_dp_auth = auth;
+                    let beh = st
+                        .dp_script
+                        .pop_front()
+                        .unwrap_or_else(|| st.dp_behavior.clone());
+                    Some((st.dp_port, beh))
+                }
+            }) else {
+                return;
+            };
+            let Some(ws_key) = parse_header(&req, "Sec-WebSocket-Key") else {
+                return;
+            };
+            let accept = compute_accept(&ws_key);
+            match behavior {
+                DataPlaneBehavior::Reject {
+                    status,
+                    reason,
+                    error_code_raw,
+                } => {
+                    let mut resp = format!("HTTP/1.1 {status} {reason}\r\n").into_bytes();
+                    if let Some(ec) = error_code_raw {
+                        resp.extend_from_slice(b"X-QuestDB-Error-Code: ");
+                        resp.extend_from_slice(&ec);
+                        resp.extend_from_slice(b"\r\n");
+                    }
+                    resp.extend_from_slice(b"Content-Length: 0\r\n\r\n");
+                    let _ = tls.write_all(&resp);
+                    let _ = tls.flush();
+                    graceful_close_tls(&mut conn, &mut tcp);
+                }
+                DataPlaneBehavior::MismatchEpoch101 => {
+                    let mutated_json = binding_json(dp_port, 2, "");
+                    let mutated_b64 = base64url_encode_unpadded(mutated_json.as_bytes());
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\n\
+                         Upgrade: websocket\r\n\
+                         Connection: Upgrade\r\n\
+                         Sec-WebSocket-Accept: {accept}\r\n\
+                         X-QWP-Managed-Format: mc/1\r\n\
+                         X-QWP-Durable-Ack: enabled\r\n\
+                         X-QWP-Managed-Binding: {mutated_b64}\r\n\
+                         \r\n"
+                    );
+                    let _ = tls.write_all(resp.as_bytes());
+                    let _ = tls.flush();
+                    graceful_close_tls(&mut conn, &mut tcp);
+                }
+                DataPlaneBehavior::Accept => {
+                    let Some(binding) = parse_header(&req, "X-QWP-Managed-Binding") else {
+                        return;
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\n\
+                         Upgrade: websocket\r\n\
+                         Connection: Upgrade\r\n\
+                         Sec-WebSocket-Accept: {accept}\r\n\
+                         X-QWP-Managed-Format: mc/1\r\n\
+                         X-QWP-Durable-Ack: enabled\r\n\
+                         X-QWP-Managed-Binding: {binding}\r\n\
+                         X-QWP-Version: 1\r\n\
+                         \r\n"
+                    );
+                    if tls.write_all(resp.as_bytes()).is_err() || tls.flush().is_err() {
+                        return;
+                    }
+                    let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
+                    while !stop.load(Ordering::Acquire) {
+                        let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+                        match read_client_ws_frame(&mut tls, &stop) {
+                            Ok(Some((0x09, payload))) => {
+                                let pong = encode_server_ws_frame(0x0A, &payload);
+                                let _ = tls.write_all(&pong);
+                                let _ = tls.flush();
+                            }
+                            Ok(Some((0x08, _))) => break,
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
             }
         }
     }

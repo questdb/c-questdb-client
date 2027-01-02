@@ -130,7 +130,8 @@ impl NoSigpipeTcp {
         &self.0
     }
 
-    #[cfg(feature = "_egress")]
+    #[cfg(any(feature = "_egress", feature = "_discovery"))]
+    #[allow(dead_code)]
     pub(crate) fn tcp_mut(&mut self) -> &mut TcpStream {
         &mut self.0
     }

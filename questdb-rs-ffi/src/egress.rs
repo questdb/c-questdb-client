@@ -35,7 +35,7 @@ use std::net::Ipv4Addr;
 use std::ptr;
 use std::slice;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use libc::{c_char, c_void, size_t};
 
@@ -123,7 +123,8 @@ fn wrap_pooled_reader(
     let stats = Arc::clone(reader.stats());
     Box::into_raw(Box::new(qwp_reader {
         reader_cell: UnsafeCell::new(reader),
-        cursor_active: AtomicBool::new(false),
+        cursor_state: AtomicU8::new(READER_IDLE),
+        watch_stop: questdb::ffi_support::ReaderWatchStop::noop(),
         stats,
         ownership: ReaderOwnership::Pooled {
             handle: pool,
@@ -134,9 +135,11 @@ fn wrap_pooled_reader(
 
 fn wrap_standalone_reader(reader: Reader) -> *mut qwp_reader {
     let stats = Arc::clone(reader.stats());
+    let watch_stop = questdb::ffi_support::standalone_reader_watch_stop(&reader);
     Box::into_raw(Box::new(qwp_reader {
         reader_cell: UnsafeCell::new(reader),
-        cursor_active: AtomicBool::new(false),
+        cursor_state: AtomicU8::new(READER_IDLE),
+        watch_stop,
         stats,
         ownership: ReaderOwnership::Standalone,
     }))
@@ -246,19 +249,18 @@ fn panic_guard<R>(f: impl FnOnce() -> R) -> R {
 /// boundary, or (b) this module's `validated_utf8`, which always
 /// re-validates. New egress entry points should reach for (b).
 mod utf8_in {
-    use super::{Error, ErrorCode, line_sender_utf8};
+    use super::{Error, line_sender_utf8};
 
     pub(super) fn validated_utf8(v: &line_sender_utf8) -> Result<&str, Error> {
-        v.validated_utf8().map_err(|e| {
-            Error::new(
-                ErrorCode::InvalidUtf8,
-                format!(
-                    "line_sender_utf8 payload is not valid UTF-8: {} (at byte {})",
-                    e,
-                    e.valid_up_to()
-                ),
-            )
-        })
+        v.validated_utf8()
+    }
+}
+
+struct ZeroizeReaderConfigOnDrop(ReaderConfig);
+
+impl Drop for ZeroizeReaderConfigOnDrop {
+    fn drop(&mut self) {
+        self.0.zeroize_secrets();
     }
 }
 
@@ -342,6 +344,10 @@ impl From<ColumnKind> for qwp_reader_column_kind {
 // Reader
 // ---------------------------------------------------------------------------
 
+const READER_IDLE: u8 = 0;
+const READER_CURSOR_ACTIVE: u8 = 1;
+const READER_LEAKED_CLOSED: u8 = 2;
+
 /// Opaque QWP egress reader.
 ///
 /// The `Reader` lives inside an `UnsafeCell` so that the lifetime-laundered
@@ -364,27 +370,34 @@ impl From<ColumnKind> for qwp_reader_column_kind {
 /// `Arc` is cloned once at handle construction; both the FFI and the
 /// inner `Reader` hold strong references to the same counters.
 ///
-/// `active` still tracks whether a `qwp_reader_query` or `qwp_reader_cursor`
-/// has taken a laundered `&mut Reader` out of the cell. While `active` is
-/// true, no new query/cursor may be created against this reader — the FFI
-/// rejects `_query_new` / `_execute` to prevent two laundered `&mut Reader`
-/// from existing simultaneously (which would be UB even with `UnsafeCell`,
-/// since the laundered borrows themselves still need to be unique
-/// w.r.t. each other).
+/// `cursor_state` tracks the reader's cursor/close lifecycle in a single
+/// `AtomicU8`:
+/// - `READER_IDLE` (0): no query/cursor is live; a new query/cursor or normal
+///   close may claim the reader.
+/// - `READER_CURSOR_ACTIVE` (1): a `qwp_reader_query` or `qwp_reader_cursor`
+///   holds a laundered `&mut Reader` out of `reader_cell`. While non-idle,
+///   `_prepare` / `_execute` reject new queries so two laundered `&mut Reader`
+///   borrows can never coexist.
+/// - `READER_LEAKED_CLOSED` (2): absorbing terminal state entered by
+///   `qwp_reader_close`. If entered from `READER_CURSOR_ACTIVE`, freeing the
+///   outstanding query/cursor leaves this state permanently latched so the
+///   leaked reader can neither accept new queries nor release its pool slot a
+///   second time.
 ///
-/// `AtomicBool` (rather than `Cell<bool>`) so that a reader migrated
-/// between threads — permitted by the C contract under the user's
-/// happens-before edge — sees a consistent view of the flag even on
-/// weakly-ordered targets. Access uses `Acquire`/`Release` so the flag's
-/// state pairs with the reader-mutating operation that flipped it.
+/// `AtomicU8` (rather than `Cell<u8>`) so that a reader migrated between
+/// threads — permitted by the C contract under the user's happens-before edge
+/// — sees a consistent view of the state even on weakly-ordered targets.
+/// Access uses `Acquire`/`Release` (and `AcqRel` on CAS) so transitions pair
+/// with the reader-mutating operations they guard.
 ///
-/// Field `.2` is a clone of the inner `Reader::stats()` `Arc`. Stat
-/// getters read from here and never touch `.0`, so a monitoring
-/// thread firing a stat getter while another thread is driving a
-/// cursor cannot disturb the cursor's laundered `&mut Reader`.
+/// `stats` is a clone of the inner `Reader::stats()` `Arc`. Stat getters read
+/// from here and never touch `reader_cell`, so a monitoring thread firing a
+/// stat getter while another thread is driving a cursor cannot disturb the
+/// cursor's laundered `&mut Reader`.
 pub struct qwp_reader {
     reader_cell: UnsafeCell<Reader>,
-    cursor_active: AtomicBool,
+    cursor_state: AtomicU8,
+    watch_stop: questdb::ffi_support::ReaderWatchStop,
     stats: Arc<ReaderStats>,
     ownership: ReaderOwnership,
 }
@@ -450,8 +463,87 @@ enum ReaderOwnership {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseTransition {
+    CloseNormal,
+    LeakOnce,
+    AlreadyClosed,
+}
+
+#[inline]
+unsafe fn reader_cursor_state<'a>(reader: *const qwp_reader) -> &'a AtomicU8 {
+    // Project through `addr_of!` so we never form an intermediate `&qwp_reader`
+    // that covers `reader_cell` and aliases an active cursor's `&mut Reader`.
+    unsafe { &*std::ptr::addr_of!((*reader).cursor_state) }
+}
+
+#[inline]
+fn try_acquire_cursor_state(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(
+            READER_IDLE,
+            READER_CURSOR_ACTIVE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+}
+
+#[inline]
+fn release_cursor_state(state: &AtomicU8) {
+    // Only transition `READER_CURSOR_ACTIVE -> READER_IDLE`. Once
+    // `READER_LEAKED_CLOSED` is latched, it is strictly absorbing so freeing an
+    // outstanding query/cursor can never re-open a leaked reader for new
+    // queries or a second close, even under a concurrent race.
+    let _ = state.compare_exchange(
+        READER_CURSOR_ACTIVE,
+        READER_IDLE,
+        Ordering::Release,
+        Ordering::Acquire,
+    );
+}
+
+#[inline]
+fn transition_close_state(state: &AtomicU8) -> CloseTransition {
+    let mut current = state.load(Ordering::Acquire);
+    loop {
+        match current {
+            READER_IDLE => match state.compare_exchange_weak(
+                READER_IDLE,
+                READER_LEAKED_CLOSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return CloseTransition::CloseNormal,
+                Err(observed) => current = observed,
+            },
+            READER_CURSOR_ACTIVE => match state.compare_exchange_weak(
+                READER_CURSOR_ACTIVE,
+                READER_LEAKED_CLOSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return CloseTransition::LeakOnce,
+                Err(observed) => current = observed,
+            },
+            _ => return CloseTransition::AlreadyClosed,
+        }
+    }
+}
+
+#[inline]
+unsafe fn release_reader_cursor_active(reader: *const qwp_reader) {
+    release_cursor_state(unsafe { reader_cursor_state(reader) });
+}
+
+#[inline]
+unsafe fn reader_cell_ptr(reader: *const qwp_reader) -> *mut Reader {
+    unsafe { UnsafeCell::raw_get(std::ptr::addr_of!((*reader).reader_cell)) }
+}
+
 unsafe fn pooled_reader_pool_closed(reader: *const qwp_reader) -> bool {
-    match unsafe { &(*reader).ownership } {
+    let ownership_ptr: *const ReaderOwnership = unsafe { std::ptr::addr_of!((*reader).ownership) };
+    match unsafe { &*ownership_ptr } {
         ReaderOwnership::Standalone => false,
         ReaderOwnership::Pooled { handle, .. } => handle.pool_closed(),
     }
@@ -518,12 +610,12 @@ pub unsafe extern "C" fn qwp_reader_from_conf_with_oidc(
         };
         let config = reader_bubble!(err_out, ReaderConfig::from_conf(conf), ptr::null_mut());
         let isolation = auth.token_provider_isolation();
-        let config = reader_bubble!(
+        let config = ZeroizeReaderConfigOnDrop(reader_bubble!(
             err_out,
             config.token_provider_with_isolation(move || auth.token(), isolation),
             ptr::null_mut()
-        );
-        let reader = reader_bubble!(err_out, Reader::from_config(&config), ptr::null_mut());
+        ));
+        let reader = reader_bubble!(err_out, Reader::from_config(&config.0), ptr::null_mut());
         wrap_standalone_reader(reader)
     })
 }
@@ -549,8 +641,12 @@ pub unsafe extern "C" fn qwp_reader_from_conf_with_token_provider(
             return ptr::null_mut();
         };
         let config = reader_bubble!(err_out, ReaderConfig::from_conf(conf), ptr::null_mut());
-        let config = reader_bubble!(err_out, provider.attach_to_reader(config), ptr::null_mut());
-        let reader = reader_bubble!(err_out, Reader::from_config(&config), ptr::null_mut());
+        let config = ZeroizeReaderConfigOnDrop(reader_bubble!(
+            err_out,
+            provider.attach_to_reader(config),
+            ptr::null_mut()
+        ));
+        let reader = reader_bubble!(err_out, Reader::from_config(&config.0), ptr::null_mut());
         wrap_standalone_reader(reader)
     })
 }
@@ -568,28 +664,7 @@ pub unsafe extern "C" fn qwp_reader_from_env(err_out: *mut *mut questdb_error) -
     // See `qwp_reader_from_conf` for the full-body `catch_unwind`
     // rationale.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        let conf = match std::env::var("QDB_CLIENT_CONF") {
-            Ok(s) => s,
-            Err(std::env::VarError::NotPresent) => {
-                set_reader_err(
-                    err_out,
-                    ErrorCode::ConfigError,
-                    "Environment variable QDB_CLIENT_CONF not set.",
-                );
-                return ptr::null_mut();
-            }
-            Err(std::env::VarError::NotUnicode(_)) => {
-                set_reader_err(
-                    err_out,
-                    ErrorCode::InvalidUtf8,
-                    "Environment variable QDB_CLIENT_CONF is set but its \
-                     value is not valid UTF-8.",
-                );
-                return ptr::null_mut();
-            }
-        };
-        let reader_result = Reader::from_conf(&conf);
-        let reader = reader_bubble!(err_out, reader_result, ptr::null_mut());
+        let reader = reader_bubble!(err_out, Reader::from_env(), ptr::null_mut());
         wrap_standalone_reader(reader)
     }));
     match result {
@@ -607,54 +682,51 @@ pub unsafe extern "C" fn qwp_reader_from_env(err_out: *mut *mut questdb_error) -
 /// dangling reference and any subsequent operation on it is use-after-free.
 ///
 /// As defense-in-depth against this misuse, the library checks the `active`
-/// flag and, if a query/cursor is still outstanding, prints a diagnostic to
-/// `stderr` and **leaks the reader** rather than freeing it. Leaking is
-/// strictly better than a use-after-free: the leaked storage is finite (one
-/// reader) and the live cursor remains valid, while a free here would let
-/// the next allocation alias the cursor's `&mut Reader` and produce silent
-/// memory corruption.
+/// flag and, if a query/cursor is still outstanding, aborts any standalone
+/// discovery watch, emits a `log::warn!` diagnostic (with zero raw `stderr`
+/// writes), releases any pool slot, and **leaks the reader** rather than
+/// freeing it. Subsequent closes on that leaked handle are safe no-ops.
+/// Leaking is strictly better than a use-after-free: the leaked storage is
+/// finite (one reader) and the live cursor remains valid, while a free here
+/// would let the next allocation alias the cursor's `&mut Reader` and produce
+/// silent memory corruption.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qwp_reader_close(reader: *mut qwp_reader) {
     panic_guard(|| unsafe {
         if reader.is_null() {
             return;
         }
-        // Compare-and-swap rather than `load`+`free`. The C contract
-        // forbids racing `_close` against `_query_new` on the same reader,
-        // but `_query_new` already uses CAS as defense-in-depth, so a bare
-        // `load` here would leave a window between the read and the free
-        // during which a misbehaving caller's concurrent `_query_new`
-        // could flip `active` from false to true and end up holding a
-        // freed `&mut Reader`. Atomically claim the flag instead: on
-        // success no query/cursor exists nor can be created, so the free
-        // is sound; on failure (active already true, or another thread
-        // racing) we leak — matching the existing leak-on-active policy
-        // documented above.
-        if (*reader)
-            .cursor_active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            let stats_ptr = std::ptr::addr_of!((*reader).stats);
-            let bytes_in_flight = (&*stats_ptr).bytes_received.load(Ordering::Relaxed);
-            // Release the pool slot before leaking the box so the pool's
-            // `query_pool_max` budget isn't permanently burned by misuse.
-            // The Reader stays inside the leaked box (cursor still holds
-            // a `&mut Reader`); only the bookkeeping slot is freed.
-            let ownership_ptr = std::ptr::addr_of!((*reader).ownership);
-            if let ReaderOwnership::Pooled { handle, .. } = &*ownership_ptr {
-                handle.release_leaked_slot();
+        // Atomically transition `cursor_state` into the absorbing
+        // `READER_LEAKED_CLOSED` state:
+        // - `READER_IDLE -> READER_LEAKED_CLOSED`: claims the reader
+        //   exclusively so no concurrent `_prepare` / `_execute` can borrow
+        //   `reader_cell`, then proceeds to normal drop / pool return.
+        // - `READER_CURSOR_ACTIVE -> READER_LEAKED_CLOSED`: runs the
+        //   leak/abort/pool-slot-release/warn path exactly once and leaves
+        //   `READER_LEAKED_CLOSED` permanently latched (subsequent
+        //   query/cursor frees cannot reset it to `READER_IDLE`).
+        // - `READER_LEAKED_CLOSED`: already leaked-closed; safe no-op.
+        match transition_close_state(reader_cursor_state(reader)) {
+            CloseTransition::AlreadyClosed => return,
+            CloseTransition::LeakOnce => {
+                // Abort any lazily attached standalone discovery watch without
+                // touching `reader_cell` (which is still borrowed by the cursor).
+                let watch_stop_ptr = std::ptr::addr_of!((*reader).watch_stop);
+                (&*watch_stop_ptr).abort();
+                let stats_ptr = std::ptr::addr_of!((*reader).stats);
+                let bytes_in_flight = (&*stats_ptr).bytes_received.load(Ordering::Relaxed);
+                // Release the pool slot before leaking the box so the pool's
+                // `query_pool_max` budget isn't permanently burned by misuse.
+                // The Reader stays inside the leaked box (cursor still holds
+                // a `&mut Reader`); only the bookkeeping slot is freed.
+                let ownership_ptr = std::ptr::addr_of!((*reader).ownership);
+                if let ReaderOwnership::Pooled { handle, .. } = &*ownership_ptr {
+                    handle.release_leaked_slot();
+                }
+                questdb::ffi_support::warn_reader_closed_with_active_cursor(bytes_in_flight);
+                return;
             }
-            eprintln!(
-                "qwp_reader_close: a query or cursor is still live on this \
-                 reader. The reader has been LEAKED (TCP socket + TLS session + \
-                 ~{bytes_in_flight} bytes of in-flight buffers + up to the \
-                 symbol-dict heap cap) to avoid use-after-free. The pool slot \
-                 has been released. Close the cursor / free the query before \
-                 closing the reader. This is a contract violation — see the \
-                 qwp_reader_close docstring."
-            );
-            return;
+            CloseTransition::CloseNormal => {}
         }
         // The drop chain runs Reader -> Option<WsTransport> -> Drop.
         // Wrapped in `panic_guard` so a panic out of any allocator /
@@ -701,17 +773,13 @@ pub unsafe extern "C" fn qwp_reader_has_active_query(reader: *const qwp_reader) 
         if reader.is_null() {
             return 0;
         }
-        // Project to the `AtomicBool` field via `addr_of!` so we never
-        // synthesise an intermediate `&reader` reborrow — doing so
-        // would cover the `UnsafeCell<Reader>` field and disturb the
-        // laundered `&mut Reader` held by an in-flight query/cursor under
-        // Stacked Borrows. Same pattern as the stat getters below.
-        let active: &AtomicBool = &*std::ptr::addr_of!((*reader).cursor_active);
-        // `Acquire` pairs with the `AcqRel` flip in `_query_new` / the
-        // `Release` clear in `_query_free` / `_cursor_free`, so observers
-        // see a consistent state under the C contract's
-        // happens-before edge.
-        active.load(Ordering::Acquire) as u8
+        // Project to `cursor_state` via `addr_of!` so we never synthesise an
+        // intermediate `&reader` reborrow — doing so would cover the
+        // `UnsafeCell<Reader>` field and disturb the laundered `&mut Reader`
+        // held by an in-flight query/cursor under Stacked Borrows.
+        // `Acquire` pairs with the `AcqRel` claim in `_prepare`/`_execute` and
+        // the `Release` clear in `_query_free`/`_cursor_free`.
+        u8::from(reader_cursor_state(reader).load(Ordering::Acquire) != READER_IDLE)
     }
 }
 
@@ -798,8 +866,7 @@ pub unsafe extern "C" fn qwp_reader_reset_timing(reader: *mut qwp_reader) {
 unsafe fn reader_active(reader: *const qwp_reader) -> bool {
     // `addr_of!` avoids a `&reader` reborrow over the cell — see
     // `qwp_reader_has_active_query`.
-    let active: &AtomicBool = unsafe { &*std::ptr::addr_of!((*reader).cursor_active) };
-    active.load(Ordering::Acquire)
+    unsafe { reader_cursor_state(reader) }.load(Ordering::Acquire) != READER_IDLE
 }
 
 /// Get the negotiated QWP server version (1..=`HIGHEST_KNOWN_VERSION`).
@@ -851,7 +918,7 @@ pub unsafe extern "C" fn qwp_reader_server_version(
             }
             return false;
         }
-        match (*(*reader).reader_cell.get()).server_version() {
+        match (*reader_cell_ptr(reader)).server_version() {
             Ok(v) => {
                 *out_version = v;
                 true
@@ -886,7 +953,7 @@ pub unsafe extern "C" fn qwp_reader_current_server_info(
         if reader_active(reader) {
             return ptr::null();
         }
-        match (*(*reader).reader_cell.get()).server_info() {
+        match (*reader_cell_ptr(reader)).server_info() {
             Some(si) => si as *const ServerInfo as *const qwp_reader_server_info,
             None => ptr::null(),
         }
@@ -922,7 +989,7 @@ pub unsafe extern "C" fn qwp_reader_current_addr_host(
             *out_len = 0;
             return;
         }
-        let ep = (*(*reader).reader_cell.get()).current_addr();
+        let ep = (*reader_cell_ptr(reader)).current_addr();
         *out_buf = ep.host.as_ptr() as *const c_char;
         *out_len = ep.host.len();
     }
@@ -943,7 +1010,7 @@ pub unsafe extern "C" fn qwp_reader_current_addr_port(reader: *const qwp_reader)
         if reader_active(reader) {
             return 0;
         }
-        (*(*reader).reader_cell.get()).current_addr().port
+        (*reader_cell_ptr(reader)).current_addr().port
     }
 }
 
@@ -1833,11 +1900,7 @@ pub unsafe extern "C" fn qwp_reader_prepare(
         // laundered `&mut Reader` are properly published to whichever
         // thread next observes `active=false`. `Acquire`-only on the
         // success arm would skip the `Release` half of that handover.
-        if (*reader)
-            .cursor_active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        if !try_acquire_cursor_state(reader_cursor_state(reader)) {
             set_reader_err(
                 err_out,
                 ErrorCode::InvalidApiCall,
@@ -1858,18 +1921,18 @@ pub unsafe extern "C" fn qwp_reader_prepare(
             Err(e) => {
                 // Release the active flag we just claimed: no query was
                 // produced, so the reader must be available again.
-                (*reader).cursor_active.store(false, Ordering::Release);
+                release_reader_cursor_active(reader);
                 write_err_box(err_out, e);
                 return ptr::null_mut();
             }
         };
-        // Derive `&mut Reader` through the `UnsafeCell::get()` raw pointer
+        // Derive `&mut Reader` through `UnsafeCell::raw_get` on `addr_of!`
         // (rather than `&mut (*reader).reader_cell`, which would give the borrow a
         // `Unique` tag under Stacked/Tree Borrows and conflict with the
         // shared reborrows synthesised by the read-only stat getters).
         // Going through the cell's raw pointer tags this borrow as
         // `SharedReadWrite`, compatible with those temporary `&Reader`s.
-        let r: &mut Reader = &mut *(*reader).reader_cell.get();
+        let r: &mut Reader = &mut *reader_cell_ptr(reader);
         // Catch any unwind out of `r.prepare(sql_str)` AND the
         // wrapper allocation that publishes the result, then abort.
         // No-op under this crate's `panic = abort` policy (see
@@ -1924,12 +1987,11 @@ pub unsafe extern "C" fn qwp_reader_query_free(query: *mut qwp_reader_query) {
         }
         let mut boxed = Box::from_raw(query);
         ManuallyDrop::drop(&mut boxed.inner);
-        // Release the reader's active flag so a new query/cursor can be
-        // started.
+        // Release the reader's active state so a new query/cursor can be
+        // started (unless the reader was already leaked by an active-cursor
+        // close, in which case `READER_LEAKED_CLOSED` stays latched).
         if !boxed.reader.is_null() {
-            (*boxed.reader.as_ptr())
-                .cursor_active
-                .store(false, Ordering::Release);
+            release_reader_cursor_active(boxed.reader.as_ptr());
         }
         drop(boxed);
     })
@@ -1989,9 +2051,7 @@ pub unsafe extern "C" fn qwp_reader_query_execute(
         if let Some(e) = boxed.deferred_err.take() {
             drop(q);
             if !reader.is_null() {
-                (*reader.as_ptr())
-                    .cursor_active
-                    .store(false, Ordering::Release);
+                release_reader_cursor_active(reader.as_ptr());
             }
             write_err_box(err_out, e);
             return ptr::null_mut();
@@ -2030,9 +2090,7 @@ pub unsafe extern "C" fn qwp_reader_query_execute(
                 Err(e) => {
                     // Query gone, no cursor produced — release the active flag.
                     if !reader.is_null() {
-                        (*reader.as_ptr())
-                            .cursor_active
-                            .store(false, Ordering::Release);
+                        release_reader_cursor_active(reader.as_ptr());
                     }
                     write_err_box(err_out, e);
                     ptr::null_mut()
@@ -2067,11 +2125,15 @@ pub unsafe extern "C" fn qwp_reader_execute(
             );
             return ptr::null_mut();
         }
-        if (*reader)
-            .cursor_active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        if pooled_reader_pool_closed(reader) {
+            set_reader_err(
+                err_out,
+                ErrorCode::InvalidApiCall,
+                "qwp_reader_execute: QuestDb pool is closed",
+            );
+            return ptr::null_mut();
+        }
+        if !try_acquire_cursor_state(reader_cursor_state(reader)) {
             set_reader_err(
                 err_out,
                 ErrorCode::InvalidApiCall,
@@ -2083,12 +2145,12 @@ pub unsafe extern "C" fn qwp_reader_execute(
         let sql_str = match validated_utf8(&sql) {
             Ok(s) => s,
             Err(e) => {
-                (*reader).cursor_active.store(false, Ordering::Release);
+                release_reader_cursor_active(reader);
                 write_err_box(err_out, e);
                 return ptr::null_mut();
             }
         };
-        let r: &mut Reader = &mut *(*reader).reader_cell.get();
+        let r: &mut Reader = &mut *reader_cell_ptr(reader);
         // Single guarded closure covers `r.execute(...)`, the lifetime
         // launder, and both success/error Box allocations — same
         // pattern as `_prepare` and `_query_execute`. No-op under this
@@ -2109,7 +2171,7 @@ pub unsafe extern "C" fn qwp_reader_execute(
                     }))
                 }
                 Err(e) => {
-                    (*reader).cursor_active.store(false, Ordering::Release);
+                    release_reader_cursor_active(reader);
                     write_err_box(err_out, e);
                     ptr::null_mut()
                 }
@@ -2600,12 +2662,11 @@ pub unsafe extern "C" fn qwp_reader_cursor_free(cursor: *mut qwp_reader_cursor) 
         // policy ever moves to `unwind`. See `panic_guard` docstring.
         boxed.current_batch = None;
         ManuallyDrop::drop(&mut boxed.cursor);
-        // Release the reader's active flag so a new query/cursor can be
-        // started.
+        // Release the reader's active state so a new query/cursor can be
+        // started (unless the reader was already leaked by an active-cursor
+        // close, in which case `READER_LEAKED_CLOSED` stays latched).
         if !boxed.reader.is_null() {
-            (*boxed.reader.as_ptr())
-                .cursor_active
-                .store(false, Ordering::Release);
+            release_reader_cursor_active(boxed.reader.as_ptr());
         }
         drop(boxed);
     })
@@ -3732,9 +3793,16 @@ pub unsafe extern "C" fn questdb_db_borrow_reader(
             // doesn't ALSO return it to the pool. The reader
             // wrapper now owns the reader-return semantics via its
             // `ReaderOwnership::Pooled` variant.
-            let reader = owned
-                .take()
-                .expect("borrow_reader_owned returned an empty OwnedReader");
+            let Some(reader) = owned.take() else {
+                unsafe {
+                    set_reader_err(
+                        err_out,
+                        ErrorCode::InvalidApiCall,
+                        "borrow_reader_owned returned an empty OwnedReader",
+                    );
+                }
+                return ptr::null_mut();
+            };
             wrap_pooled_reader(reader, handle)
         }
         Err(err) => {
@@ -3766,6 +3834,130 @@ pub unsafe extern "C" fn questdb_db_dbg_reader_in_use_count(db: *mut questdb_db)
     }
     let db_ref = unsafe { &*db };
     questdb::ffi_support::reader_in_use_count(&db_ref.0)
+}
+
+#[cfg(feature = "arrow")]
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum qwp_reader_arrow_batch_result {
+    qwp_reader_arrow_batch_ok = 0,
+    qwp_reader_arrow_batch_end = 1,
+    qwp_reader_arrow_batch_error = 2,
+}
+
+/// Pull the next Arrow `RecordBatch` from `cursor` and export it via
+/// the Arrow C Data Interface into `out_array` + `out_schema`.
+///
+/// Ownership: `out_array` and `out_schema` are written-into unconditionally
+/// on success — any prior contents at those addresses are overwritten
+/// without being released. Callers must pass zeroed structs or structs
+/// whose `release` callbacks have already been invoked and cleared.
+/// On success, the caller owns `out_array->release` and `out_schema->release`
+/// and must invoke them when done. On failure the output structs are left
+/// untouched (their `release` slots remain whatever the caller passed in).
+#[cfg(feature = "arrow")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qwp_reader_cursor_next_arrow_batch(
+    cursor: *mut qwp_reader_cursor,
+    out_array: *mut arrow::ffi::FFI_ArrowArray,
+    out_schema: *mut arrow::ffi::FFI_ArrowSchema,
+    err_out: *mut *mut questdb_error,
+) -> qwp_reader_arrow_batch_result {
+    unsafe { reader_cursor_next_arrow_batch_export(cursor, out_array, out_schema, err_out, false) }
+}
+
+/// As [`qwp_reader_cursor_next_arrow_batch`] but emits SYMBOL columns compact:
+/// only referenced values, with batch-local codes.
+#[cfg(feature = "arrow")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qwp_reader_cursor_next_arrow_batch_compact(
+    cursor: *mut qwp_reader_cursor,
+    out_array: *mut arrow::ffi::FFI_ArrowArray,
+    out_schema: *mut arrow::ffi::FFI_ArrowSchema,
+    err_out: *mut *mut questdb_error,
+) -> qwp_reader_arrow_batch_result {
+    unsafe { reader_cursor_next_arrow_batch_export(cursor, out_array, out_schema, err_out, true) }
+}
+
+#[cfg(feature = "arrow")]
+unsafe fn reader_cursor_next_arrow_batch_export(
+    cursor: *mut qwp_reader_cursor,
+    out_array: *mut arrow::ffi::FFI_ArrowArray,
+    out_schema: *mut arrow::ffi::FFI_ArrowSchema,
+    err_out: *mut *mut questdb_error,
+    compact: bool,
+) -> qwp_reader_arrow_batch_result {
+    use arrow::array::{Array, StructArray};
+    unsafe {
+        if cursor.is_null() {
+            set_reader_err(
+                err_out,
+                ErrorCode::InvalidApiCall,
+                "qwp_reader_cursor_next_arrow_batch: cursor is NULL",
+            );
+            return qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_error;
+        }
+        if out_array.is_null() || out_schema.is_null() {
+            set_reader_err(
+                err_out,
+                ErrorCode::InvalidApiCall,
+                "qwp_reader_cursor_next_arrow_batch: out_array or out_schema is NULL",
+            );
+            return qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_error;
+        }
+        enum NextArrow {
+            Ok(
+                arrow::ffi::FFI_ArrowArray,
+                arrow::ffi::FFI_ArrowSchema,
+                arrow::datatypes::SchemaRef,
+            ),
+            End,
+            Err(Error, Option<arrow::datatypes::SchemaRef>),
+        }
+        let c = &mut *cursor;
+        let pinned = c.arrow_schema_pin.clone();
+        let inner: &mut Cursor<'static> = c.cursor_for_mut();
+        let outcome = panic_guard(|| -> NextArrow {
+            let rb = match inner.next_arrow_batch_inner(pinned.as_ref(), compact) {
+                Ok(Some(rb)) => rb,
+                Ok(None) => return NextArrow::End,
+                Err(e) => return NextArrow::Err(e, None),
+            };
+            let schema_ref = rb.schema();
+            let struct_array: StructArray = rb.into();
+            let array_data = struct_array.into_data();
+            match arrow::ffi::to_ffi(&array_data) {
+                Ok((ffi_array, ffi_schema)) => NextArrow::Ok(ffi_array, ffi_schema, schema_ref),
+                Err(e) => NextArrow::Err(
+                    Error::new(ErrorCode::ArrowExport, e.to_string()),
+                    Some(schema_ref),
+                ),
+            }
+        });
+        match outcome {
+            NextArrow::Ok(ffi_array, ffi_schema, schema_ref) => {
+                c.arrow_schema_pin = Some(schema_ref);
+                std::ptr::write(out_array, ffi_array);
+                std::ptr::write(out_schema, ffi_schema);
+                qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_ok
+            }
+            NextArrow::End => qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_end,
+            NextArrow::Err(e, pin_to_restore) => {
+                match pin_to_restore {
+                    Some(pin) => {
+                        c.arrow_schema_pin = Some(pin);
+                    }
+                    None => {
+                        if e.code() != ErrorCode::SchemaDrift {
+                            c.arrow_schema_pin = pinned;
+                        }
+                    }
+                }
+                write_err_box(err_out, e);
+                qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_error
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3822,6 +4014,87 @@ mod tests {
     fn close_is_null_idempotent() {
         unsafe {
             qwp_reader_close(ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn reader_from_conf_guards_null_oversized_and_redacts_utf8_and_discovery_secrets() {
+        unsafe {
+            let null_nonzero = line_sender_utf8 {
+                len: 3,
+                buf: ptr::null(),
+            };
+            let oversized = line_sender_utf8 {
+                len: (isize::MAX as usize) + 1,
+                buf: b"x".as_ptr() as *const c_char,
+            };
+            for bad in [null_nonzero, oversized] {
+                let mut err = ptr::null_mut();
+                assert!(qwp_reader_from_conf(bad, &mut err).is_null());
+                assert!(!err.is_null());
+                assert_eq!(
+                    questdb_error_get_code(err) as u32,
+                    questdb_error_code::line_sender_error_invalid_api_call as u32
+                );
+                questdb_error_free(err);
+
+                err = ptr::null_mut();
+                assert!(qwp_reader_from_conf_with_oidc(bad, ptr::null(), &mut err).is_null());
+                assert!(!err.is_null());
+                assert_eq!(
+                    questdb_error_get_code(err) as u32,
+                    questdb_error_code::line_sender_error_invalid_api_call as u32
+                );
+                questdb_error_free(err);
+
+                err = ptr::null_mut();
+                assert!(
+                    qwp_reader_from_conf_with_token_provider(bad, ptr::null(), &mut err).is_null()
+                );
+                assert!(!err.is_null());
+                assert_eq!(
+                    questdb_error_get_code(err) as u32,
+                    questdb_error_code::line_sender_error_invalid_api_call as u32
+                );
+                questdb_error_free(err);
+            }
+
+            let bad_bytes = b"wss::discovery=coord:9093;token=READER_SECRET_777\xff";
+            let bad_utf8 = line_sender_utf8 {
+                len: bad_bytes.len(),
+                buf: bad_bytes.as_ptr() as *const c_char,
+            };
+            let mut err = ptr::null_mut();
+            assert!(qwp_reader_from_conf(bad_utf8, &mut err).is_null());
+            assert!(!err.is_null());
+            assert_eq!(
+                questdb_error_get_code(err) as u32,
+                questdb_error_code::line_sender_error_invalid_utf8 as u32
+            );
+            let mut len = 0;
+            let p = questdb_error_msg(err, &mut len);
+            let msg = std::str::from_utf8(slice::from_raw_parts(p as *const u8, len)).unwrap();
+            assert!(!msg.contains("READER_SECRET_777"), "leaked secret: {msg}");
+            questdb_error_free(err);
+
+            // Discovery plaintext ws:: rejected with ConfigError and zero secret echo
+            let bad_disc = b"ws::discovery=coord:9093;token=READER_SECRET_888;";
+            let bad_disc_view = line_sender_utf8 {
+                len: bad_disc.len(),
+                buf: bad_disc.as_ptr() as *const c_char,
+            };
+            err = ptr::null_mut();
+            assert!(qwp_reader_from_conf(bad_disc_view, &mut err).is_null());
+            assert!(!err.is_null());
+            assert_eq!(
+                questdb_error_get_code(err) as u32,
+                questdb_error_code::line_sender_error_config_error as u32
+            );
+            let mut len = 0;
+            let p = questdb_error_msg(err, &mut len);
+            let msg = std::str::from_utf8(slice::from_raw_parts(p as *const u8, len)).unwrap();
+            assert!(!msg.contains("READER_SECRET_888"), "leaked secret: {msg}");
+            questdb_error_free(err);
         }
     }
 
@@ -4169,128 +4442,239 @@ mod tests {
         // No assertion on side-effects: the goal is to confirm dispatch
         // is a no-op when the C callback slot is empty.
     }
-}
 
-#[cfg(feature = "arrow")]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum qwp_reader_arrow_batch_result {
-    qwp_reader_arrow_batch_ok = 0,
-    qwp_reader_arrow_batch_end = 1,
-    qwp_reader_arrow_batch_error = 2,
-}
+    #[test]
+    fn cursor_state_transitions_and_leaked_closed_absorption() {
+        // Normal idle -> active -> idle -> close path.
+        let idle = AtomicU8::new(READER_IDLE);
+        assert!(try_acquire_cursor_state(&idle));
+        assert_eq!(idle.load(Ordering::Acquire), READER_CURSOR_ACTIVE);
+        assert!(!try_acquire_cursor_state(&idle));
+        release_cursor_state(&idle);
+        assert_eq!(idle.load(Ordering::Acquire), READER_IDLE);
+        assert_eq!(transition_close_state(&idle), CloseTransition::CloseNormal);
+        assert_eq!(idle.load(Ordering::Acquire), READER_LEAKED_CLOSED);
+        assert!(!try_acquire_cursor_state(&idle));
+        assert_eq!(
+            transition_close_state(&idle),
+            CloseTransition::AlreadyClosed
+        );
 
-/// Pull the next Arrow `RecordBatch` from `cursor` and export it via
-/// the Arrow C Data Interface into `out_array` + `out_schema`.
-///
-/// Ownership: `out_array` and `out_schema` are written-into unconditionally
-/// on success — any prior contents at those addresses are overwritten
-/// without being released. Callers must pass zeroed structs or structs
-/// whose `release` callbacks have already been invoked and cleared.
-/// On success, the caller owns `out_array->release` and `out_schema->release`
-/// and must invoke them when done. On failure the output structs are left
-/// untouched (their `release` slots remain whatever the caller passed in).
-#[cfg(feature = "arrow")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn qwp_reader_cursor_next_arrow_batch(
-    cursor: *mut qwp_reader_cursor,
-    out_array: *mut arrow::ffi::FFI_ArrowArray,
-    out_schema: *mut arrow::ffi::FFI_ArrowSchema,
-    err_out: *mut *mut questdb_error,
-) -> qwp_reader_arrow_batch_result {
-    unsafe { reader_cursor_next_arrow_batch_export(cursor, out_array, out_schema, err_out, false) }
-}
+        // Active-cursor close latches READER_LEAKED_CLOSED permanently:
+        // subsequent releases, closes, and acquires cannot undo it.
+        let active = AtomicU8::new(READER_IDLE);
+        assert!(try_acquire_cursor_state(&active));
+        assert_eq!(transition_close_state(&active), CloseTransition::LeakOnce);
+        assert_eq!(active.load(Ordering::Acquire), READER_LEAKED_CLOSED);
+        assert_eq!(
+            transition_close_state(&active),
+            CloseTransition::AlreadyClosed
+        );
+        release_cursor_state(&active);
+        assert_eq!(active.load(Ordering::Acquire), READER_LEAKED_CLOSED);
+        assert!(!try_acquire_cursor_state(&active));
+        assert_eq!(
+            transition_close_state(&active),
+            CloseTransition::AlreadyClosed
+        );
+    }
 
-/// As [`qwp_reader_cursor_next_arrow_batch`] but emits SYMBOL columns compact:
-/// only referenced values, with batch-local codes.
-#[cfg(feature = "arrow")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn qwp_reader_cursor_next_arrow_batch_compact(
-    cursor: *mut qwp_reader_cursor,
-    out_array: *mut arrow::ffi::FFI_ArrowArray,
-    out_schema: *mut arrow::ffi::FFI_ArrowSchema,
-    err_out: *mut *mut questdb_error,
-) -> qwp_reader_arrow_batch_result {
-    unsafe { reader_cursor_next_arrow_batch_export(cursor, out_array, out_schema, err_out, true) }
-}
+    /// Panic-safe 2-thread cyclic rendezvous. If either thread panics or exits
+    /// early, its [`RendezvousGuard`] marks the rendezvous aborted and wakes
+    /// the peer instead of deadlocking forever like `std::sync::Barrier`.
+    struct SafeRendezvous {
+        state: std::sync::Mutex<(usize, usize, bool)>,
+        cv: std::sync::Condvar,
+    }
 
-#[cfg(feature = "arrow")]
-unsafe fn reader_cursor_next_arrow_batch_export(
-    cursor: *mut qwp_reader_cursor,
-    out_array: *mut arrow::ffi::FFI_ArrowArray,
-    out_schema: *mut arrow::ffi::FFI_ArrowSchema,
-    err_out: *mut *mut questdb_error,
-    compact: bool,
-) -> qwp_reader_arrow_batch_result {
-    use arrow::array::{Array, StructArray};
-    unsafe {
-        if cursor.is_null() {
-            set_reader_err(
-                err_out,
-                ErrorCode::InvalidApiCall,
-                "qwp_reader_cursor_next_arrow_batch: cursor is NULL",
-            );
-            return qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_error;
+    struct RendezvousGuard<'a> {
+        rv: &'a SafeRendezvous,
+        armed: bool,
+    }
+
+    impl RendezvousGuard<'_> {
+        fn disarm(mut self) {
+            self.armed = false;
         }
-        if out_array.is_null() || out_schema.is_null() {
-            set_reader_err(
-                err_out,
-                ErrorCode::InvalidApiCall,
-                "qwp_reader_cursor_next_arrow_batch: out_array or out_schema is NULL",
-            );
-            return qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_error;
-        }
-        enum NextArrow {
-            Ok(
-                arrow::ffi::FFI_ArrowArray,
-                arrow::ffi::FFI_ArrowSchema,
-                arrow::datatypes::SchemaRef,
-            ),
-            End,
-            Err(Error, Option<arrow::datatypes::SchemaRef>),
-        }
-        let c = &mut *cursor;
-        let pinned = c.arrow_schema_pin.clone();
-        let inner: &mut Cursor<'static> = c.cursor_for_mut();
-        let outcome = panic_guard(|| -> NextArrow {
-            let rb = match inner.next_arrow_batch_inner(pinned.as_ref(), compact) {
-                Ok(Some(rb)) => rb,
-                Ok(None) => return NextArrow::End,
-                Err(e) => return NextArrow::Err(e, None),
-            };
-            let schema_ref = rb.schema();
-            let struct_array: StructArray = rb.into();
-            let array_data = struct_array.into_data();
-            match arrow::ffi::to_ffi(&array_data) {
-                Ok((ffi_array, ffi_schema)) => NextArrow::Ok(ffi_array, ffi_schema, schema_ref),
-                Err(e) => NextArrow::Err(
-                    Error::new(ErrorCode::ArrowExport, e.to_string()),
-                    Some(schema_ref),
-                ),
+    }
+
+    impl Drop for RendezvousGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.rv.abort();
             }
+        }
+    }
+
+    impl SafeRendezvous {
+        fn new() -> Self {
+            Self {
+                state: std::sync::Mutex::new((0, 0, false)),
+                cv: std::sync::Condvar::new(),
+            }
+        }
+
+        fn guard(&self) -> RendezvousGuard<'_> {
+            RendezvousGuard {
+                rv: self,
+                armed: true,
+            }
+        }
+
+        fn abort(&self) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.2 = true;
+            self.cv.notify_all();
+        }
+
+        fn wait(&self) -> bool {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.2 {
+                return false;
+            }
+            let epoch = st.1;
+            st.0 += 1;
+            if st.0 == 2 {
+                st.0 = 0;
+                st.1 = epoch.wrapping_add(1);
+                self.cv.notify_all();
+                return true;
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout_while(st, std::time::Duration::from_secs(10), |s| {
+                    !s.2 && s.1 == epoch
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            guard.1 != epoch
+        }
+    }
+
+    #[test]
+    fn cursor_state_concurrent_close_vs_release_never_reopens_leaked_reader() {
+        const ITERS: usize = 2_000;
+        let state = Arc::new(AtomicU8::new(READER_CURSOR_ACTIVE));
+        let start_rv = Arc::new(SafeRendezvous::new());
+        let end_rv = Arc::new(SafeRendezvous::new());
+
+        let state_b = Arc::clone(&state);
+        let start_b = Arc::clone(&start_rv);
+        let end_b = Arc::clone(&end_rv);
+        let releaser = std::thread::spawn(move || {
+            let start_guard = start_b.guard();
+            let end_guard = end_b.guard();
+            for _ in 0..ITERS {
+                if !start_b.wait() {
+                    return;
+                }
+                release_cursor_state(&state_b);
+                if !end_b.wait() {
+                    return;
+                }
+            }
+            start_guard.disarm();
+            end_guard.disarm();
         });
-        match outcome {
-            NextArrow::Ok(ffi_array, ffi_schema, schema_ref) => {
-                c.arrow_schema_pin = Some(schema_ref);
-                std::ptr::write(out_array, ffi_array);
-                std::ptr::write(out_schema, ffi_schema);
-                qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_ok
-            }
-            NextArrow::End => qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_end,
-            NextArrow::Err(e, pin_to_restore) => {
-                match pin_to_restore {
-                    Some(pin) => {
-                        c.arrow_schema_pin = Some(pin);
-                    }
-                    None => {
-                        if e.code() != ErrorCode::SchemaDrift {
-                            c.arrow_schema_pin = pinned;
-                        }
+
+        let mut close_normal_count = 0usize;
+        let mut leak_once_count = 0usize;
+        {
+            let start_guard = start_rv.guard();
+            let end_guard = end_rv.guard();
+            for _ in 0..ITERS {
+                state.store(READER_CURSOR_ACTIVE, Ordering::Release);
+                assert!(
+                    start_rv.wait(),
+                    "peer exited or timed out at start rendezvous"
+                );
+                let outcome = transition_close_state(&state);
+                assert!(end_rv.wait(), "peer exited or timed out at end rendezvous");
+
+                match outcome {
+                    CloseTransition::CloseNormal => close_normal_count += 1,
+                    CloseTransition::LeakOnce => leak_once_count += 1,
+                    CloseTransition::AlreadyClosed => {
+                        panic!("first close on active cursor must not observe AlreadyClosed");
                     }
                 }
-                write_err_box(err_out, e);
-                qwp_reader_arrow_batch_result::qwp_reader_arrow_batch_error
+                assert_eq!(state.load(Ordering::Acquire), READER_LEAKED_CLOSED);
+                assert!(!try_acquire_cursor_state(&state));
+                assert_eq!(
+                    transition_close_state(&state),
+                    CloseTransition::AlreadyClosed
+                );
             }
+            start_guard.disarm();
+            end_guard.disarm();
         }
+
+        assert!(releaser.join().is_ok());
+        assert_eq!(close_normal_count + leak_once_count, ITERS);
+    }
+
+    #[test]
+    fn cursor_state_concurrent_double_close_leaks_at_most_once() {
+        const ITERS: usize = 2_000;
+        let state = Arc::new(AtomicU8::new(READER_CURSOR_ACTIVE));
+        let other_outcome = Arc::new(AtomicU8::new(0));
+        let start_rv = Arc::new(SafeRendezvous::new());
+        let end_rv = Arc::new(SafeRendezvous::new());
+
+        let state_b = Arc::clone(&state);
+        let outcome_b = Arc::clone(&other_outcome);
+        let start_b = Arc::clone(&start_rv);
+        let end_b = Arc::clone(&end_rv);
+        let closer_b = std::thread::spawn(move || {
+            let start_guard = start_b.guard();
+            let end_guard = end_b.guard();
+            for _ in 0..ITERS {
+                if !start_b.wait() {
+                    return;
+                }
+                let encoded = match transition_close_state(&state_b) {
+                    CloseTransition::CloseNormal => 0,
+                    CloseTransition::LeakOnce => 1,
+                    CloseTransition::AlreadyClosed => 2,
+                };
+                outcome_b.store(encoded, Ordering::Release);
+                if !end_b.wait() {
+                    return;
+                }
+            }
+            start_guard.disarm();
+            end_guard.disarm();
+        });
+
+        {
+            let start_guard = start_rv.guard();
+            let end_guard = end_rv.guard();
+            for _ in 0..ITERS {
+                state.store(READER_CURSOR_ACTIVE, Ordering::Release);
+                assert!(
+                    start_rv.wait(),
+                    "peer exited or timed out at start rendezvous"
+                );
+                let a = transition_close_state(&state);
+                assert!(end_rv.wait(), "peer exited or timed out at end rendezvous");
+                let b = match other_outcome.load(Ordering::Acquire) {
+                    0 => CloseTransition::CloseNormal,
+                    1 => CloseTransition::LeakOnce,
+                    _ => CloseTransition::AlreadyClosed,
+                };
+                assert!(
+                    matches!(
+                        (a, b),
+                        (CloseTransition::LeakOnce, CloseTransition::AlreadyClosed)
+                            | (CloseTransition::AlreadyClosed, CloseTransition::LeakOnce)
+                    ),
+                    "exactly one concurrent close must leak once; got ({a:?}, {b:?})"
+                );
+                assert_eq!(state.load(Ordering::Acquire), READER_LEAKED_CLOSED);
+            }
+            start_guard.disarm();
+            end_guard.disarm();
+        }
+
+        assert!(closer_b.join().is_ok());
     }
 }

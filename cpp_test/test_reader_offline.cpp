@@ -29,6 +29,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
+#include "qwp_mock_server.hpp"
 
 #include <questdb/egress/qwp_reader.h>
 #include <questdb/egress/qwp_reader.hpp>
@@ -72,8 +73,11 @@ static_assert(questdb_error_schema_drift == 32, "client error alias drift");
 static_assert(questdb_error_no_schema == 33, "client error alias drift");
 static_assert(questdb_error_arrow_export == 34, "client error alias drift");
 
+#include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 
 #ifdef _WIN32
@@ -88,6 +92,7 @@ static int unset_env(const char* name)
 }
 #else
 #    include <stdlib.h>
+#    include <unistd.h>
 static int set_env(const char* name, const char* value)
 {
     return setenv(name, value, 1);
@@ -565,4 +570,276 @@ TEST_CASE("from_conf rejects invalid UTF-8 with InvalidUtf8")
     CHECK(len > 0);
     CHECK(msg != nullptr);
     questdb_error_free(err);
+}
+
+// ---------------------------------------------------------------------------
+// Discovery connect-string validation, redaction, and pointer/length guards.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("from_conf rejects invalid discovery configs and redacts secrets")
+{
+    struct case_t
+    {
+        const char* conf;
+        const char* forbidden_substr;
+        const char* what;
+    };
+    const case_t cases[] = {
+        {"ws::discovery=coord1.internal:9093;token=DISC_TOK_SECRET_1;",
+         "DISC_TOK_SECRET_1",
+         "plaintext ws:: discovery"},
+        {"wss::discovery=coord1.internal:9093;addr=127.0.0.1:9000;"
+         "token=DISC_TOK_SECRET_2;",
+         "DISC_TOK_SECRET_2",
+         "discovery combined with addr"},
+        {"wss::discovery=coord1.internal:9093;unknown_key=val;"
+         "password=DISC_PASS_SECRET_3;",
+         "DISC_PASS_SECRET_3",
+         "unknown key in discovery"},
+        {"wss::discovery=coord1.internal:9093;tls_ca=pem_file;"
+         "token=DISC_TOK_SECRET_4;",
+         "DISC_TOK_SECRET_4",
+         "tls_ca=pem_file without tls_roots"},
+        {"wss::discovery=coord1.internal:9093;"
+         "discovery_tls_cert=/private/coord_cert_secret_5.pem;",
+         "coord_cert_secret_5.pem",
+         "discovery_tls_cert without discovery_tls_key"},
+        {"wss::discovery=coord1.internal:9093;"
+         "discovery_tls_key=/private/coord_key_secret_6.pem;",
+         "coord_key_secret_6.pem",
+         "discovery_tls_key without discovery_tls_cert"},
+        {"wss::discovery=coord1.internal:9093;tls_verify=unsafe_off;"
+         "token=DISC_TOK_SECRET_7;",
+         "DISC_TOK_SECRET_7",
+         "tls_verify=unsafe_off in discovery"},
+        {"wss::discovery=coord1.internal:9093;zone=us-east-1a;"
+         "zone_policy=invalid_policy;",
+         "invalid_policy",
+         "invalid zone_policy"},
+        {"wss::discovery=coord1.internal:9093;zone_policy=strict;",
+         nullptr,
+         "zone_policy=strict without zone"},
+        {"wss::discovery=coord1.internal:9093;discovery_stale_after=0;",
+         nullptr,
+         "zero discovery_stale_after"},
+    };
+
+    for (const auto& c : cases)
+    {
+        CAPTURE(c.what);
+        questdb_error* err = nullptr;
+        line_sender_utf8 conf{std::strlen(c.conf), c.conf};
+        qwp_reader* r = qwp_reader_from_conf(conf, &err);
+        REQUIRE(r == nullptr);
+        REQUIRE(err != nullptr);
+        CHECK(questdb_error_get_code(err) == questdb_error_config_error);
+        CHECK_FALSE(questdb_error_is_raft_history_fork(err));
+        size_t msg_len = 0;
+        const char* msg_ptr = questdb_error_msg(err, &msg_len);
+        REQUIRE(msg_ptr != nullptr);
+        CHECK(msg_len > 0);
+        if (c.forbidden_substr != nullptr)
+        {
+            const std::string msg(msg_ptr, msg_len);
+            CHECK(msg.find(c.forbidden_substr) == std::string::npos);
+        }
+        questdb_error_free(err);
+    }
+
+    // Oversized discovery connect string (> 16,384 bytes) fails closed with
+    // ConfigError.
+    {
+        std::string huge = "wss::discovery=coord1.internal:9093;zone=";
+        huge.append(17000, 'a');
+        huge.push_back(';');
+        questdb_error* err = nullptr;
+        line_sender_utf8 conf{huge.size(), huge.c_str()};
+        qwp_reader* r = qwp_reader_from_conf(conf, &err);
+        REQUIRE(r == nullptr);
+        REQUIRE(err != nullptr);
+        CHECK(questdb_error_get_code(err) == questdb_error_config_error);
+        questdb_error_free(err);
+    }
+
+    // Invalid UTF-8 in discovery connect string echoes zero secret bytes.
+    {
+        static const unsigned char bad[] = {
+            'w', 's', 's', ':', ':', 'd', 'i', 's', 'c', 'o', 'v', 'e',
+            'r', 'y', '=', 'c', 'o', 'o', 'r', 'd', ':', '9', '0', '9',
+            '3', ';', 't', 'o', 'k', 'e', 'n', '=', 'R', 'D', 'R', '_',
+            'U', 'T', 'F', '8', '_', 'S', 'E', 'C', 'R', 'E', 'T', 0xff};
+        line_sender_utf8 conf{sizeof(bad), reinterpret_cast<const char*>(bad)};
+        questdb_error* err = nullptr;
+        qwp_reader* r = qwp_reader_from_conf(conf, &err);
+        REQUIRE(r == nullptr);
+        REQUIRE(err != nullptr);
+        CHECK(questdb_error_get_code(err) == questdb_error_invalid_utf8);
+        size_t len = 0;
+        const char* msg_ptr = questdb_error_msg(err, &len);
+        REQUIRE(msg_ptr != nullptr);
+        CHECK(
+            std::string(msg_ptr, len).find("RDR_UTF8_SECRET") ==
+            std::string::npos);
+        questdb_error_free(err);
+    }
+
+    // (NULL, len > 0) and len > isize::MAX guards on all reader conf entries.
+    {
+        const size_t oversized_len =
+            static_cast<size_t>(std::numeric_limits<std::ptrdiff_t>::max()) +
+            1u;
+        const char dummy = 'x';
+        const line_sender_utf8 bad_views[] = {
+            line_sender_utf8{4, nullptr},
+            line_sender_utf8{oversized_len, &dummy},
+        };
+        for (const auto& bad : bad_views)
+        {
+            questdb_error* err = nullptr;
+            CHECK(qwp_reader_from_conf(bad, &err) == nullptr);
+            REQUIRE(err != nullptr);
+            CHECK(
+                questdb_error_get_code(err) == questdb_error_invalid_api_call);
+            questdb_error_free(err);
+
+            err = nullptr;
+            CHECK(
+                qwp_reader_from_conf_with_oidc(bad, nullptr, &err) == nullptr);
+            REQUIRE(err != nullptr);
+            CHECK(
+                questdb_error_get_code(err) == questdb_error_invalid_api_call);
+            questdb_error_free(err);
+
+            err = nullptr;
+            CHECK(
+                qwp_reader_from_conf_with_token_provider(bad, nullptr, &err) ==
+                nullptr);
+            REQUIRE(err != nullptr);
+            CHECK(
+                questdb_error_get_code(err) == questdb_error_invalid_api_call);
+            questdb_error_free(err);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Active-cursor `qwp_reader_close` safety with closed / broken-piped stderr.
+// ---------------------------------------------------------------------------
+
+TEST_CASE(
+    "qwp_reader_close with active cursor survives closed or broken-piped "
+    "stderr without raw stderr output")
+{
+    namespace qm = qwp_mock;
+
+    auto run_active_cursor_close = [](const std::string& addr,
+                                      auto&& before_close_hook) {
+        const std::string conf_str = "ws::addr=" + addr + ";";
+        line_sender_utf8 conf{conf_str.size(), conf_str.c_str()};
+        questdb_error* err = nullptr;
+        qwp_reader* reader = qwp_reader_from_conf(conf, &err);
+        REQUIRE(err == nullptr);
+        REQUIRE(reader != nullptr);
+
+        const char* sql_cstr = "select 1";
+        line_sender_utf8 sql{std::strlen(sql_cstr), sql_cstr};
+        qwp_reader_cursor* cursor = qwp_reader_execute(reader, sql, &err);
+        REQUIRE(err == nullptr);
+        REQUIRE(cursor != nullptr);
+
+        // Drive qwp_reader_close while cursor is active under the caller's
+        // stderr setup; the hook restores stderr before returning.
+        before_close_hook(reader);
+
+        // The cursor must still drain cleanly to End and free without UB/UAF.
+        bool has_batch = qwp_reader_cursor_next_batch(cursor, &err);
+        CHECK_FALSE(has_batch);
+        CHECK(err == nullptr);
+        CHECK(
+            qwp_reader_cursor_terminal_kind(cursor) ==
+            qwp_reader_terminal_kind_end);
+        qwp_reader_cursor_free(cursor);
+    };
+
+    const qm::Script one_query = {
+        qm::ActionSendServerInfo{},
+        qm::ActionAwaitQueryRequest{},
+        qm::ActionSendResultEnd{},
+    };
+
+#ifndef _WIN32
+    struct StderrRestorer
+    {
+        int saved_fd{-1};
+        StderrRestorer()
+        {
+            std::fflush(stderr);
+            saved_fd = ::dup(STDERR_FILENO);
+        }
+        StderrRestorer(const StderrRestorer&) = delete;
+        StderrRestorer& operator=(const StderrRestorer&) = delete;
+        ~StderrRestorer()
+        {
+            if (saved_fd >= 0)
+            {
+                std::fflush(stderr);
+                (void)::dup2(saved_fd, STDERR_FILENO);
+                (void)::close(saved_fd);
+            }
+        }
+    };
+
+    qm::MockServer srv({one_query, one_query, one_query});
+
+    // 1. Broken pipe on stderr: writing to fd 2 would raise SIGPIPE / EPIPE.
+    run_active_cursor_close(srv.addr(), [](qwp_reader* reader) {
+        int pipe_fds[2] = {-1, -1};
+        REQUIRE(::pipe(pipe_fds) == 0);
+        // Close read end first so writes to pipe_fds[1] hit EPIPE/SIGPIPE.
+        REQUIRE(::close(pipe_fds[0]) == 0);
+        {
+            StderrRestorer guard;
+            REQUIRE(guard.saved_fd >= 0);
+            REQUIRE(::dup2(pipe_fds[1], STDERR_FILENO) >= 0);
+            (void)::close(pipe_fds[1]);
+            qwp_reader_close(reader);
+        }
+    });
+
+    // 2. Closed stderr fd 2: writing to fd 2 would hit EBADF.
+    run_active_cursor_close(srv.addr(), [](qwp_reader* reader) {
+        int close_rc = -1;
+        {
+            StderrRestorer guard;
+            REQUIRE(guard.saved_fd >= 0);
+            close_rc = ::close(STDERR_FILENO);
+            if (close_rc == 0)
+            {
+                qwp_reader_close(reader);
+            }
+        }
+        REQUIRE(close_rc == 0);
+    });
+
+    // 3. Open pipe on stderr: proves zero raw stderr bytes are emitted.
+    run_active_cursor_close(srv.addr(), [](qwp_reader* reader) {
+        int pipe_fds[2] = {-1, -1};
+        REQUIRE(::pipe(pipe_fds) == 0);
+        {
+            StderrRestorer guard;
+            REQUIRE(guard.saved_fd >= 0);
+            REQUIRE(::dup2(pipe_fds[1], STDERR_FILENO) >= 0);
+            (void)::close(pipe_fds[1]);
+            qwp_reader_close(reader);
+        }
+        char buf[64] = {};
+        const ssize_t nread = ::read(pipe_fds[0], buf, sizeof(buf));
+        (void)::close(pipe_fds[0]);
+        CHECK(nread == 0);
+    });
+#else
+    qm::MockServer srv({one_query});
+    run_active_cursor_close(
+        srv.addr(), [](qwp_reader* reader) { qwp_reader_close(reader); });
+#endif
 }

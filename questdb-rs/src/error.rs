@@ -414,6 +414,97 @@ pub enum ErrorCode {
     /// tell **by code** a flush that stopped part way from a failure of the
     /// connection.
     FlushAborted,
+
+    /// Coordinator discovery could not reach quorum or obtain a usable
+    /// topology snapshot within the timeout. Transient and retryable.
+    DiscoveryUnavailable,
+
+    /// The coordinator refused the discovery request or authentication.
+    /// Non-retryable configuration, policy, or authentication refusal.
+    DiscoveryRefused,
+
+    /// Discovery returned a valid topology snapshot, but no server matched
+    /// the configured target role, readiness, or zone policy.
+    NoEligibleServer,
+
+    /// A QuestDB data-plane server refused a managed handshake, such as for
+    /// a binding mismatch, stale epoch, or policy refusal. Call
+    /// [`Error::managed_handshake_refusal`] for structured refusal details.
+    ManagedHandshakeRefused,
+}
+
+const MAX_MANAGED_REFUSAL_ERROR_CODE_LEN: usize = 128;
+
+fn sanitize_managed_refusal_error_code(raw: String) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(trimmed.len().min(MAX_MANAGED_REFUSAL_ERROR_CODE_LEN));
+    for b in trimmed.bytes() {
+        if (0x20..=0x7E).contains(&b) {
+            out.push(b as char);
+            if out.len() >= MAX_MANAGED_REFUSAL_ERROR_CODE_LEN {
+                break;
+            }
+        }
+    }
+    let final_trimmed = out.trim();
+    if final_trimmed.is_empty() {
+        None
+    } else if final_trimmed.len() == out.len() {
+        Some(out)
+    } else {
+        Some(final_trimmed.to_string())
+    }
+}
+
+/// Structured details for a [`ErrorCode::ManagedHandshakeRefused`] error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedHandshakeRefusal {
+    retriable: bool,
+    status_code: Option<u16>,
+    error_code: Option<String>,
+    mismatch_field: Option<String>,
+}
+
+impl ManagedHandshakeRefusal {
+    #[allow(dead_code)]
+    pub(crate) fn new(
+        retriable: bool,
+        status_code: Option<u16>,
+        error_code: Option<String>,
+        mismatch_field: Option<String>,
+    ) -> Self {
+        Self {
+            retriable,
+            status_code,
+            error_code: error_code.and_then(sanitize_managed_refusal_error_code),
+            mismatch_field,
+        }
+    }
+
+    /// Whether retrying after refreshing topology can succeed.
+    pub fn is_retriable(&self) -> bool {
+        self.retriable
+    }
+
+    /// HTTP status code returned by the server, if available.
+    pub fn status_code(&self) -> Option<u16> {
+        self.status_code
+    }
+
+    /// Sanitized printable-ASCII error code reported by the server (at most
+    /// 128 bytes), if available.
+    pub fn error_code(&self) -> Option<&str> {
+        self.error_code.as_deref()
+    }
+
+    /// First mismatched binding field name when the refusal resulted from a
+    /// binding comparison mismatch, if available.
+    pub fn mismatch_field(&self) -> Option<&str> {
+        self.mismatch_field.as_deref()
+    }
 }
 
 /// How a token source or token provider classified a failure to supply a
@@ -485,10 +576,22 @@ struct ErrorInner {
     code: ErrorCode,
     msg: String,
     in_doubt: bool,
+    raft_history_fork: bool,
+    discovery_protocol_error: bool,
+    coordinator_tls_error: bool,
+    managed_handshake_refusal: Option<Box<ManagedHandshakeRefusal>>,
     /// A provider's InvalidApiCall stays terminal even when a transport adds
     /// context to its message (notably after a WebSocket upgrade 401).
     #[cfg(feature = "_sender-qwp-ws")]
     terminal_token_provider_failure: bool,
+    /// Set when a managed write `DiscoveryUnavailable` error originated purely
+    /// from a client-side `lookup_fresh` `RequestTimeout` at overall connect
+    /// budget expiry (as opposed to an explicit coordinator unavailability
+    /// refusal/quorum loss). Prevents tail-end budget exhaustion during a retry
+    /// lookup from clobbering an earlier data-plane error (`ConnectTimeout`,
+    /// `SocketError`, etc.).
+    #[cfg(feature = "_sender-qwp-ws")]
+    discovery_lookup_budget_timeout: bool,
     /// Structured OIDC failure details retained across conversion into the
     /// client-wide error type. OIDC-only.
     #[cfg(feature = "_oidc")]
@@ -517,10 +620,16 @@ struct ErrorInner {
     #[cfg(any(feature = "_sender-qwp-ws", feature = "_egress"))]
     ws_http_status: Option<u16>,
     /// The `error` parameter of a `WWW-Authenticate: Bearer` challenge on a
-    /// rejected WebSocket upgrade, sanitized. Decides whether a 401 is worth a
-    /// token refresh (RFC 6750 §3.1).
+    /// rejected WebSocket upgrade, sanitized (and redacted when carrying
+    /// managed-write diagnostics).
     #[cfg(any(feature = "_sender-qwp-ws", feature = "_egress"))]
     bearer_challenge_error: Option<String>,
+    /// Pre-redaction token-refresh eligibility decision for a 401 Bearer
+    /// challenge, kept separate from `bearer_challenge_error` so credential
+    /// redaction of short tokens (e.g. `"token"`) cannot turn an eligible
+    /// `invalid_token` challenge into a non-refreshable error.
+    #[cfg(any(feature = "_sender-qwp-ws", feature = "_egress"))]
+    bearer_challenge_allows_refresh: Option<bool>,
     /// How a token source or provider classified its failure.
     #[cfg(any(
         feature = "_sender-http",
@@ -545,8 +654,14 @@ impl Error {
             code,
             msg: msg.into(),
             in_doubt: false,
+            raft_history_fork: false,
+            discovery_protocol_error: false,
+            coordinator_tls_error: false,
+            managed_handshake_refusal: None,
             #[cfg(feature = "_sender-qwp-ws")]
             terminal_token_provider_failure: false,
+            #[cfg(feature = "_sender-qwp-ws")]
+            discovery_lookup_budget_timeout: false,
             #[cfg(feature = "_oidc")]
             oidc_error: None,
             #[cfg(feature = "_sender-qwp-ws")]
@@ -561,6 +676,8 @@ impl Error {
             ws_http_status: None,
             #[cfg(any(feature = "_sender-qwp-ws", feature = "_egress"))]
             bearer_challenge_error: None,
+            #[cfg(any(feature = "_sender-qwp-ws", feature = "_egress"))]
+            bearer_challenge_allows_refresh: None,
             #[cfg(any(
                 feature = "_sender-http",
                 feature = "_sender-qwp-ws",
@@ -714,6 +831,17 @@ impl Error {
         self.0.terminal_token_provider_failure
     }
 
+    #[cfg(feature = "_sender-qwp-ws")]
+    pub(crate) fn with_discovery_lookup_budget_timeout(mut self) -> Self {
+        self.0.discovery_lookup_budget_timeout = true;
+        self
+    }
+
+    #[cfg(feature = "_sender-qwp-ws")]
+    pub(crate) fn is_discovery_lookup_budget_timeout(&self) -> bool {
+        self.0.discovery_lookup_budget_timeout
+    }
+
     /// Attach the structured OIDC failure that produced this client-wide
     /// error. This preserves device-flow diagnostics for FFI and other generic
     /// error consumers without adding OIDC-specific variants to [`ErrorCode`].
@@ -740,6 +868,75 @@ impl Error {
     pub(crate) fn reclassified<S: Into<String>>(mut self, code: ErrorCode, msg: S) -> Self {
         self.0.code = code;
         self.0.msg = msg.into();
+        if code != ErrorCode::ManagedHandshakeRefused {
+            self.0.managed_handshake_refusal = None;
+        }
+        #[cfg(feature = "_sender-qwp-ws")]
+        if code != ErrorCode::DiscoveryUnavailable {
+            self.0.discovery_lookup_budget_timeout = false;
+        }
+        self
+    }
+
+    /// Whether this error indicates a Raft history fork detected during
+    /// coordinator discovery.
+    #[must_use]
+    pub fn is_raft_history_fork(&self) -> bool {
+        self.0.raft_history_fork
+    }
+
+    /// Structured refusal details for a [`ErrorCode::ManagedHandshakeRefused`]
+    /// error, if present.
+    pub fn managed_handshake_refusal(&self) -> Option<&ManagedHandshakeRefusal> {
+        self.0.managed_handshake_refusal.as_deref()
+    }
+
+    /// Mark this error as a coordinator Raft history fork.
+    ///
+    /// Also sets `discovery_protocol_error` because every Raft history fork is
+    /// a discovery protocol failure.
+    #[allow(dead_code)]
+    pub(crate) fn with_raft_history_fork(mut self) -> Self {
+        self.0.raft_history_fork = true;
+        self.0.discovery_protocol_error = true;
+        self
+    }
+
+    /// Mark this error as a discovery protocol error (distinct from a QuestDB
+    /// data-plane protocol error).
+    #[allow(dead_code)]
+    pub(crate) fn with_discovery_protocol_error(mut self) -> Self {
+        self.0.discovery_protocol_error = true;
+        self
+    }
+
+    /// Whether this error originated as a discovery protocol error.
+    #[allow(dead_code)]
+    pub(crate) fn is_discovery_protocol_error(&self) -> bool {
+        self.0.discovery_protocol_error
+    }
+
+    /// Mark this error as a coordinator TLS error (distinct from a QuestDB
+    /// data-plane TLS error).
+    #[allow(dead_code)]
+    pub(crate) fn with_coordinator_tls_error(mut self) -> Self {
+        self.0.coordinator_tls_error = true;
+        self
+    }
+
+    /// Whether this error originated on the coordinator TLS plane.
+    #[allow(dead_code)]
+    pub(crate) fn is_coordinator_tls_error(&self) -> bool {
+        self.0.coordinator_tls_error
+    }
+
+    /// Attach structured refusal details for a managed handshake refusal.
+    #[allow(dead_code)]
+    pub(crate) fn with_managed_handshake_refusal(
+        mut self,
+        refusal: ManagedHandshakeRefusal,
+    ) -> Self {
+        self.0.managed_handshake_refusal = Some(Box::new(refusal));
         self
     }
 
@@ -847,15 +1044,31 @@ impl Error {
         self
     }
 
+    /// Record the pre-redaction token-refresh decision for a 401 Bearer
+    /// challenge so redaction of the diagnostic `bearer_challenge_error`
+    /// text cannot suppress a valid `invalid_token` refresh.
+    #[cfg(feature = "_sender-qwp-ws")]
+    pub(crate) fn with_bearer_challenge_allows_refresh(mut self, allows_refresh: bool) -> Self {
+        self.0.bearer_challenge_allows_refresh = Some(allows_refresh);
+        self
+    }
+
+    #[cfg(all(test, any(feature = "_sender-qwp-ws", feature = "_egress")))]
+    pub(crate) fn bearer_challenge_error(&self) -> Option<&str> {
+        self.0.bearer_challenge_error.as_deref()
+    }
+
     /// Whether a 401 on a WebSocket upgrade is worth a token refresh: there is
     /// no Bearer challenge with an `error` parameter, or its error is
     /// `invalid_token` (design/qwp-token-provider-spec.md §8.2).
     #[cfg(any(feature = "_sender-qwp-ws", feature = "_egress"))]
     pub(crate) fn upgrade_401_allows_token_refresh(&self) -> bool {
         self.ws_http_status() == Some(401)
-            && crate::token_provider::bearer_challenge::allows_token_refresh(
-                self.0.bearer_challenge_error.as_deref(),
-            )
+            && self.0.bearer_challenge_allows_refresh.unwrap_or_else(|| {
+                crate::token_provider::bearer_challenge::allows_token_refresh(
+                    self.0.bearer_challenge_error.as_deref(),
+                )
+            })
     }
 
     /// Get the error code (category) of this error.
@@ -1053,8 +1266,183 @@ mod tests {
                 ErrorCode::StoreResendRequired => {}
                 ErrorCode::SymbolDictFull => {}
                 ErrorCode::FlushAborted => {}
+                ErrorCode::DiscoveryUnavailable => {}
+                ErrorCode::DiscoveryRefused => {}
+                ErrorCode::NoEligibleServer => {}
+                ErrorCode::ManagedHandshakeRefused => {}
             }
         }
         let _ = _exhaustive;
+    }
+
+    #[test]
+    fn all_44_error_codes_are_distinct() {
+        use std::collections::HashSet;
+
+        let all = [
+            ErrorCode::CouldNotResolveAddr,
+            ErrorCode::InvalidApiCall,
+            ErrorCode::SocketError,
+            ErrorCode::ConnectTimeout,
+            ErrorCode::InvalidUtf8,
+            ErrorCode::InvalidName,
+            ErrorCode::InvalidTimestamp,
+            ErrorCode::AuthError,
+            ErrorCode::TlsError,
+            ErrorCode::HttpNotSupported,
+            ErrorCode::ServerFlushError,
+            ErrorCode::ConfigError,
+            ErrorCode::ArrayError,
+            ErrorCode::ProtocolVersionError,
+            ErrorCode::InvalidDecimal,
+            ErrorCode::ServerRejection,
+            ErrorCode::ArrowUnsupportedColumnKind,
+            ErrorCode::ArrowIngest,
+            ErrorCode::FailoverRetry,
+            ErrorCode::RoleMismatch,
+            ErrorCode::HandshakeError,
+            ErrorCode::UnsupportedServer,
+            ErrorCode::ProtocolError,
+            ErrorCode::InvalidBind,
+            ErrorCode::ServerSchemaMismatch,
+            ErrorCode::ServerParseError,
+            ErrorCode::ServerInternalError,
+            ErrorCode::ServerSecurityError,
+            ErrorCode::LimitExceeded,
+            ErrorCode::ServerLimitExceeded,
+            ErrorCode::Cancelled,
+            ErrorCode::QueryTimeout,
+            ErrorCode::FailoverWouldDuplicate,
+            ErrorCode::SchemaDrift,
+            ErrorCode::NoSchema,
+            ErrorCode::ArrowExport,
+            ErrorCode::BatchTooLarge,
+            ErrorCode::StoreResendRequired,
+            ErrorCode::SymbolDictFull,
+            ErrorCode::FlushAborted,
+            ErrorCode::DiscoveryUnavailable,
+            ErrorCode::DiscoveryRefused,
+            ErrorCode::NoEligibleServer,
+            ErrorCode::ManagedHandshakeRefused,
+        ];
+        assert_eq!(all.len(), 44);
+        let unique: HashSet<ErrorCode> = all.into_iter().collect();
+        assert_eq!(unique.len(), 44);
+    }
+
+    #[test]
+    fn discovery_provenance_flags_default_false_and_set_independently() {
+        let plain = Error::new(ErrorCode::ProtocolError, "plain");
+        assert!(!plain.is_raft_history_fork());
+        assert!(!plain.is_discovery_protocol_error());
+        assert!(!plain.is_coordinator_tls_error());
+        assert!(plain.managed_handshake_refusal().is_none());
+
+        let proto =
+            Error::new(ErrorCode::ProtocolError, "bad wire").with_discovery_protocol_error();
+        assert!(!proto.is_raft_history_fork());
+        assert!(proto.is_discovery_protocol_error());
+        assert!(!proto.is_coordinator_tls_error());
+
+        let fork = Error::new(ErrorCode::ProtocolError, "fork detected").with_raft_history_fork();
+        assert!(fork.is_raft_history_fork());
+        assert!(fork.is_discovery_protocol_error());
+        assert!(!fork.is_coordinator_tls_error());
+
+        let tls = Error::new(ErrorCode::TlsError, "coord tls").with_coordinator_tls_error();
+        assert!(!tls.is_raft_history_fork());
+        assert!(!tls.is_discovery_protocol_error());
+        assert!(tls.is_coordinator_tls_error());
+    }
+
+    #[test]
+    fn managed_handshake_refusal_sanitizes_and_exposes_fields() {
+        let exact_128 = "A".repeat(128);
+        let refusal = ManagedHandshakeRefusal::new(
+            true,
+            Some(421),
+            Some(exact_128.clone()),
+            Some("epoch".to_string()),
+        );
+        assert!(refusal.is_retriable());
+        assert_eq!(refusal.status_code(), Some(421));
+        assert_eq!(refusal.error_code(), Some(exact_128.as_str()));
+        assert_eq!(refusal.mismatch_field(), Some("epoch"));
+
+        let overlong = format!("{}Z", "B".repeat(128));
+        let truncated = ManagedHandshakeRefusal::new(false, Some(409), Some(overlong), None);
+        assert!(!truncated.is_retriable());
+        assert_eq!(truncated.status_code(), Some(409));
+        assert_eq!(truncated.error_code(), Some("B".repeat(128).as_str()));
+        assert_eq!(truncated.mismatch_field(), None);
+
+        let dirty = ManagedHandshakeRefusal::new(
+            true,
+            None,
+            Some("  STALE\r\n\x00\x1b_EPOCH\u{00E9}\x7f  ".to_string()),
+            Some("grant.order".to_string()),
+        );
+        assert_eq!(dirty.error_code(), Some("STALE_EPOCH"));
+        assert!(
+            dirty
+                .error_code()
+                .unwrap()
+                .bytes()
+                .all(|b| (0x20..=0x7E).contains(&b))
+        );
+
+        let empty_after_sanitize = ManagedHandshakeRefusal::new(
+            false,
+            Some(403),
+            Some(" \r\n\t\x00\x7f ".to_string()),
+            None,
+        );
+        assert_eq!(empty_after_sanitize.error_code(), None);
+    }
+
+    #[test]
+    fn reclassified_preserves_provenance_flags_and_clears_refusal_when_code_changes() {
+        let refusal = ManagedHandshakeRefusal::new(
+            true,
+            Some(421),
+            Some("STALE_BINDING".to_string()),
+            Some("endpoint_revision".to_string()),
+        );
+        let err = Error::new(ErrorCode::ManagedHandshakeRefused, "initial")
+            .with_raft_history_fork()
+            .with_coordinator_tls_error()
+            .with_managed_handshake_refusal(refusal.clone());
+
+        assert_eq!(err.code(), ErrorCode::ManagedHandshakeRefused);
+        assert_eq!(err.managed_handshake_refusal(), Some(&refusal));
+
+        // Reclassifying while staying ManagedHandshakeRefused preserves the refusal payload.
+        let same_code = err
+            .clone()
+            .reclassified(ErrorCode::ManagedHandshakeRefused, "with endpoint context");
+        assert_eq!(same_code.code(), ErrorCode::ManagedHandshakeRefused);
+        assert_eq!(same_code.msg(), "with endpoint context");
+        assert_eq!(same_code.managed_handshake_refusal(), Some(&refusal));
+        assert!(same_code.is_raft_history_fork());
+        assert!(same_code.is_discovery_protocol_error());
+        assert!(same_code.is_coordinator_tls_error());
+
+        // Reclassifying to any other ErrorCode clears managed_handshake_refusal while keeping
+        // all three boolean provenance flags.
+        for target_code in [
+            ErrorCode::SocketError,
+            ErrorCode::ProtocolError,
+            ErrorCode::DiscoveryUnavailable,
+            ErrorCode::DiscoveryRefused,
+            ErrorCode::NoEligibleServer,
+        ] {
+            let other = err.clone().reclassified(target_code, "reclassified");
+            assert_eq!(other.code(), target_code);
+            assert_eq!(other.msg(), "reclassified");
+            assert_eq!(other.managed_handshake_refusal(), None);
+            assert!(other.is_raft_history_fork());
+            assert!(other.is_discovery_protocol_error());
+            assert!(other.is_coordinator_tls_error());
+        }
     }
 }

@@ -1644,6 +1644,9 @@ public:
      *
      * For testing, consider specifying a path to a `.pem` file instead via
      * the `tls_roots` setting.
+     *
+     * Disabling verification is always rejected for `wss::discovery=...`
+     * configs.
      */
     opts& tls_verify(bool verify)
     {
@@ -1772,10 +1775,12 @@ public:
     }
 
     /**
-     * Additional time to wait on top of that calculated from the minimum
-     * throughput. This accounts for the fixed latency of the HTTP
-     * request-response roundtrip. The value is in milliseconds, and the default
-     * is 10 seconds.
+     * Set the request timeout in milliseconds.
+     *
+     * For ILP over HTTP this is the additional time to wait on top of that
+     * calculated from `request_min_throughput` (default: 10 seconds).
+     * For QWP over WebSocket (`ws::` / `wss::`) this sets the per-request
+     * socket and sync timeout (default: 30 seconds).
      *
      * See also: `request_min_throughput()`
      */

@@ -25,10 +25,12 @@
 //! Borrowed-handle types for the column-major sender.
 
 use std::fmt::{self, Debug, Formatter};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::ErrorCode;
+use crate::discovery::Binding;
 use crate::ingress::AckLevel;
 use crate::ingress::QwpWsSenderError;
 use crate::ingress::buffer::{
@@ -40,7 +42,7 @@ use crate::ingress::sender::effective_hard_frame_cap;
 use crate::ingress::sender::qwp_ws::{
     QwpWsFlushError, SyncQwpWsHandlerState, flush_qwp_ws_pooled, publish_qwp_ws_payload_background,
     qwp_ws_acked_fsn_background, qwp_ws_begin_close_background, qwp_ws_check_error_background,
-    qwp_ws_drain_to_deadline_background, qwp_ws_has_aborted_flush_background,
+    qwp_ws_drain_to_deadline_for_drop_background, qwp_ws_has_aborted_flush_background,
     qwp_ws_is_terminal_background, qwp_ws_not_in_frames_hint, qwp_ws_ok_fsn_background,
     qwp_ws_poll_sender_error_background, qwp_ws_poll_sender_error_notification_background,
     qwp_ws_progress_generation_background, qwp_ws_published_fsn_background,
@@ -568,11 +570,13 @@ impl PooledSenderCore {
     }
 
     /// Block until the store-and-forward queue has delivered every published
-    /// frame, or `deadline` elapses. `Ok(())` means fully drained (or nothing
-    /// was queued); `Err` means the drain timed out or the transport went
-    /// terminal with frames still undelivered.
-    pub(crate) fn drain_to_deadline(&mut self, deadline: Option<Instant>) -> crate::Result<()> {
-        qwp_ws_drain_to_deadline_background(&mut self.backend.state, deadline)
+    /// frame, or `deadline` elapses, then abort any pending connects because
+    /// the caller is retiring and immediately dropping this sender.
+    pub(crate) fn drain_to_deadline_for_drop(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> crate::Result<()> {
+        qwp_ws_drain_to_deadline_for_drop_background(&mut self.backend.state, deadline)
     }
 
     /// Encode and publish `chunk` into the store-and-forward queue without
@@ -1032,6 +1036,22 @@ impl DirectSenderCore {
         self.backend.conn.endpoint_idx()
     }
 
+    pub(crate) fn close_flush_timeout(&self) -> Duration {
+        self.backend.conn.close_flush_timeout()
+    }
+
+    // Consumed by pooled discovery direct-writer invalidation events in `db.rs`.
+    #[allow(dead_code)]
+    pub(crate) fn discovered_endpoint(&self) -> Option<(&str, &str)> {
+        self.backend.conn.discovered_endpoint()
+    }
+
+    // Consumed by pooled discovery direct-writer invalidation in `db.rs`.
+    #[allow(dead_code)]
+    pub(crate) fn bound_binding(&self) -> Option<&Arc<Binding>> {
+        self.backend.conn.bound_binding()
+    }
+
     pub fn flush(&mut self, chunk: &mut Chunk<'_>) -> Result<()> {
         self.backend
             .flush_inner(chunk, WaitForAck::No)
@@ -1213,13 +1233,25 @@ impl DirectSenderCore {
     pub fn sync(&mut self, ack_level: AckLevel) -> Result<()> {
         self.backend.sync(ack_level)
     }
+
+    pub(crate) fn sync_capped(
+        &mut self,
+        ack_level: AckLevel,
+        max_wait: Option<Duration>,
+    ) -> Result<()> {
+        self.backend.sync_capped(ack_level, max_wait)
+    }
 }
 
 impl DirectColumnBackend {
     fn sync(&mut self, ack_level: AckLevel) -> Result<()> {
+        self.sync_capped(ack_level, None)
+    }
+
+    fn sync_capped(&mut self, ack_level: AckLevel, max_wait: Option<Duration>) -> Result<()> {
         // An ACKing flush of an empty chunk *is* `sync`: it publishes a
         // non-deferred header-only commit frame, then drains to the ack level
-        // (`sync_all_acks`). `sync` is not a data flush, so it must leave the
+        // (`sync_all_acks_capped`). `sync` is not a data flush, so it must leave the
         // deferral state untouched — the next data flush still chooses defer
         // from `first_frame_sent` exactly as before.
         //
@@ -1231,7 +1263,8 @@ impl DirectColumnBackend {
         // delivery-unknown or a blind resend would duplicate that prefix.
         let first_frame_sent = self.first_frame_sent;
         let mut commit_chunk = Chunk::new("");
-        let mut result = self.flush_inner(&mut commit_chunk, WaitForAck::Yes(ack_level));
+        let mut result =
+            self.flush_inner_with_cap(&mut commit_chunk, WaitForAck::Yes(ack_level), max_wait);
         self.first_frame_sent = first_frame_sent;
         if self.commit_since_sync {
             result = result.map_err(deny_retry_after_partial);
@@ -1244,6 +1277,36 @@ impl DirectColumnBackend {
         chunk: &mut Chunk<'_>,
         wait: WaitForAck,
     ) -> std::result::Result<(), FlushFailure> {
+        self.flush_inner_with_cap(chunk, wait, None)
+    }
+
+    fn flush_inner_with_cap(
+        &mut self,
+        chunk: &mut Chunk<'_>,
+        wait: WaitForAck,
+        max_wait: Option<Duration>,
+    ) -> std::result::Result<(), FlushFailure> {
+        // Anchor one monotonic deadline at entry so a caller-supplied close cap
+        // bounds both frame publication (write/flush + slot-ack wait) and final
+        // ACK draining as one budget instead of only the final wait.
+        let cap_budget = max_wait.filter(|d| !d.is_zero());
+        let cap_deadline = cap_budget.and_then(|d| Instant::now().checked_add(d));
+        let remaining_cap =
+            |cap_deadline: Option<Instant>| -> std::result::Result<Option<Duration>, crate::Error> {
+                let Some(dl) = cap_deadline else {
+                    return Ok(None);
+                };
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(error::fmt!(
+                        SocketError,
+                        "QWP/WebSocket close flush budget ({:?}) exceeded",
+                        cap_budget.unwrap_or(Duration::ZERO)
+                    ));
+                }
+                Ok(Some(rem))
+            };
+
         // ACK validation is a preflight: a bad / durable-without-opt-in level
         // is rejected before any encode or write touches caller-owned state.
         // An ACKing flush publishes its data-bearing frame non-deferred and
@@ -1259,13 +1322,16 @@ impl DirectColumnBackend {
             }
         };
 
-        self.conn.try_drain_acks().map_err(direct_not_delivered)?;
+        let preflight_cap = remaining_cap(cap_deadline).map_err(direct_not_delivered)?;
+        self.conn
+            .try_drain_acks_capped(preflight_cap)
+            .map_err(direct_not_delivered)?;
 
         // Whole-chunk fast path: no slicing, no extra allocation. Only when a
         // single frame would exceed the negotiated cap do we fall back to
         // splitting the row range into multiple frames, all but the last
         // deferred so the chunk still commits atomically at one boundary.
-        match self.publish_frame(chunk, None, defer_commit)? {
+        match self.publish_frame_with_cap(chunk, None, defer_commit, cap_deadline, cap_budget)? {
             FrameOutcome::Published => {}
             FrameOutcome::NoSlot(err) => return Err(FlushFailure::NotDelivered(err)),
             FrameOutcome::TooLarge(err) => {
@@ -1274,14 +1340,24 @@ impl DirectColumnBackend {
                     Some(mid) => {
                         let fsn_before_split = self.conn.next_fsn();
                         let mut committed = false;
-                        let mut result = self.publish_split(chunk, 0, mid, true, &mut committed);
+                        let mut result = self.publish_split_with_cap(
+                            chunk,
+                            0,
+                            mid,
+                            true,
+                            &mut committed,
+                            cap_deadline,
+                            cap_budget,
+                        );
                         if result.is_ok() {
-                            result = self.publish_split(
+                            result = self.publish_split_with_cap(
                                 chunk,
                                 mid,
                                 row_count - mid,
                                 defer_commit,
                                 &mut committed,
+                                cap_deadline,
+                                cap_budget,
                             );
                         }
                         if let Err(e) = result {
@@ -1312,9 +1388,18 @@ impl DirectColumnBackend {
         chunk.clear();
 
         if let WaitForAck::Yes(level) = wait {
-            self.conn
-                .sync_all_acks(level)
-                .map_err(direct_delivery_unknown)?;
+            let sync_cap = match remaining_cap(cap_deadline) {
+                Ok(rem) => rem,
+                Err(err) => {
+                    self.conn.mark_must_close();
+                    return Err(direct_delivery_unknown(err));
+                }
+            };
+            match sync_cap {
+                Some(_) => self.conn.sync_all_acks_capped(level, sync_cap),
+                None => self.conn.sync_all_acks(level),
+            }
+            .map_err(direct_delivery_unknown)?;
             self.commit_since_sync = false;
         }
         Ok(())
@@ -1325,11 +1410,13 @@ impl DirectColumnBackend {
     /// splitting. Returns [`FrameOutcome::TooLarge`] (nothing on the wire, dict
     /// rolled back) when the frame exceeds the cap so the caller can split;
     /// every other failure is a terminal [`FlushFailure`].
-    fn publish_frame(
+    fn publish_frame_with_cap(
         &mut self,
         chunk: &Chunk<'_>,
         range: Option<(usize, usize)>,
         defer_commit: bool,
+        cap_deadline: Option<Instant>,
+        cap_budget: Option<Duration>,
     ) -> std::result::Result<FrameOutcome, FlushFailure> {
         if defer_commit && !self.conn.has_sync_commit_slot() {
             return Ok(FrameOutcome::NoSlot(error::fmt!(
@@ -1340,31 +1427,64 @@ impl DirectColumnBackend {
         }
 
         if self.conn.at_in_flight_cap() {
+            let slot_cap = match cap_deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        self.conn.mark_must_close();
+                        return Err(direct_not_delivered(error::fmt!(
+                            SocketError,
+                            "QWP/WebSocket close flush budget ({:?}) exceeded",
+                            cap_budget.unwrap_or(Duration::ZERO)
+                        )));
+                    }
+                    Some(rem)
+                }
+                None => None,
+            };
             self.conn
-                .drain_one_ack_blocking()
+                .drain_one_ack_blocking_capped(slot_cap)
                 .map_err(direct_not_delivered)?;
         }
 
+        let io_cap = match cap_deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    self.conn.mark_must_close();
+                    return Err(direct_not_delivered(error::fmt!(
+                        SocketError,
+                        "QWP/WebSocket close flush budget ({:?}) exceeded",
+                        cap_budget.unwrap_or(Duration::ZERO)
+                    )));
+                }
+                Some(rem)
+            }
+            None => None,
+        };
+
         let dict_mark = self.symbol_dict.mark();
-        let result = self.conn.publish_qwp(|out| match range {
-            None => encoder::encode_chunk_into(
-                out,
-                chunk,
-                &mut self.symbol_dict,
-                &mut self.scratch,
-                defer_commit,
-            ),
-            Some((offset, count)) => {
-                let view = unsafe { chunk.slice_rows(offset, count) };
-                encoder::encode_chunk_into(
+        let result = self
+            .conn
+            .publish_qwp_with_timeout(io_cap, |out| match range {
+                None => encoder::encode_chunk_into(
                     out,
-                    &view,
+                    chunk,
                     &mut self.symbol_dict,
                     &mut self.scratch,
                     defer_commit,
-                )
-            }
-        });
+                ),
+                Some((offset, count)) => {
+                    let view = unsafe { chunk.slice_rows(offset, count) };
+                    encoder::encode_chunk_into(
+                        out,
+                        &view,
+                        &mut self.symbol_dict,
+                        &mut self.scratch,
+                        defer_commit,
+                    )
+                }
+            });
 
         match result {
             Ok(published) => {
@@ -1430,45 +1550,84 @@ impl DirectColumnBackend {
     /// the range whenever a frame is still too large. The prefix half is always
     /// deferred; the tail half inherits `defer_commit` so the original commit
     /// boundary lands on the very last frame.
-    fn publish_split(
+    #[allow(clippy::too_many_arguments)]
+    fn publish_split_with_cap(
         &mut self,
         chunk: &Chunk<'_>,
         row_offset: usize,
         row_count: usize,
         defer_commit: bool,
         committed: &mut bool,
+        cap_deadline: Option<Instant>,
+        cap_budget: Option<Duration>,
     ) -> std::result::Result<(), FlushFailure> {
-        let outcome =
-            match self.publish_frame(chunk, Some((row_offset, row_count)), defer_commit)? {
-                FrameOutcome::NoSlot(_) => {
-                    // The deferred window filled mid-split. The extra frames are
-                    // an internal detail the caller cannot budget for, so commit
-                    // the published prefix to drain the window and retry this
-                    // range — rows are split whole, so the early-committed prefix
-                    // rows are complete.
-                    self.sync(AckLevel::Ok)
-                        .map_err(FlushFailure::DeliveryUnknown)?;
-                    // The prefix is now committed on the server: a later failure
-                    // anywhere in this split must not report the whole chunk as
-                    // safe to blind-retry (it would duplicate this prefix).
-                    *committed = true;
-                    self.commit_since_sync = true;
-                    self.publish_frame(chunk, Some((row_offset, row_count)), defer_commit)?
-                }
-                outcome => outcome,
-            };
+        let outcome = match self.publish_frame_with_cap(
+            chunk,
+            Some((row_offset, row_count)),
+            defer_commit,
+            cap_deadline,
+            cap_budget,
+        )? {
+            FrameOutcome::NoSlot(_) => {
+                // The deferred window filled mid-split. The extra frames are
+                // an internal detail the caller cannot budget for, so commit
+                // the published prefix to drain the window and retry this
+                // range — rows are split whole, so the early-committed prefix
+                // rows are complete.
+                let sync_cap = match cap_deadline {
+                    Some(dl) => {
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            self.conn.mark_must_close();
+                            return Err(FlushFailure::DeliveryUnknown(error::fmt!(
+                                SocketError,
+                                "QWP/WebSocket close flush budget ({:?}) exceeded",
+                                cap_budget.unwrap_or(Duration::ZERO)
+                            )));
+                        }
+                        Some(rem)
+                    }
+                    None => None,
+                };
+                self.sync_capped(AckLevel::Ok, sync_cap)
+                    .map_err(FlushFailure::DeliveryUnknown)?;
+                // The prefix is now committed on the server: a later failure
+                // anywhere in this split must not report the whole chunk as
+                // safe to blind-retry (it would duplicate this prefix).
+                *committed = true;
+                self.commit_since_sync = true;
+                self.publish_frame_with_cap(
+                    chunk,
+                    Some((row_offset, row_count)),
+                    defer_commit,
+                    cap_deadline,
+                    cap_budget,
+                )?
+            }
+            outcome => outcome,
+        };
         match outcome {
             FrameOutcome::Published => Ok(()),
             FrameOutcome::NoSlot(err) => Err(FlushFailure::NotDelivered(err)),
             FrameOutcome::TooLarge(err) => match split_mid(row_count) {
                 Some(mid) => {
-                    self.publish_split(chunk, row_offset, mid, true, committed)?;
-                    self.publish_split(
+                    self.publish_split_with_cap(
+                        chunk,
+                        row_offset,
+                        mid,
+                        true,
+                        committed,
+                        cap_deadline,
+                        cap_budget,
+                    )?;
+                    self.publish_split_with_cap(
                         chunk,
                         row_offset + mid,
                         row_count - mid,
                         defer_commit,
                         committed,
+                        cap_deadline,
+                        cap_budget,
                     )
                 }
                 None => Err(direct_not_delivered(err)),

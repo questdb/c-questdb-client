@@ -43,21 +43,25 @@
 //! `rustls::RootCertStore::add_parsable_certificates`, mirroring the
 //! PEM path.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 
 use rustls_pki_types::CertificateDer;
+use zeroize::Zeroizing;
 
-/// Outcome of [`load_truststore_certs`]: DER-encoded trusted root
-/// certificates, ready for `RootCertStore::add_parsable_certificates`.
+/// Upper bound on truststore size (8 MiB), matching the bounded TLS root cap.
+pub(crate) const MAX_TRUSTSTORE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Outcome of [`load_truststore_certs`] and [`load_truststore_certs_from_bytes`]:
+/// DER-encoded trusted root certificates, ready for
+/// `RootCertStore::add_parsable_certificates`.
 pub(crate) type LoadedCerts = Vec<CertificateDer<'static>>;
 
-/// Error returned by the loader. The transport-specific wrappers
-/// (ingress, egress) convert this into their own error types — the
-/// loader stays format-aware but transport-agnostic.
+/// Error returned by the loader. Raw file paths are never stored or formatted
+/// so diagnostics remain safe to surface in logs and FFI errors.
 #[derive(Debug)]
 pub(crate) struct KeystoreError {
-    pub path: PathBuf,
     pub kind: KeystoreErrorKind,
 }
 
@@ -65,6 +69,8 @@ pub(crate) struct KeystoreError {
 pub(crate) enum KeystoreErrorKind {
     /// Failed to open or read the file (path missing, permission, etc).
     Io(std::io::Error),
+    /// Input exceeded [`MAX_TRUSTSTORE_BYTES`].
+    TooLarge { max_bytes: usize },
     /// First bytes are neither `0xFEEDFEED` (JKS) nor `0x30` (PKCS#12).
     UnknownFormat,
     /// JKS magic matched but parsing failed (bad password, truncated
@@ -84,93 +90,163 @@ impl std::fmt::Display for KeystoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
             KeystoreErrorKind::Io(e) => {
-                write!(f, "Could not open tls_roots {:?}: {}", self.path, e)
+                write!(f, "Could not open tls_roots: {}", e)
             }
+            KeystoreErrorKind::TooLarge { max_bytes } => write!(
+                f,
+                "tls_roots exceeds maximum supported size of {} bytes",
+                max_bytes
+            ),
             KeystoreErrorKind::UnknownFormat => write!(
                 f,
-                "tls_roots {:?} is not a recognised keystore (expected JKS magic 0xFEEDFEED \
-                 or PKCS#12 ASN.1 SEQUENCE prefix 0x30)",
-                self.path
+                "tls_roots is not a recognised keystore (expected JKS magic 0xFEEDFEED \
+                 or PKCS#12 ASN.1 SEQUENCE prefix 0x30)"
             ),
             KeystoreErrorKind::JksParse(msg) => write!(
                 f,
-                "Failed to parse JKS tls_roots {:?}: {} \
+                "Failed to parse JKS tls_roots: {} \
                  (wrong password, truncated, or unsupported version?)",
-                self.path, msg
+                msg
             ),
             KeystoreErrorKind::Pkcs12Parse(msg) => write!(
                 f,
-                "Failed to parse PKCS#12 tls_roots {:?}: {} \
+                "Failed to parse PKCS#12 tls_roots: {} \
                  (wrong password, truncated, or unsupported algorithm?)",
-                self.path, msg
+                msg
             ),
             KeystoreErrorKind::NoTrustedCerts => write!(
                 f,
-                "tls_roots {:?} contains no trusted-certificate entries — \
-                 a trust store with only private keys is not usable",
-                self.path
+                "tls_roots contains no trusted-certificate entries - \
+                 a trust store with only private keys is not usable"
             ),
         }
     }
 }
 
-/// Load all trusted-certificate entries from a JKS or PKCS#12
-/// keystore, returning their DER bytes.
+/// Load all trusted-certificate entries from a bounded in-memory JKS or PKCS#12
+/// truststore slice, returning their DER bytes.
 ///
 /// Auto-detects the format by the first 4 bytes:
 /// - `0xFEEDFEED` (big-endian): JKS — parsed via `jks` crate.
 /// - `0x30`: ASN.1 SEQUENCE — PKCS#12, parsed via `p12-keystore`.
 ///
-/// The password unlocks the file (verifies the JKS HMAC digest /
-/// the PKCS#12 MAC). Private-key entries inside the file are silently
-/// ignored — this is the trust-store half of the Java
-/// `KeyStore.getInstance(...).load(...)` flow.
-pub(crate) fn load_truststore_certs(
-    path: &Path,
+/// Rejects slices larger than [`MAX_TRUSTSTORE_BYTES`]. Private-key entries are
+/// ignored; only trusted-certificate entries are returned.
+pub(crate) fn load_truststore_certs_from_bytes(
+    data: &[u8],
     password: &str,
 ) -> std::result::Result<LoadedCerts, KeystoreError> {
-    let buf = fs::read(path).map_err(|e| KeystoreError {
-        path: path.to_path_buf(),
-        kind: KeystoreErrorKind::Io(e),
-    })?;
-
-    if buf.len() < 4 {
+    if data.len() > MAX_TRUSTSTORE_BYTES {
         return Err(KeystoreError {
-            path: path.to_path_buf(),
+            kind: KeystoreErrorKind::TooLarge {
+                max_bytes: MAX_TRUSTSTORE_BYTES,
+            },
+        });
+    }
+
+    if data.len() < 4 {
+        return Err(KeystoreError {
             kind: KeystoreErrorKind::UnknownFormat,
         });
     }
 
-    let magic = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let magic = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
     let certs = if magic == 0xFEED_FEED {
-        load_jks(path, &buf, password)?
-    } else if buf[0] == 0x30 {
-        load_pkcs12(path, &buf, password)?
+        load_jks(data, password)?
+    } else if data[0] == 0x30 {
+        load_pkcs12(data, password)?
     } else {
         return Err(KeystoreError {
-            path: path.to_path_buf(),
             kind: KeystoreErrorKind::UnknownFormat,
         });
     };
 
     if certs.is_empty() {
         return Err(KeystoreError {
-            path: path.to_path_buf(),
             kind: KeystoreErrorKind::NoTrustedCerts,
         });
     }
     Ok(certs)
 }
 
-fn load_jks(
+/// Appends `src` to `buf` without letting `Vec` reallocate and free an unzeroized backing buffer.
+fn append_zeroizing(buf: &mut Zeroizing<Vec<u8>>, src: &[u8], max_bytes: usize) {
+    let required = buf.len().saturating_add(src.len());
+    if required > buf.capacity() {
+        let new_cap = buf
+            .capacity()
+            .saturating_mul(2)
+            .min(max_bytes)
+            .max(required);
+        let mut grown = Zeroizing::new(Vec::with_capacity(new_cap));
+        grown.extend_from_slice(buf);
+        grown.extend_from_slice(src);
+        // Replacing `*buf` drops the previous `Zeroizing<Vec<u8>>`, zeroing its bytes before free.
+        *buf = grown;
+    } else {
+        buf.extend_from_slice(src);
+    }
+}
+
+/// Load all trusted-certificate entries from a JKS or PKCS#12
+/// keystore file, returning their DER bytes.
+///
+/// Reads at most [`MAX_TRUSTSTORE_BYTES`] into a zeroizing buffer without
+/// leaving unzeroized copies across reallocations before delegating to
+/// [`load_truststore_certs_from_bytes`].
+pub(crate) fn load_truststore_certs(
     path: &Path,
-    data: &[u8],
     password: &str,
 ) -> std::result::Result<LoadedCerts, KeystoreError> {
+    let file = File::open(path).map_err(|e| KeystoreError {
+        kind: KeystoreErrorKind::Io(e),
+    })?;
+    let initial_cap = file
+        .metadata()
+        .ok()
+        .and_then(|meta| usize::try_from(meta.len()).ok())
+        .unwrap_or(0)
+        .min(MAX_TRUSTSTORE_BYTES)
+        .min(64 * 1024);
+    let mut buf = Zeroizing::new(Vec::with_capacity(initial_cap));
+    let mut chunk = Zeroizing::new([0u8; 8192]);
+    let limit = (MAX_TRUSTSTORE_BYTES as u64).saturating_add(1);
+    let mut reader = file.take(limit);
+
+    loop {
+        match reader.read(&mut chunk[..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                let next_len = buf.len().checked_add(n).ok_or(KeystoreError {
+                    kind: KeystoreErrorKind::TooLarge {
+                        max_bytes: MAX_TRUSTSTORE_BYTES,
+                    },
+                })?;
+                if next_len > MAX_TRUSTSTORE_BYTES {
+                    return Err(KeystoreError {
+                        kind: KeystoreErrorKind::TooLarge {
+                            max_bytes: MAX_TRUSTSTORE_BYTES,
+                        },
+                    });
+                }
+                append_zeroizing(&mut buf, &chunk[..n], MAX_TRUSTSTORE_BYTES);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(KeystoreError {
+                    kind: KeystoreErrorKind::Io(e),
+                });
+            }
+        }
+    }
+
+    load_truststore_certs_from_bytes(&buf, password)
+}
+
+fn load_jks(data: &[u8], password: &str) -> std::result::Result<LoadedCerts, KeystoreError> {
     let mut ks = jks::KeyStore::new();
     ks.load(data, password.as_bytes())
         .map_err(|e| KeystoreError {
-            path: path.to_path_buf(),
             kind: KeystoreErrorKind::JksParse(e.to_string()),
         })?;
 
@@ -182,7 +258,6 @@ fn load_jks(
         let entry = ks
             .get_trusted_certificate_entry(&alias)
             .map_err(|e| KeystoreError {
-                path: path.to_path_buf(),
                 kind: KeystoreErrorKind::JksParse(e.to_string()),
             })?;
         out.push(CertificateDer::from(entry.certificate.content));
@@ -190,13 +265,8 @@ fn load_jks(
     Ok(out)
 }
 
-fn load_pkcs12(
-    path: &Path,
-    data: &[u8],
-    password: &str,
-) -> std::result::Result<LoadedCerts, KeystoreError> {
+fn load_pkcs12(data: &[u8], password: &str) -> std::result::Result<LoadedCerts, KeystoreError> {
     let ks = p12_keystore::KeyStore::from_pkcs12(data, password).map_err(|e| KeystoreError {
-        path: path.to_path_buf(),
         kind: KeystoreErrorKind::Pkcs12Parse(e.to_string()),
     })?;
 
@@ -314,5 +384,154 @@ mod tests {
         let certs = load_truststore_certs(&path, "changeit").unwrap();
         assert_eq!(certs.len(), 1);
         assert_eq!(certs[0].as_ref(), ca_der_bytes.as_slice());
+
+        // Bounded slice loader matches file loader identically.
+        let raw = std::fs::read(&path).unwrap();
+        let slice_certs = load_truststore_certs_from_bytes(&raw, "changeit").unwrap();
+        assert_eq!(slice_certs.len(), 1);
+        assert_eq!(slice_certs[0].as_ref(), ca_der_bytes.as_slice());
+    }
+
+    #[test]
+    fn pkcs12_truststore_round_trip_and_path_redaction() {
+        use rustls_pki_types::CertificateDer;
+        use rustls_pki_types::pem::PemObject;
+
+        let mut ca_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        ca_path.pop();
+        ca_path.push("tls_certs");
+        ca_path.push("server_rootCA.pem");
+        let pem_bytes = std::fs::read(&ca_path).unwrap();
+        let ca_der = CertificateDer::pem_slice_iter(&pem_bytes)
+            .next()
+            .unwrap()
+            .unwrap();
+        let ca_der_bytes: Vec<u8> = ca_der.as_ref().to_vec();
+
+        let mut ks = p12_keystore::KeyStore::new();
+        let p12_cert = p12_keystore::Certificate::from_der(&ca_der_bytes).unwrap();
+        ks.add_entry("ca", p12_keystore::KeyStoreEntry::Certificate(p12_cert));
+        let p12_bytes = ks.writer("p12secret").write().unwrap();
+
+        let certs = load_truststore_certs_from_bytes(&p12_bytes, "p12secret").unwrap();
+        assert_eq!(certs.len(), 1);
+        assert_eq!(certs[0].as_ref(), ca_der_bytes.as_slice());
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret_dir = dir.path().join("tenant-secret-42");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let p12_path = secret_dir.join("prod-truststore.p12");
+        std::fs::write(&p12_path, &p12_bytes).unwrap();
+
+        let err = load_truststore_certs(&p12_path, "wrong-pwd").unwrap_err();
+        assert!(matches!(err.kind, KeystoreErrorKind::Pkcs12Parse(_)));
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(!display.contains("tenant-secret-42"), "{display}");
+        assert!(!display.contains("prod-truststore.p12"), "{display}");
+        assert!(!display.contains("wrong-pwd"), "{display}");
+        assert!(!debug.contains("tenant-secret-42"), "{debug}");
+    }
+
+    #[test]
+    fn errors_redact_paths_across_pem_jks_missing_and_empty_keystores() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret_dir = dir.path().join("private-vault-99");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+
+        // Missing file
+        let missing = secret_dir.join("missing.jks");
+        let err = load_truststore_certs(&missing, "pwd").unwrap_err();
+        assert!(matches!(err.kind, KeystoreErrorKind::Io(_)));
+        assert!(!err.to_string().contains("private-vault-99"), "{err}");
+        assert!(!err.to_string().contains("missing.jks"), "{err}");
+
+        // PEM file passed to keystore loader -> UnknownFormat, path redacted
+        let pem_path = secret_dir.join("roots.pem");
+        std::fs::write(
+            &pem_path,
+            b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let err = load_truststore_certs(&pem_path, "pwd").unwrap_err();
+        assert!(matches!(err.kind, KeystoreErrorKind::UnknownFormat));
+        assert!(!err.to_string().contains("private-vault-99"), "{err}");
+        assert!(!err.to_string().contains("roots.pem"), "{err}");
+
+        // Bad JKS file -> JksParse, path redacted
+        let jks_path = secret_dir.join("corrupt.jks");
+        std::fs::write(
+            &jks_path,
+            [
+                0xFE, 0xED, 0xFE, 0xED, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+            ],
+        )
+        .unwrap();
+        let err = load_truststore_certs(&jks_path, "pwd").unwrap_err();
+        assert!(matches!(err.kind, KeystoreErrorKind::JksParse(_)));
+        assert!(!err.to_string().contains("private-vault-99"), "{err}");
+        assert!(!err.to_string().contains("corrupt.jks"), "{err}");
+
+        // Empty JKS (no trusted certificates) -> NoTrustedCerts, path redacted
+        let empty_ks = jks::KeyStore::new();
+        let empty_jks_path = secret_dir.join("empty-trust.jks");
+        {
+            let mut out = std::fs::File::create(&empty_jks_path).unwrap();
+            empty_ks.store(&mut out, b"changeit").unwrap();
+        }
+        let err = load_truststore_certs(&empty_jks_path, "changeit").unwrap_err();
+        assert!(matches!(err.kind, KeystoreErrorKind::NoTrustedCerts));
+        assert!(!err.to_string().contains("private-vault-99"), "{err}");
+        assert!(!err.to_string().contains("empty-trust.jks"), "{err}");
+    }
+
+    #[test]
+    fn bounded_slice_loader_rejects_oversized_input() {
+        let oversized = vec![0x30u8; MAX_TRUSTSTORE_BYTES + 1];
+        let err = load_truststore_certs_from_bytes(&oversized, "x").unwrap_err();
+        assert!(matches!(
+            err.kind,
+            KeystoreErrorKind::TooLarge {
+                max_bytes: MAX_TRUSTSTORE_BYTES
+            }
+        ));
+    }
+
+    #[test]
+    fn on_disk_oversized_file_rejected_as_too_large_with_path_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret_dir = dir.path().join("oversized-vault-secret");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let oversized_path = secret_dir.join("huge.p12");
+        let file = std::fs::File::create(&oversized_path).unwrap();
+        file.set_len((MAX_TRUSTSTORE_BYTES as u64) + 1).unwrap();
+
+        let err = load_truststore_certs(&oversized_path, "x").unwrap_err();
+        assert!(
+            matches!(
+                err.kind,
+                KeystoreErrorKind::TooLarge {
+                    max_bytes: MAX_TRUSTSTORE_BYTES
+                }
+            ),
+            "got: {:?}",
+            err.kind
+        );
+        let msg = err.to_string();
+        assert!(!msg.contains("oversized-vault-secret"), "{msg}");
+        assert!(!msg.contains("huge.p12"), "{msg}");
+    }
+
+    #[test]
+    fn append_zeroizing_grows_without_losing_bytes() {
+        let mut buf = Zeroizing::new(Vec::with_capacity(4));
+        let mut expected = Vec::new();
+        for i in 0u8..32 {
+            let chunk = [i; 7];
+            append_zeroizing(&mut buf, &chunk, 256);
+            expected.extend_from_slice(&chunk);
+            assert!(buf.capacity() <= 256);
+        }
+        assert_eq!(buf.as_slice(), expected.as_slice());
     }
 }

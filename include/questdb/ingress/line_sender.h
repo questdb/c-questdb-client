@@ -396,6 +396,22 @@ typedef enum line_sender_error_code
      *  tell by code a flush that stopped part way from a failure of the
      *  connection. */
     line_sender_error_flush_aborted = 39,
+
+    /** Coordinator discovery could not reach quorum or obtain a usable
+     *  topology snapshot within the timeout. Transient and retryable. */
+    line_sender_error_discovery_unavailable = 40,
+
+    /** The coordinator refused the discovery request or authentication.
+     *  Non-retryable configuration, policy, or authentication refusal. */
+    line_sender_error_discovery_refused = 41,
+
+    /** Discovery returned a valid topology snapshot, but no server matched
+     *  the configured target role, readiness, or zone policy. */
+    line_sender_error_no_eligible_server = 42,
+
+    /** A QuestDB data-plane server refused a managed handshake, such as for
+     *  a binding mismatch, stale epoch, or policy refusal. */
+    line_sender_error_managed_handshake_refused = 43,
 } line_sender_error_code;
 
 /**
@@ -460,6 +476,12 @@ typedef line_sender_error_code questdb_error_code;
 #define questdb_error_symbol_dict_full line_sender_error_symbol_dict_full
 #define questdb_error_query_timeout line_sender_error_query_timeout
 #define questdb_error_flush_aborted line_sender_error_flush_aborted
+#define questdb_error_discovery_unavailable                                    \
+    line_sender_error_discovery_unavailable
+#define questdb_error_discovery_refused line_sender_error_discovery_refused
+#define questdb_error_no_eligible_server line_sender_error_no_eligible_server
+#define questdb_error_managed_handshake_refused                                \
+    line_sender_error_managed_handshake_refused
 
 /** The protocol used to connect with. */
 typedef enum line_sender_protocol
@@ -578,6 +600,11 @@ bool questdb_error_in_doubt(const questdb_error*);
  *  error, this can be retried while server roles change. NULL-safe. */
 QUESTDB_CLIENT_API
 bool questdb_error_is_qwp_ws_role_reject(const questdb_error*);
+
+/** Whether the error was caused by a coordinator Raft history fork or
+ *  authority/scope pin mismatch. NULL-safe: a NULL input returns false. */
+QUESTDB_CLIENT_API
+bool questdb_error_is_raft_history_fork(const questdb_error* err);
 
 /** Clean up a client-wide error. Idempotent on NULL. */
 QUESTDB_CLIENT_API
@@ -1973,6 +2000,8 @@ bool line_sender_opts_auth_timeout(
  *
  * For testing, consider specifying a path to a `.pem` file instead via
  * the `tls_roots` setting.
+ *
+ * Disabling verification is always rejected for `wss::discovery=...` configs.
  */
 QUESTDB_CLIENT_API
 bool line_sender_opts_tls_verify(
@@ -2082,10 +2111,12 @@ bool line_sender_opts_request_min_throughput(
     line_sender_error** err_out);
 
 /**
- * Set the additional time to wait on top of that calculated from the
- * minimum throughput. This accounts for the fixed latency of the HTTP
- * request-response roundtrip. The value is in milliseconds, and the default
- * is 10 seconds.
+ * Set the request timeout in milliseconds.
+ *
+ * For ILP over HTTP this is the additional time to wait on top of that
+ * calculated from `request_min_throughput` (default: 10 seconds).
+ * For QWP over WebSocket (`ws::` / `wss::`) this sets the per-request
+ * socket and sync timeout (default: 30 seconds).
  *
  * See also: `line_sender_opts_request_min_throughput()`
  */

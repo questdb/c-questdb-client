@@ -217,14 +217,8 @@ impl WsClient {
                 }
             };
 
-            let payload_len = header.payload_len as usize;
-            if payload_len > self.max_payload {
-                return Err(WsReadError::Protocol(format!(
-                    "WS payload {} bytes exceeds cap {}",
-                    payload_len, self.max_payload
-                )));
-            }
-            let total = header.header_len + payload_len;
+            let (payload_len, total) =
+                validated_frame_lens(header.header_len, header.payload_len, self.max_payload)?;
             if self.recv.len() < total {
                 self.fill_more()?;
                 continue;
@@ -243,6 +237,11 @@ impl WsClient {
                         ));
                     }
                     return Ok(payload);
+                }
+                Opcode::Continuation | Opcode::Text => {
+                    return Err(WsReadError::Protocol(
+                        "unexpected non-binary WS data opcode on QWP stream".to_string(),
+                    ));
                 }
                 Opcode::Ping => {
                     // RFC 6455 §5.5.2: A Pong frame sent in response to a
@@ -360,6 +359,31 @@ impl WsClient {
     }
 }
 
+/// Checks `payload_len` in full 64-bit precision before narrowing to `usize`
+/// and adding `header_len`, preventing 32-bit length truncation bypasses.
+pub(crate) fn validated_frame_lens(
+    header_len: usize,
+    payload_len: u64,
+    max_payload: usize,
+) -> Result<(usize, usize), WsReadError> {
+    if payload_len > max_payload as u64 {
+        return Err(WsReadError::Protocol(format!(
+            "WS payload {payload_len} bytes exceeds cap {max_payload}"
+        )));
+    }
+    let payload_len = usize::try_from(payload_len).map_err(|_| {
+        WsReadError::Protocol(format!(
+            "WS payload {payload_len} bytes exceeds platform address space"
+        ))
+    })?;
+    let total = header_len.checked_add(payload_len).ok_or_else(|| {
+        WsReadError::Protocol(format!(
+            "WS frame size ({header_len} + {payload_len}) overflows usize"
+        ))
+    })?;
+    Ok((payload_len, total))
+}
+
 /// `BytesMut::advance(usize)` requires `Buf` to be in scope.
 /// Helper trait to keep the import surface tiny in callers.
 trait AdvanceTo {
@@ -416,5 +440,59 @@ mod tests {
         let header = crate::ws::frame::FrameHeader::parse(&bytes).unwrap();
         assert_eq!(header.opcode, Opcode::Binary);
         assert_eq!(header.payload_len, 5);
+    }
+
+    #[test]
+    fn validated_frame_lens_rejects_32bit_truncation_probe_and_overflow() {
+        use super::*;
+
+        // 0x0000_0001_0000_0005 truncates to 5 on 32-bit platforms if cast
+        // before checking `max_payload`.
+        let probe: u64 = 0x0000_0001_0000_0005;
+        let err = validated_frame_lens(10, probe, 64 * 1024 * 1024).unwrap_err();
+        assert!(
+            matches!(err, WsReadError::Protocol(ref msg) if msg.contains("exceeds cap")),
+            "{err:?}"
+        );
+
+        // `header_len + payload_len` must use checked addition even when `max_payload == usize::MAX`.
+        let overflow = validated_frame_lens(10, usize::MAX as u64, usize::MAX).unwrap_err();
+        assert!(
+            matches!(overflow, WsReadError::Protocol(ref msg) if msg.contains("overflows")),
+            "{overflow:?}"
+        );
+
+        // Boundary valid length passes cleanly.
+        assert_eq!(validated_frame_lens(4, 1000, 1000).unwrap(), (1000, 1004));
+    }
+
+    #[test]
+    fn read_binary_frame_rejects_32bit_truncation_probe_header() {
+        use super::*;
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let client_tcp = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (mut server_tcp, _) = listener.accept().expect("accept");
+
+        // Send a 64-bit length binary frame declaring 0x0000_0001_0000_0005 bytes
+        // followed by 5 bytes of payload.
+        let mut frame = vec![0x82, 127];
+        frame.extend_from_slice(&0x0000_0001_0000_0005u64.to_be_bytes());
+        frame.extend_from_slice(b"hello");
+        server_tcp.write_all(&frame).expect("write probe frame");
+
+        let mut ws = WsClient::new(
+            Stream::Plain(NoSigpipeTcp::new(client_tcp).expect("nosigpipe")),
+            Vec::new(),
+            MaskKeySource::new().expect("mask rng"),
+            64 * 1024 * 1024,
+        );
+        let err = ws.read_binary_frame().unwrap_err();
+        assert!(
+            matches!(err, WsReadError::Protocol(ref msg) if msg.contains("exceeds cap")),
+            "expected Protocol cap error, got {err:?}"
+        );
     }
 }

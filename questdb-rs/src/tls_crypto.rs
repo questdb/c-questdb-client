@@ -143,6 +143,100 @@ pub(crate) fn client_config_builder() -> Result<ConfigBuilder<ClientConfig, Want
         })
 }
 
+/// Moves `X25519MLKEM768` to index 0 when supported later in `kx_groups`, avoiding a clone when
+/// it is already preferred or absent.
+#[cfg(feature = "_discovery")]
+fn prefer_x25519_mlkem768(provider: Arc<CryptoProvider>) -> Arc<CryptoProvider> {
+    const X25519_MLKEM768_CODE_POINT: u16 = 0x11ec;
+    let Some(idx) = provider
+        .kx_groups
+        .iter()
+        .position(|group| u16::from(group.name()) == X25519_MLKEM768_CODE_POINT)
+    else {
+        return provider;
+    };
+    if idx == 0 {
+        return provider;
+    }
+    let mut cloned = (*provider).clone();
+    let group = cloned.kx_groups.remove(idx);
+    cloned.kx_groups.insert(0, group);
+    Arc::new(cloned)
+}
+
+#[cfg(feature = "_discovery")]
+fn client_config_builder_tls13_with_provider(
+    prov: Arc<CryptoProvider>,
+) -> Result<ConfigBuilder<ClientConfig, WantsVerifier>> {
+    let prov = prefer_x25519_mlkem768(prov);
+    if !offers_post_quantum_kx(&prov) {
+        crate::discovery::warn_discovery_throttled(
+            crate::discovery::DiscoveryWarnEvent::ClassicalTlsKeyExchange,
+            "active TLS crypto provider offers only classical key exchange groups; enable aws-lc-crypto or install a provider supporting X25519MLKEM768",
+        );
+    }
+    ClientConfig::builder_with_provider(prov)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| {
+            fmt!(
+                TlsError,
+                "Could not configure TLS 1.3 with the rustls crypto provider: {}",
+                e
+            )
+            .with_coordinator_tls_error()
+        })
+}
+
+/// A builder for a coordinator discovery client config restricted strictly to TLS 1.3.
+///
+/// Uses `builder_with_provider` explicitly so dual-provider builds never rely on rustls's
+/// implicit default provider, prefers `X25519MLKEM768` when supported, logs a once-per-process
+/// classical-suite advisory otherwise, and never enables `SSLKEYLOGFILE`.
+#[cfg(feature = "_discovery")]
+pub(crate) fn client_config_builder_tls13() -> Result<ConfigBuilder<ClientConfig, WantsVerifier>> {
+    client_config_builder_tls13_with_provider(provider())
+}
+
+/// Streaming SHA-256 hasher backed by the crate's active crypto provider (`aws-lc-rs` or `ring`).
+#[cfg(feature = "_discovery")]
+pub(crate) struct Sha256Hasher {
+    #[cfg(feature = "aws-lc-crypto")]
+    ctx: aws_lc_rs::digest::Context,
+    #[cfg(feature = "ring-crypto")]
+    ctx: ring::digest::Context,
+}
+
+#[cfg(feature = "_discovery")]
+impl Sha256Hasher {
+    pub(crate) fn new() -> Self {
+        #[cfg(feature = "aws-lc-crypto")]
+        let ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+        #[cfg(feature = "ring-crypto")]
+        let ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        Self { ctx }
+    }
+
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.ctx.update(data);
+    }
+
+    pub(crate) fn finish(self) -> [u8; 32] {
+        let digest = self.ctx.finish();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(digest.as_ref());
+        out
+    }
+}
+
+/// Computes the 32-byte SHA-256 digest of `data` using the crate's active crypto provider.
+#[cfg(feature = "_discovery")]
+#[allow(dead_code)]
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finish()
+}
+
 /// A builder for a test server config on [`provider`], the provider of the
 /// client under test, that enables TLS 1.2 and 1.3. For the senders' tests:
 /// the reader's TLS tests are in `tests/egress_tls.rs`.
@@ -274,5 +368,90 @@ mod tests {
         // Nor does it use up the warning.
         let classical = offering(vec![kx_group::X25519]);
         assert!(classical_kx_warning(&warned, &classical, Origin::Installed).is_some());
+    }
+
+    #[cfg(feature = "_discovery")]
+    #[test]
+    fn sha256_matches_nist_vectors_and_streaming_chunks() {
+        let to_hex = |bytes: [u8; 32]| -> String {
+            let mut s = String::with_capacity(64);
+            for b in bytes {
+                s.push_str(&format!("{b:02x}"));
+            }
+            s
+        };
+
+        assert_eq!(
+            to_hex(sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            to_hex(sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let long = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let expected_long = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+        assert_eq!(to_hex(sha256(long)), expected_long);
+
+        // Streaming across uneven chunk boundaries produces the identical digest.
+        let mut hasher = Sha256Hasher::new();
+        hasher.update(&long[..1]);
+        hasher.update(&long[1..17]);
+        hasher.update(&long[17..17]);
+        hasher.update(&long[17..]);
+        assert_eq!(to_hex(hasher.finish()), expected_long);
+    }
+
+    #[cfg(feature = "_discovery")]
+    #[test]
+    fn tls13_builder_succeeds_and_omits_key_log() {
+        let config = client_config_builder_tls13()
+            .expect("default provider supports TLS 1.3")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        assert!(
+            !config.key_log.will_log("CLIENT_HANDSHAKE_TRAFFIC_SECRET"),
+            "coordinator TLS 1.3 config must never enable key logging"
+        );
+    }
+
+    #[cfg(feature = "_discovery")]
+    #[test]
+    fn tls13_builder_rejects_provider_without_tls13_cipher_suites() {
+        let mut tls12_only = feature_provider();
+        tls12_only
+            .cipher_suites
+            .retain(|suite| suite.version() == &rustls::version::TLS12);
+        assert!(
+            !tls12_only.cipher_suites.is_empty(),
+            "test fixture requires at least one TLS 1.2 cipher suite"
+        );
+
+        let err = client_config_builder_tls13_with_provider(Arc::new(tls12_only)).unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::TlsError);
+        assert!(
+            err.is_coordinator_tls_error(),
+            "missing TLS 1.3 support must carry coordinator TLS provenance"
+        );
+    }
+
+    #[cfg(all(feature = "_discovery", feature = "aws-lc-crypto"))]
+    #[test]
+    fn tls13_builder_moves_x25519_mlkem768_first() {
+        let reordered = Arc::new(offering(vec![
+            kx_group::SECP256R1,
+            kx_group::X25519,
+            kx_group::X25519MLKEM768,
+        ]));
+        let builder = client_config_builder_tls13_with_provider(reordered)
+            .expect("provider with TLS 1.3 cipher suites must build");
+        let preferred = builder.crypto_provider();
+        assert_eq!(
+            preferred.kx_groups[0].name(),
+            NamedGroup::X25519MLKEM768,
+            "X25519MLKEM768 must be preferred first when supported"
+        );
+        assert_eq!(preferred.kx_groups[1].name(), NamedGroup::secp256r1);
+        assert_eq!(preferred.kx_groups[2].name(), NamedGroup::X25519);
     }
 }

@@ -41,16 +41,29 @@
 //! duplicate that gate (clippy::duplicated_attributes) without
 //! changing what's compiled.
 
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
-use std::sync::Arc;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 
+use crate::discovery::config::maybe_warn_trust_boundary_webpki_auth;
+use crate::discovery::dns::split_linear_budget;
+use crate::discovery::hub::SharedDiscoveryHub;
+use crate::discovery::router::TopologyEndpointRouter;
+use crate::discovery::tls::TlsRootsReloader;
+use crate::discovery::{
+    CoordinatorDiscoveryClient, DiscoveryClient, DiscoveryOutcome, DiscoveryServer,
+    DiscoverySnapshot, DiscoveryWarnEvent, LookupAbortHandle, ServerKey, WatchHandle,
+    WatchListener, WatchNotification, validate_cursor_progression, validate_historical_prefix,
+    warn_discovery_throttled,
+};
 use crate::egress::binds::{Bind, SimpleNullKind};
 use crate::egress::column::ColumnView;
-use crate::egress::config::{Endpoint, ReaderConfig, Target};
+use crate::egress::config::{Endpoint, ReaderConfig, Target, ZonePolicy};
 use crate::egress::decoder::DecodedBatch;
 use crate::egress::decoder::ZstdScratch;
 use crate::egress::query_request::{
@@ -60,13 +73,46 @@ use crate::egress::schema::Schema;
 use crate::egress::server_event::UpgradeReject;
 use crate::egress::server_event::{ServerEvent, ServerInfo, ServerRole, decode_frame};
 use crate::egress::symbol_dict::SymbolDict;
+use crate::egress::tls::build_discovery_roots_reloader;
 use crate::egress::tracker::HostHealthTracker;
-use crate::egress::transport::{CLOSE_TIMEOUT, WRITE_TIMEOUT, WsTransport};
+use crate::egress::transport::{
+    CLOSE_TIMEOUT, DiscoveredConnectRequest, WRITE_TIMEOUT, WsTransport,
+};
 use crate::egress::wire::capabilities::{has_query_flags, has_query_timeout};
 use crate::egress::wire::header::HEADER_LEN;
 use crate::egress::wire::msg_kind::MsgKind;
 use crate::egress::wire::varint;
 use crate::error::{Error, ErrorCode, Result, fmt};
+
+/// Maximum data-plane candidate dials permitted in a single discovery connect walk.
+const MAX_DISCOVERY_DIALS_PER_WALK: u32 = 128;
+
+/// Delay before a lazily attached standalone discovery watch dials `:9093`, so
+/// short-lived 2-query sessions finish without opening a coordinator watch.
+const STANDALONE_LAZY_WATCH_ATTACH_DELAY: Duration = Duration::from_millis(1_000);
+
+/// Substring marking total data-plane failures that fell back to a stale
+/// discovery snapshot during coordinator quorum loss.
+const STALE_SNAPSHOT_ANNOTATION_MARKER: &str =
+    "routed using stale discovery snapshot during coordinator quorum loss";
+
+/// Internal wrapper that zeroes `ReaderConfig` credential copies on drop without
+/// adding `impl Drop` to public [`ReaderConfig`].
+struct ZeroizingReaderConfig(ReaderConfig);
+
+impl Deref for ZeroizingReaderConfig {
+    type Target = ReaderConfig;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingReaderConfig {
+    fn drop(&mut self) {
+        self.0.zeroize_secrets();
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Reader
@@ -108,17 +154,18 @@ pub struct Reader {
     /// the original `from_config` call and reach back into the address
     /// list / failover knobs after the user has dropped their builder.
     ///
-    /// Wrapped in [`Arc`] so reconnect attempts share a single
-    /// allocation: each attempt would otherwise deep-clone the addr
-    /// vec, the path string, and the boxed auth payload — with
-    /// `failover_max_attempts` up to `1024`, that's hundreds of
-    /// allocations per failure event. Reference-count bumps are free
-    /// in comparison.
-    cfg: Arc<ReaderConfig>,
-    /// Index into [`ReaderConfig::addrs`] this connection is bound to.
-    /// Updated on mid-query failover so the cursor walks the list in the
-    /// right order ("skip the failed one first") on the next failure.
+    /// Wrapped in [`Arc`] over [`ZeroizingReaderConfig`] so reconnect
+    /// attempts share a single allocation and credential copies are
+    /// scrubbed when the `Reader` drops.
+    cfg: Arc<ZeroizingReaderConfig>,
+    /// Index into [`ReaderConfig::addrs`] this connection is bound to in
+    /// static mode (`0` in discovery mode).
     addr_idx: usize,
+    /// Active connected endpoint (`host:port`). Populated from `cfg.addrs`
+    /// in static mode and from the connected discovered server's `qwp_origin`
+    /// in discovery mode so `current_addr()` and failover events never index
+    /// an empty static address list.
+    active_endpoint: Endpoint,
     /// Live WS transport. `None` once the connection was torn down: a
     /// cursor abandoned mid-stream, a terminal stream error, or a mid-query
     /// failover that gave up (see `reconnect_on_next_execute`). Briefly
@@ -177,14 +224,10 @@ pub struct Reader {
     /// successive frames decompress through it.
     zstd_scratch: ZstdScratch,
     /// Per-client host-health tracker shared across the initial connect
-    /// and every mid-query reconnect. Implements the failover.md §2
-    /// priority lattice — endpoints are picked by (state tier × zone
-    /// tier × index), not by round-robin rotation; see
-    /// [`HostHealthTracker`]. Classifications accumulate across
-    /// Executes; only the round-attempted bits reset between walks.
-    /// Lives on the Reader so long-lived clients converge on the
-    /// healthiest endpoint over time.
+    /// and every mid-query reconnect in static `addr=` mode.
     tracker: HostHealthTracker,
+    /// Dynamic coordinator discovery state (`Some` iff `cfg.is_discovery()`).
+    discovery: Option<DiscoveryReaderState>,
     /// Per-Reader PRNG for failover backoff jitter. Egress backoff
     /// uses **full-jitter** `[0, base)` per failover.md §3.1 — a
     /// query client is single-user and benefits from the lowest
@@ -192,6 +235,410 @@ pub struct Reader {
     /// persists across reconnect cycles within a single Reader's
     /// lifetime.
     failover_rng: FailoverRng,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if let Some(disc) = self.discovery.as_mut() {
+            disc.teardown();
+        }
+    }
+}
+
+struct StandaloneWatchState {
+    latest: Option<Arc<DiscoverySnapshot>>,
+    last_quorum_confirmed_at: Option<Instant>,
+    watch_connected: bool,
+    watch_resnapshotting: bool,
+    latched_fork: Option<Error>,
+}
+
+impl StandaloneWatchState {
+    fn new() -> Self {
+        Self {
+            latest: None,
+            last_quorum_confirmed_at: None,
+            watch_connected: false,
+            watch_resnapshotting: false,
+            latched_fork: None,
+        }
+    }
+}
+
+struct StandaloneDiscoverySource {
+    client: Arc<dyn DiscoveryClient>,
+    roots_reloader: Arc<TlsRootsReloader>,
+    /// Pre-allocated root abort handle for any lazily spawned standalone watch.
+    watch_stop: LookupAbortHandle,
+    watch_state: Arc<Mutex<StandaloneWatchState>>,
+    watch_handle: Option<WatchHandle>,
+    stale_after: Duration,
+    lookup_timeout: Duration,
+}
+
+enum DiscoverySource {
+    Standalone(StandaloneDiscoverySource),
+    Pooled {
+        hub: Arc<SharedDiscoveryHub>,
+        lookup_timeout: Duration,
+    },
+}
+
+struct DiscoveryReaderState {
+    source: DiscoverySource,
+    router: TopologyEndpointRouter,
+    active_server: Option<DiscoveryServer>,
+    addr_offset: usize,
+    queries_executed: u64,
+}
+
+struct StandaloneWatchListener {
+    state: Arc<Mutex<StandaloneWatchState>>,
+    stop: LookupAbortHandle,
+}
+
+impl WatchListener for StandaloneWatchListener {
+    fn on_notification(&self, event: WatchNotification) {
+        match event {
+            WatchNotification::Snapshot(snapshot) => {
+                let now = Instant::now();
+                let forked = {
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if st.latched_fork.is_some() {
+                        return;
+                    }
+                    match apply_standalone_snapshot(&mut st, &snapshot, now, false) {
+                        Ok(()) => false,
+                        Err(err) => {
+                            st.latched_fork = Some(err);
+                            st.watch_connected = false;
+                            st.watch_resnapshotting = false;
+                            true
+                        }
+                    }
+                };
+                if forked {
+                    self.stop.abort();
+                }
+            }
+            WatchNotification::ConnectivityChanged {
+                connected,
+                resnapshotting,
+            } => {
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if st.latched_fork.is_none() {
+                    st.watch_connected = connected;
+                    st.watch_resnapshotting = resnapshotting;
+                }
+            }
+            WatchNotification::NonForkProtocolError(err) => {
+                if err.is_raft_history_fork() {
+                    {
+                        let mut st = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if st.latched_fork.is_none() {
+                            st.latched_fork = Some(err);
+                            st.watch_connected = false;
+                            st.watch_resnapshotting = false;
+                        }
+                    }
+                    self.stop.abort();
+                }
+            }
+            WatchNotification::RaftFork(err) => {
+                let fork = if err.is_raft_history_fork() {
+                    err
+                } else {
+                    err.with_raft_history_fork()
+                };
+                {
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if st.latched_fork.is_none() {
+                        st.latched_fork = Some(fork);
+                        st.watch_connected = false;
+                        st.watch_resnapshotting = false;
+                    }
+                }
+                self.stop.abort();
+            }
+            WatchNotification::Shutdown => {
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                st.watch_connected = false;
+                st.watch_resnapshotting = false;
+            }
+        }
+    }
+}
+
+struct WalkShutdownAbortListener {
+    abort: LookupAbortHandle,
+}
+
+impl WatchListener for WalkShutdownAbortListener {
+    fn on_notification(&self, event: WatchNotification) {
+        if matches!(
+            event,
+            WatchNotification::Shutdown | WatchNotification::RaftFork(_)
+        ) {
+            self.abort.abort();
+        }
+    }
+}
+
+fn apply_standalone_snapshot(
+    state: &mut StandaloneWatchState,
+    snapshot: &Arc<DiscoverySnapshot>,
+    now: Instant,
+    advance_freshness_on_equal: bool,
+) -> Result<()> {
+    match state.latest.as_ref() {
+        None => {
+            state.latest = Some(Arc::clone(snapshot));
+            state.last_quorum_confirmed_at = Some(now);
+            Ok(())
+        }
+        Some(prev) => {
+            if snapshot.cursor.index > prev.cursor.index {
+                let _ = validate_cursor_progression(&prev.cursor, &snapshot.cursor)?;
+                state.latest = Some(Arc::clone(snapshot));
+                state.last_quorum_confirmed_at = Some(now);
+                Ok(())
+            } else if snapshot.cursor.index == prev.cursor.index {
+                if snapshot.cursor != prev.cursor || !snapshot.canonically_equal(prev) {
+                    return Err(Error::new(
+                        ErrorCode::ProtocolError,
+                        format!(
+                            "coordinator Raft history fork: conflicting snapshot at cursor index {}",
+                            snapshot.cursor.index
+                        ),
+                    )
+                    .with_raft_history_fork());
+                }
+                if advance_freshness_on_equal {
+                    state.last_quorum_confirmed_at = Some(now);
+                }
+                Ok(())
+            } else {
+                validate_historical_prefix(&snapshot.cursor, &prev.cursor)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+impl DiscoveryReaderState {
+    fn teardown(&mut self) {
+        if let DiscoverySource::Standalone(src) = &mut self.source {
+            src.watch_stop.abort();
+            // Drop watch handle before closing the client so the watch thread joins cleanly.
+            let _ = src.watch_handle.take();
+            src.client.close();
+        }
+    }
+
+    fn lookup_timeout(&self) -> Duration {
+        match &self.source {
+            DiscoverySource::Standalone(src) => src.lookup_timeout,
+            DiscoverySource::Pooled { lookup_timeout, .. } => *lookup_timeout,
+        }
+    }
+
+    fn roots_reloader(&self) -> &Arc<TlsRootsReloader> {
+        match &self.source {
+            DiscoverySource::Standalone(src) => &src.roots_reloader,
+            DiscoverySource::Pooled { hub, .. } => hub.data_plane_roots_reloader(),
+        }
+    }
+
+    fn latched_fork(&self) -> Option<Error> {
+        match &self.source {
+            DiscoverySource::Standalone(src) => src
+                .watch_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .latched_fork
+                .clone(),
+            DiscoverySource::Pooled { hub, .. } => hub.latched_fork(),
+        }
+    }
+
+    fn latest_snapshot(&self) -> Result<Option<Arc<DiscoverySnapshot>>> {
+        match &self.source {
+            DiscoverySource::Standalone(src) => {
+                let st = src
+                    .watch_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(fork) = st.latched_fork.as_ref() {
+                    return Err(fork.clone());
+                }
+                Ok(st.latest.clone())
+            }
+            DiscoverySource::Pooled { hub, .. } => hub.latest_snapshot(),
+        }
+    }
+
+    fn is_stale(&self, now: Instant) -> bool {
+        match &self.source {
+            DiscoverySource::Standalone(src) => {
+                let st = src
+                    .watch_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !st.watch_connected || st.watch_resnapshotting {
+                    return true;
+                }
+                match st.last_quorum_confirmed_at {
+                    None => true,
+                    Some(at) => now.saturating_duration_since(at) >= src.stale_after,
+                }
+            }
+            DiscoverySource::Pooled { hub, .. } => hub.is_stale(now),
+        }
+    }
+
+    fn refresh_for_read(&self, timeout: Duration, abort: &LookupAbortHandle) -> DiscoveryOutcome {
+        match &self.source {
+            DiscoverySource::Standalone(src) => {
+                if let Some(fork) = self.latched_fork() {
+                    return DiscoveryOutcome::Protocol(fork);
+                }
+                let outcome = src.client.lookup_fresh(timeout, abort);
+                match outcome {
+                    DiscoveryOutcome::Ok(snapshot) => {
+                        let now = Instant::now();
+                        let fork_err = {
+                            let mut st = src
+                                .watch_state
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if let Some(fork) = st.latched_fork.as_ref() {
+                                return DiscoveryOutcome::Protocol(fork.clone());
+                            }
+                            match apply_standalone_snapshot(&mut st, &snapshot, now, true) {
+                                Ok(()) => None,
+                                Err(err) => {
+                                    st.latched_fork = Some(err.clone());
+                                    st.watch_connected = false;
+                                    st.watch_resnapshotting = false;
+                                    Some(err)
+                                }
+                            }
+                        };
+                        if let Some(fork) = fork_err {
+                            src.watch_stop.abort();
+                            return DiscoveryOutcome::Protocol(fork);
+                        }
+                        DiscoveryOutcome::Ok(snapshot)
+                    }
+                    DiscoveryOutcome::Protocol(err) if err.is_raft_history_fork() => {
+                        {
+                            let mut st = src
+                                .watch_state
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if st.latched_fork.is_none() {
+                                st.latched_fork = Some(err.clone());
+                                st.watch_connected = false;
+                                st.watch_resnapshotting = false;
+                            }
+                        }
+                        src.watch_stop.abort();
+                        DiscoveryOutcome::Protocol(err)
+                    }
+                    other => other,
+                }
+            }
+            DiscoverySource::Pooled { hub, .. } => hub.refresh_for_read(timeout, abort),
+        }
+    }
+
+    fn sync_router_from_latest(&mut self) -> Result<()> {
+        if let Some(snapshot) = self.latest_snapshot()? {
+            self.router.update_snapshot(snapshot);
+        }
+        Ok(())
+    }
+
+    /// Lazily attaches a delayed watch on standalone discovery readers.
+    ///
+    /// Called only on the 2nd query or on reconnect (never on initial connect or
+    /// 1st query), keeping 1-shot standalone queries at 0 watches and 0 threads.
+    fn ensure_standalone_watch_attached(&mut self) {
+        let DiscoverySource::Standalone(src) = &mut self.source else {
+            return;
+        };
+        if src.watch_handle.is_some() || src.watch_stop.is_aborted() {
+            return;
+        }
+        let after_cursor = {
+            let st = src
+                .watch_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if st.latched_fork.is_some() {
+                return;
+            }
+            st.latest
+                .as_ref()
+                .and_then(|s| s.cursor.database_id.is_some().then(|| s.cursor.clone()))
+        };
+        let listener: Arc<dyn WatchListener> = Arc::new(StandaloneWatchListener {
+            state: Arc::clone(&src.watch_state),
+            stop: src.watch_stop.clone(),
+        });
+        match src.client.watch(
+            after_cursor,
+            STANDALONE_LAZY_WATCH_ATTACH_DELAY,
+            listener,
+            Some(src.watch_stop.clone()),
+        ) {
+            Ok(handle) => {
+                src.watch_handle = Some(handle);
+            }
+            Err(err) if err.code() == ErrorCode::SocketError => {
+                warn_discovery_throttled(
+                    DiscoveryWarnEvent::ThreadSpawnDegraded,
+                    "failed to spawn lazy standalone discovery watch thread; continuing without background watch",
+                );
+                src.watch_handle = Some(WatchHandle::noop());
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn make_walk_abort(&self) -> Result<(LookupAbortHandle, Option<WatchHandle>)> {
+        match &self.source {
+            DiscoverySource::Standalone(src) => Ok((src.watch_stop.child(), None)),
+            DiscoverySource::Pooled { hub, .. } => {
+                if let Some(fork) = hub.latched_fork() {
+                    return Err(fork);
+                }
+                let walk_abort = LookupAbortHandle::new();
+                let listener: Arc<dyn WatchListener> = Arc::new(WalkShutdownAbortListener {
+                    abort: walk_abort.clone(),
+                });
+                let sub = hub
+                    .shared_client()
+                    .watch(None, Duration::ZERO, listener, None)?;
+                Ok((walk_abort, Some(sub)))
+            }
+        }
+    }
 }
 
 // Compile-time pin for the cross-thread contract the FFI and the public
@@ -230,62 +677,70 @@ const _: fn() = || {
 impl Reader {
     /// Open a new connection from a connect string.
     pub fn from_conf<T: AsRef<str>>(conf: T) -> Result<Self> {
-        let cfg = ReaderConfig::from_conf(conf)?;
+        let cfg = ZeroizingReaderConfig(ReaderConfig::from_conf(conf)?);
         Self::from_config(&cfg)
     }
 
     /// Open a new connection from the config string stored in the
     /// `QDB_CLIENT_CONF` environment variable. Format matches [`Reader::from_conf`].
     pub fn from_env() -> Result<Self> {
-        let conf = std::env::var("QDB_CLIENT_CONF").map_err(|e| match e {
-            std::env::VarError::NotPresent => {
-                fmt!(ConfigError, "Environment variable QDB_CLIENT_CONF not set.")
-            }
-            std::env::VarError::NotUnicode(_) => fmt!(
-                InvalidUtf8,
-                "Environment variable QDB_CLIENT_CONF is set but its value is not valid UTF-8."
-            ),
-        })?;
-        Self::from_conf(conf)
+        let conf =
+            zeroize::Zeroizing::new(std::env::var("QDB_CLIENT_CONF").map_err(|e| match e {
+                std::env::VarError::NotPresent => {
+                    fmt!(ConfigError, "Environment variable QDB_CLIENT_CONF not set.")
+                }
+                std::env::VarError::NotUnicode(_) => fmt!(
+                    InvalidUtf8,
+                    "Environment variable QDB_CLIENT_CONF is set but its value is not valid UTF-8."
+                ),
+            })?);
+        Self::from_conf(conf.as_str())
     }
 
-    /// Walk `cfg.addrs` via the per-client host-health tracker, opening
-    /// the highest-priority unattempted endpoint and eagerly consuming
-    /// the `SERVER_INFO` frame. Accepts the first endpoint whose role
-    /// matches `cfg.target`. Returns:
+    /// Open a new [`Reader`] from a validated [`ReaderConfig`].
     ///
-    /// - `RoleMismatch` if every endpoint connected but none advertised
-    ///   a matching role (last-seen role surfaced in the message).
-    /// - `AuthError` if at least one endpoint 401/403'd and every other
-    ///   endpoint failed too (per-endpoint accumulation lets the message
-    ///   name every endpoint that rejected credentials).
-    /// - `SocketError` if every endpoint failed at the transport layer
-    ///   (refused / timed out / TLS error / etc.).
-    /// - whatever the last attempt returned otherwise.
+    /// - **Static `addr=` mode:** walks `cfg.addrs` via the per-client
+    ///   host-health tracker, opening the highest-priority unattempted
+    ///   endpoint and eagerly consuming the `SERVER_INFO` frame. Accepts the
+    ///   first endpoint whose role matches `cfg.target`, returning
+    ///   `RoleMismatch`, `AuthError`, or `SocketError` on failure. Initial
+    ///   connect walks every address once without applying `failover_backoff_*`.
+    /// - **Coordinator discovery mode (`wss::discovery=...`):** runs a single
+    ///   monotonic connect walk bounded by `cfg.connect_timeout_ms` (default
+    ///   `15_000` ms), fetching a topology snapshot from the configured
+    ///   coordinator seeds, selecting candidates according to `cfg.target`,
+    ///   `cfg.zone`, and `cfg.zone_policy` (`Prefer` / `Strict`), and opening
+    ///   a verified TLS data-plane WebSocket connection. Surfaces
+    ///   `DiscoveryUnavailable`, `DiscoveryRefused`, `NoEligibleServer`,
+    ///   `AuthError`, or transport/handshake diagnostics on failure.
     ///
-    /// The initial connect deliberately does **not** apply the egress
-    /// failover backoff schedule — it walks every address once and
-    /// reports back. Mid-query failover (via [`Cursor::next_batch`]) is
-    /// what uses `failover_backoff_*` to space retries.
-    ///
-    /// The tracker is constructed fresh here, so every host starts at
-    /// `Unknown` state and the priority-based pick degenerates to the
-    /// user-supplied `addr=` order. From this Reader onward, the
-    /// tracker accumulates classifications across Executes per the
-    /// failover.md §2 priority lattice.
+    /// Mid-query failover (via [`Cursor::next_batch`]) applies
+    /// `failover_backoff_*` and `failover_max_duration_ms` in both modes.
     pub fn from_config(cfg: &ReaderConfig) -> Result<Self> {
         // Re-run cap and consistency checks. `from_conf` validated at
         // parse time, but `ReaderConfig`'s `pub` fields can be mutated
         // post-parse (`#[non_exhaustive]` blocks struct-literal
         // construction, not field assignment), so a caller could
-        // otherwise sneak a `failover_backoff_max_ms = u64::MAX` past
-        // the parse-time hard cap and induce multi-day `thread::sleep`s
-        // during a failover storm.
+        // otherwise sneak invalid settings past parse-time checks.
         cfg.validate()?;
+        if cfg.is_discovery() {
+            maybe_warn_trust_boundary_webpki_auth(cfg.tls_ca, cfg.has_questdb_auth());
+            let disc_cfg = cfg.discovery_config().ok_or_else(|| {
+                fmt!(
+                    ConfigError,
+                    "missing discovery configuration on discovery ReaderConfig"
+                )
+            })?;
+            let roots_reloader = build_discovery_roots_reloader(cfg)?;
+            let client: Arc<dyn DiscoveryClient> =
+                Arc::new(CoordinatorDiscoveryClient::new(disc_cfg.clone())?);
+            return Self::from_config_with_discovery_client(cfg, client, roots_reloader);
+        }
+
         // Single deep clone at the API boundary. Every subsequent
         // reconnect attempt — initial walk, mid-query failover —
         // shares the same allocation via `Arc::clone`.
-        let cfg = Arc::new(cfg.clone());
+        let cfg = Arc::new(ZeroizingReaderConfig(cfg.clone()));
         // Wire the `zone=` knob and the `target=primary` flag into the
         // tracker. Per failover.md §2, `target=primary` collapses every
         // host's zone tier to `Same` regardless of `zone=` — writers
@@ -317,9 +772,11 @@ impl Reader {
             &WALK_TERMINAL_CODES,
             None,
         )?;
+        let active_endpoint = cfg.addrs[walk.session.idx].clone();
         Ok(Reader {
             cfg,
             addr_idx: walk.session.idx,
+            active_endpoint,
             transport: Some(walk.session.transport),
             reconnect_on_next_execute: false,
             dict: SymbolDict::new(),
@@ -330,8 +787,163 @@ impl Reader {
             stats: Arc::new(ReaderStats::default()),
             zstd_scratch: ZstdScratch::new(),
             tracker,
+            discovery: None,
             failover_rng: FailoverRng::new(),
         })
+    }
+
+    /// Construct a standalone discovery [`Reader`] using an explicit
+    /// [`DiscoveryClient`] and [`TlsRootsReloader`].
+    ///
+    /// Pre-allocates the root `watch_stop` handle and deliberately skips
+    /// connect-time watch creation so 1-shot standalone queries spawn 0
+    /// watches and 0 background threads.
+    pub(crate) fn from_config_with_discovery_client(
+        cfg: &ReaderConfig,
+        client: Arc<dyn DiscoveryClient>,
+        roots_reloader: Arc<TlsRootsReloader>,
+    ) -> Result<Self> {
+        cfg.validate()?;
+        let disc_cfg = cfg.discovery_config().ok_or_else(|| {
+            fmt!(
+                ConfigError,
+                "from_config_with_discovery_client requires a discovery ReaderConfig"
+            )
+        })?;
+        maybe_warn_trust_boundary_webpki_auth(cfg.tls_ca, cfg.has_questdb_auth());
+
+        let router = TopologyEndpointRouter::new(cfg.target, cfg.zone.as_deref(), cfg.zone_policy);
+        let source = DiscoverySource::Standalone(StandaloneDiscoverySource {
+            client,
+            roots_reloader,
+            watch_stop: LookupAbortHandle::new(),
+            watch_state: Arc::new(Mutex::new(StandaloneWatchState::new())),
+            watch_handle: None,
+            stale_after: disc_cfg.stale_after,
+            lookup_timeout: disc_cfg.lookup_timeout,
+        });
+        Self::finish_discovery_connect(cfg, source, router)
+    }
+
+    /// Construct a pooled discovery [`Reader`] backed by a pool-shared
+    /// [`SharedDiscoveryHub`] (reusing the hub's single watch stream and
+    /// pool-shared [`TlsRootsReloader`]).
+    #[allow(dead_code)]
+    pub(crate) fn from_config_with_hub(
+        cfg: &ReaderConfig,
+        hub: Arc<SharedDiscoveryHub>,
+    ) -> Result<Self> {
+        cfg.validate()?;
+        let disc_cfg = cfg.discovery_config().ok_or_else(|| {
+            fmt!(
+                ConfigError,
+                "from_config_with_hub requires a discovery ReaderConfig"
+            )
+        })?;
+        maybe_warn_trust_boundary_webpki_auth(cfg.tls_ca, cfg.has_questdb_auth());
+
+        let router = TopologyEndpointRouter::new(cfg.target, cfg.zone.as_deref(), cfg.zone_policy);
+        let source = DiscoverySource::Pooled {
+            hub,
+            lookup_timeout: disc_cfg.lookup_timeout,
+        };
+        Self::finish_discovery_connect(cfg, source, router)
+    }
+
+    fn finish_discovery_connect(
+        cfg: &ReaderConfig,
+        source: DiscoverySource,
+        router: TopologyEndpointRouter,
+    ) -> Result<Self> {
+        let cfg = Arc::new(ZeroizingReaderConfig(cfg.clone()));
+        let mut discovery = DiscoveryReaderState {
+            source,
+            router,
+            active_server: None,
+            addr_offset: 0,
+            queries_executed: 0,
+        };
+
+        let now = Instant::now();
+        let deadline = now
+            .checked_add(Duration::from_millis(cfg.connect_timeout_ms))
+            .unwrap_or(now);
+        let walk = match connect_discovery_walk(&mut discovery, &cfg, deadline, None, false) {
+            Ok(w) => w,
+            Err(err) => {
+                discovery.teardown();
+                return Err(err);
+            }
+        };
+
+        let active_endpoint = Endpoint::new(
+            walk.server.qwp_origin.host.clone(),
+            walk.server.qwp_origin.port,
+        );
+        discovery.active_server = Some(walk.server);
+
+        Ok(Reader {
+            cfg,
+            addr_idx: 0,
+            active_endpoint,
+            transport: Some(walk.transport),
+            reconnect_on_next_execute: false,
+            dict: SymbolDict::new(),
+            query_schema: None,
+            next_request_id: 1,
+            cursor_active: false,
+            server_info: walk.server_info,
+            stats: Arc::new(ReaderStats::default()),
+            zstd_scratch: ZstdScratch::new(),
+            // Unused in discovery mode; `HostHealthTracker::new(1, ...)` avoids
+            // the `host_count > 0` debug/runtime assumption without allocating
+            // significant state.
+            tracker: HostHealthTracker::new(1, None, false),
+            discovery: Some(discovery),
+            failover_rng: FailoverRng::new(),
+        })
+    }
+
+    /// Returns a clone of the pre-allocated root watch stop handle for
+    /// standalone discovery readers, or `None` for pooled and static readers.
+    #[allow(dead_code)]
+    pub(crate) fn standalone_watch_stop(&self) -> Option<LookupAbortHandle> {
+        match self.discovery.as_ref().map(|d| &d.source) {
+            Some(DiscoverySource::Standalone(src)) => Some(src.watch_stop.clone()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when a parked discovery reader should be evicted during
+    /// periodic or manual pool idle reaping (latched Raft fork, torn-down
+    /// transport, or `is_connected_valid() == false` under the latest topology
+    /// snapshot). Always returns `false` for static-mode readers.
+    #[allow(dead_code)]
+    pub(crate) fn is_draining_or_invalid_for_reap(&mut self) -> bool {
+        let Some(disc) = self.discovery.as_mut() else {
+            return false;
+        };
+        if self.transport.is_none() {
+            return true;
+        }
+        if disc.latched_fork().is_some() {
+            return true;
+        }
+        if disc.sync_router_from_latest().is_err() {
+            return true;
+        }
+        let Some(active) = disc.active_server.as_ref() else {
+            return true;
+        };
+        !disc.router.is_connected_valid(active, Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_standalone_watch_attached(&self) -> bool {
+        matches!(
+            self.discovery.as_ref().map(|d| &d.source),
+            Some(DiscoverySource::Standalone(src)) if src.watch_handle.is_some()
+        )
     }
 
     /// Open a single endpoint by index. Used by [`walk_via_tracker`] on
@@ -346,7 +958,7 @@ impl Reader {
     fn connect_endpoint(
         cfg: &ReaderConfig,
         idx: usize,
-        upgrade_headers: &[(&'static str, String)],
+        upgrade_headers: &[(&'static str, zeroize::Zeroizing<String>)],
     ) -> Result<TransportSession> {
         let mut transport = WsTransport::connect_to(cfg, idx, upgrade_headers).map_err(|e| {
             // Prepend the endpoint so a connect/handshake/auth failure
@@ -459,14 +1071,24 @@ impl Reader {
         let cfg = Arc::clone(&self.cfg);
         let mut last_err: Option<Error> = None;
         let mut deadline_exhausted = false;
-        // Spec invariant (failover.md §2.3): mid-stream demote MUST run
-        // before the next `begin_round(forget=true)` — reversing the
-        // order would let sticky-Healthy preserve the just-failed host
-        // as priority pick. `walk_via_tracker` only calls
-        // `begin_round(true)` on the fall-through reset, never before
-        // the first `pick_next`, but the demote still has to land
-        // before any walk so the first `pick_next` skips the dead host.
-        self.tracker.record_mid_stream_failure(failed_idx);
+        let is_discovery = self.discovery.is_some();
+
+        if let Some(disc) = self.discovery.as_mut() {
+            if let Some(active) = disc.active_server.as_ref() {
+                disc.router
+                    .record_mid_stream_failure(&active.server_key(), Instant::now());
+            }
+            disc.ensure_standalone_watch_attached();
+        } else {
+            // Spec invariant (failover.md §2.3): mid-stream demote MUST run
+            // before the next `begin_round(forget=true)` — reversing the
+            // order would let sticky-Healthy preserve the just-failed host
+            // as priority pick. `walk_via_tracker` only calls
+            // `begin_round(true)` on the fall-through reset, never before
+            // the first `pick_next`, but the demote still has to land
+            // before any walk so the first `pick_next` skips the dead host.
+            self.tracker.record_mid_stream_failure(failed_idx);
+        }
         // Drop the dead transport entirely **before** sleeping on the
         // backoff. `Drop for WsTransport` already issues a fire-and-
         // forget WS Close, so the explicit `drop(dead)` is what
@@ -487,7 +1109,7 @@ impl Reader {
         // attempt index that landed.
         let mut total_dials: u32 = 0;
         // Per-failure reconnect counter — i.e. how many
-        // `walk_via_tracker` rounds this call fired. Distinct from the
+        // walk rounds this call fired. Distinct from the
         // cursor-level budget because this call can enter with only
         // part of the original per-Execute budget left.
         let mut attempts_made: u32 = 0;
@@ -512,6 +1134,52 @@ impl Reader {
             // number; the caller already knows the trigger and start
             // time.
             on_attempt(attempts_made);
+
+            if is_discovery {
+                let now = Instant::now();
+                let connect_cap = now
+                    .checked_add(Duration::from_millis(cfg.connect_timeout_ms))
+                    .unwrap_or(now);
+                let walk_deadline = match budget.deadline {
+                    Some(dl) => dl.min(connect_cap),
+                    None => connect_cap,
+                };
+                let disc = match self.discovery.as_mut() {
+                    Some(d) => d,
+                    None => {
+                        return Err(fmt!(
+                            ConfigError,
+                            "internal invariant: discovery state missing during failover"
+                        ));
+                    }
+                };
+                match connect_discovery_walk(
+                    disc,
+                    &cfg,
+                    walk_deadline,
+                    budget.deadline,
+                    last_err.is_some(),
+                ) {
+                    Ok(walk) => {
+                        total_dials = total_dials.saturating_add(walk.dials);
+                        self.install_discovery_session(walk);
+                        return Ok(total_dials);
+                    }
+                    Err(e) => {
+                        if !is_failover_eligible(&e) {
+                            return Err(e);
+                        }
+                        if is_walk_deadline_cutoff(&e) && last_err.is_some() {
+                            // Keep the earlier diagnostic error.
+                        } else {
+                            warn_on_protocol_error_failover(&e, "reconnect walk");
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                continue;
+            }
+
             match walk_via_tracker(
                 &mut self.tracker,
                 &cfg,
@@ -538,8 +1206,8 @@ impl Reader {
                     self.install_session(walk.session);
                     return Ok(total_dials);
                 }
-                Err(e) => match e.code() {
-                    code if !is_failover_eligible(code) => {
+                Err(e) => {
+                    if !is_failover_eligible(&e) {
                         // Hard error (auth, config, unsupported server,
                         // etc.). Don't keep bouncing — these will fail
                         // identically on every endpoint.
@@ -549,12 +1217,13 @@ impl Reader {
                     // provider's credential, before it dialled anything,
                     // learned nothing about the cluster. Keep what the last
                     // walk that did dial found.
-                    _ if is_walk_deadline_cutoff(&e) && last_err.is_some() => {}
-                    _ => {
+                    if is_walk_deadline_cutoff(&e) && last_err.is_some() {
+                        // Keep earlier error.
+                    } else {
                         warn_on_protocol_error_failover(&e, "reconnect walk");
                         last_err = Some(e);
                     }
-                },
+                }
             }
         }
         if deadline_exhausted {
@@ -576,15 +1245,14 @@ impl Reader {
         }))
     }
 
-    /// The endpoint this connection is currently bound to. Borrowed
-    /// from the configured address list, so the borrow lives as long
-    /// as `&self`. Stable across connect-string reorderings, unlike
-    /// the (deliberately not exposed) underlying address-list index.
+    /// The endpoint this connection is currently bound to. Stable across
+    /// connect-string reorderings and active in both static and coordinator
+    /// discovery modes.
     pub fn current_addr(&self) -> &Endpoint {
-        &self.cfg.addrs[self.addr_idx]
+        &self.active_endpoint
     }
 
-    /// Bind a freshly walked endpoint session to this Reader, resetting
+    /// Bind a freshly walked static endpoint session to this Reader, resetting
     /// the connection-scoped state: the new connection has its own empty
     /// symbol dictionary, and no query is in flight on it.
     fn install_session(&mut self, session: TransportSession) {
@@ -593,7 +1261,99 @@ impl Reader {
         self.dict = SymbolDict::new();
         self.query_schema = None;
         self.addr_idx = session.idx;
+        self.active_endpoint = self.cfg.addrs[session.idx].clone();
         self.reconnect_on_next_execute = false;
+    }
+
+    /// Bind a freshly walked discovered endpoint session to this Reader.
+    fn install_discovery_session(&mut self, walk: DiscoveryWalkOutcome) {
+        self.transport = Some(walk.transport);
+        self.server_info = walk.server_info;
+        self.dict = SymbolDict::new();
+        self.query_schema = None;
+        self.active_endpoint = Endpoint::new(
+            walk.server.qwp_origin.host.clone(),
+            walk.server.qwp_origin.port,
+        );
+        if let Some(disc) = self.discovery.as_mut() {
+            disc.active_server = Some(walk.server);
+        }
+        self.reconnect_on_next_execute = false;
+    }
+
+    /// Lazy pre-query validation for discovery mode:
+    /// - Fails closed immediately if a Raft history fork has latched.
+    /// - Lazily attaches the standalone watch on the 2nd query or reconnect.
+    /// - Syncs the router with the latest watch/hub snapshot (zero I/O).
+    /// - Keeps healthy matching sockets open with zero discovery refreshes.
+    /// - Reconnects when the prior failover gave up or `is_connected_valid()`
+    ///   reports that the connected server is no longer eligible/valid.
+    fn prepare_for_execute(&mut self) -> Result<()> {
+        if self.discovery.is_none() {
+            return self.reconnect_if_failover_gave_up();
+        }
+
+        let cfg = Arc::clone(&self.cfg);
+        let need_reconnect = {
+            let Some(disc) = self.discovery.as_mut() else {
+                return Ok(());
+            };
+            if let Some(fork) = disc.latched_fork() {
+                if let Some(mut t) = self.transport.take() {
+                    t.close_in_place();
+                }
+                disc.active_server = None;
+                return Err(fork);
+            }
+            if disc.queries_executed >= 1 {
+                disc.ensure_standalone_watch_attached();
+            }
+            disc.queries_executed = disc.queries_executed.saturating_add(1);
+
+            if let Err(fork) = disc.sync_router_from_latest() {
+                if let Some(mut t) = self.transport.take() {
+                    t.close_in_place();
+                }
+                disc.active_server = None;
+                return Err(fork);
+            }
+
+            if self.transport.is_none() {
+                self.reconnect_on_next_execute
+            } else {
+                let valid = disc
+                    .active_server
+                    .as_ref()
+                    .is_some_and(|srv| disc.router.is_connected_valid(srv, Instant::now()));
+                if !valid {
+                    if let Some(mut t) = self.transport.take() {
+                        t.close_in_place();
+                    }
+                    disc.active_server = None;
+                    self.reconnect_on_next_execute = true;
+                    disc.ensure_standalone_watch_attached();
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        if !need_reconnect {
+            return Ok(());
+        }
+
+        let now = Instant::now();
+        let deadline = now
+            .checked_add(Duration::from_millis(cfg.connect_timeout_ms))
+            .unwrap_or(now);
+        let Some(disc) = self.discovery.as_mut() else {
+            return Ok(());
+        };
+        disc.ensure_standalone_watch_attached();
+        let walk = connect_discovery_walk(disc, &cfg, deadline, None, false)?;
+        self.install_discovery_session(walk);
+        Ok(())
     }
 
     /// Reconnect before a new query when a mid-query failover gave up and
@@ -1232,8 +1992,10 @@ impl<'r> ReaderQuery<'r> {
             ));
         }
         // Before anything reads the connection's SERVER_INFO: a reconnect
-        // may land on another endpoint, with other capabilities.
-        self.reader.reconnect_if_failover_gave_up()?;
+        // may land on another endpoint, with other capabilities. In discovery
+        // mode this also runs the lazy pre-query fork and `is_connected_valid()`
+        // checks and lazily attaches the standalone watch on the 2nd query.
+        self.reader.prepare_for_execute()?;
         let request_id = self.reader.alloc_request_id();
         // The schema rides the first RESULT_BATCH (batch_seq == 0) of each
         // query; clear any schema left from the prior query so a stray
@@ -2373,7 +3135,7 @@ impl<'r> Cursor<'r> {
     /// errors so both surfaces obey the same cancellation, duplicate-delivery,
     /// callback, budget, and endpoint-tracker rules.
     fn failover_after_stream_failure(&mut self, e: Error, kind: StreamFailureKind) -> Result<()> {
-        if self.cancelling || !self.reader.cfg.failover || !is_failover_eligible(e.code()) {
+        if self.cancelling || !self.reader.cfg.failover || !is_failover_eligible(&e) {
             // Match every other terminal path in this loop: tear down the
             // WS so the cursor's flags stay coherent with the transport
             // state, with no half-cooked cursors that defer cleanup to
@@ -2487,8 +3249,8 @@ impl<'r> Cursor<'r> {
             let started = std::time::Instant::now();
             let failed_idx = self.reader.addr_idx;
             // Snapshot the failing endpoint before reconnect mutates
-            // `addr_idx` — `FailoverResetEvent` reports it back to the user.
-            let failed_addr = self.reader.cfg.addrs[failed_idx].clone();
+            // `active_endpoint` — `FailoverResetEvent` reports it back to the user.
+            let failed_addr = self.reader.active_endpoint.clone();
 
             // Phase: Disconnected. Fires before the retry loop runs so an
             // SLO dashboard sees the outage *now*, not retroactively when
@@ -2647,7 +3409,7 @@ impl<'r> Cursor<'r> {
             {
                 Ok(()) => {
                     self.failover_resets = self.failover_resets.saturating_add(1);
-                    let new_addr = self.reader.cfg.addrs[self.reader.addr_idx].clone();
+                    let new_addr = self.reader.active_endpoint.clone();
                     let new_server_info = self.reader.server_info.clone();
                     // Report the successful reconnect to telemetry first, then
                     // invoke the reset hook that lets the caller discard its
@@ -2689,7 +3451,7 @@ impl<'r> Cursor<'r> {
                     // back through the same reconnect loop; do not invent a
                     // separate write-retry schedule.
                     warn_on_protocol_error_failover(&e, "replay query write");
-                    if !self.reader.cfg.failover || !is_failover_eligible(e.code()) {
+                    if !self.reader.cfg.failover || !is_failover_eligible(&e) {
                         if let Some(cb) = self.on_failover_progress.as_mut() {
                             let event = FailoverProgressEvent {
                                 phase: FailoverPhase::GaveUp,
@@ -2889,7 +3651,7 @@ impl<'r> Cursor<'r> {
             Ok(()) => return Ok(()),
             Err(e) => e,
         };
-        if self.cancelling || !self.reader.cfg.failover || !is_failover_eligible(first_err.code()) {
+        if self.cancelling || !self.reader.cfg.failover || !is_failover_eligible(&first_err) {
             self.terminate_with_close();
             return Err(first_err);
         }
@@ -3100,21 +3862,27 @@ fn would_silently_duplicate(data_delivered: bool, has_reset_callback: bool) -> b
     data_delivered && !has_reset_callback
 }
 
-fn is_failover_eligible(code: ErrorCode) -> bool {
-    matches!(
-        code,
+fn is_failover_eligible(err: &Error) -> bool {
+    match err.code() {
         ErrorCode::SocketError
-            | ErrorCode::ConnectTimeout
-            | ErrorCode::HandshakeError
-            | ErrorCode::TlsError
-            | ErrorCode::ProtocolError
-            | ErrorCode::CouldNotResolveAddr
-            // RoleMismatch is "soft" for failover purposes: we just
-            // skip this endpoint and try the next one (counting against
-            // the budget). The eventual surfaced error is RoleMismatch
-            // if the budget exhausts entirely on mismatching nodes.
-            | ErrorCode::RoleMismatch
-    )
+        | ErrorCode::ConnectTimeout
+        | ErrorCode::HandshakeError
+        | ErrorCode::CouldNotResolveAddr
+        // RoleMismatch is "soft" for failover purposes: we just
+        // skip this endpoint and try the next one (counting against
+        // the budget). The eventual surfaced error is RoleMismatch
+        // if the budget exhausts entirely on mismatching nodes.
+        | ErrorCode::RoleMismatch
+        | ErrorCode::DiscoveryUnavailable
+        | ErrorCode::NoEligibleServer => true,
+        // Coordinator TLS errors fail closed; QuestDB data-plane TLS errors
+        // stay failover-eligible so a single bad replica does not block reads.
+        ErrorCode::TlsError => !err.is_coordinator_tls_error(),
+        // Discovery protocol errors (Raft forks and non-fork wire violations)
+        // fail closed; QWP binary frame decode errors stay failover-eligible.
+        ErrorCode::ProtocolError => !err.is_discovery_protocol_error(),
+        _ => false,
+    }
 }
 
 /// `ProtocolError` is failover-eligible because it most often signals
@@ -3136,7 +3904,7 @@ fn is_failover_eligible(code: ErrorCode) -> bool {
 /// how many times this can fire per Execute for decode-triggered
 /// failover.
 fn warn_on_protocol_error_failover(err: &Error, context: &str) {
-    if err.code() == ErrorCode::ProtocolError {
+    if err.code() == ErrorCode::ProtocolError && !err.is_discovery_protocol_error() {
         log::warn!(
             "ProtocolError triggered failover ({}): {} — \
              reconnecting may mask transient wire-frame corruption \
@@ -3153,8 +3921,8 @@ fn warn_on_protocol_error_failover(err: &Error, context: &str) {
 /// failover loop surfaces one of these, the user should see *that*,
 /// not the original socket close — these tell the user *what to fix*
 /// (credentials, cluster topology, server version, config, TLS / WS
-/// handshake, or an attached OIDC recovery action), whereas the trigger
-/// just says "the network broke at some point."
+/// handshake, discovery errors, or an attached OIDC recovery action),
+/// whereas the trigger just says "the network broke at some point."
 ///
 /// `HandshakeError` and `TlsError` are preferred for the same reason
 /// as `AuthError`: when every reachable endpoint rejects the WS
@@ -3173,6 +3941,14 @@ fn prefer_over_trigger(err: &Error) -> bool {
     if err.is_provider_failure() {
         return true;
     }
+    if err.code() == ErrorCode::ProtocolError && err.is_discovery_protocol_error() {
+        return true;
+    }
+    // Preserve stale-snapshot quorum-loss context over a generic transport trigger
+    // when all cached data-plane replicas fail during coordinator quorum loss.
+    if err.msg().contains(STALE_SNAPSHOT_ANNOTATION_MARKER) {
+        return true;
+    }
 
     matches!(
         err.code(),
@@ -3182,14 +3958,17 @@ fn prefer_over_trigger(err: &Error) -> bool {
             | ErrorCode::UnsupportedServer
             | ErrorCode::HandshakeError
             | ErrorCode::TlsError
+            | ErrorCode::DiscoveryUnavailable
+            | ErrorCode::DiscoveryRefused
+            | ErrorCode::NoEligibleServer
+            | ErrorCode::ManagedHandshakeRefused
     )
 }
 
 /// The error of a failover that ran out of `failover_max_duration_ms`: a
-/// `SocketError` naming the budget and the last reconnect error, which keeps
-/// that error's structured diagnostics. An OIDC or token-provider failure in
-/// them is what [`prefer_over_trigger`] surfaces instead of the transport
-/// error that started the failover.
+/// `SocketError` (or preserved `DiscoveryUnavailable` / `NoEligibleServer`)
+/// naming the budget and the last reconnect error, keeping that error's
+/// structured diagnostics.
 fn failover_deadline_exhausted_error(
     max_duration_ms: u64,
     attempts: u32,
@@ -3202,7 +3981,14 @@ fn failover_deadline_exhausted_error(
         "failover wall-clock budget exhausted (failover_max_duration_ms={max_duration_ms}) after {attempts} attempt(s); last error: {last_msg}"
     );
     match last_error {
-        Some(err) => err.reclassified(ErrorCode::SocketError, msg),
+        Some(err) => {
+            let target_code = match err.code() {
+                ErrorCode::DiscoveryUnavailable => ErrorCode::DiscoveryUnavailable,
+                ErrorCode::NoEligibleServer => ErrorCode::NoEligibleServer,
+                _ => ErrorCode::SocketError,
+            };
+            err.reclassified(target_code, msg)
+        }
         None => Error::new(ErrorCode::SocketError, msg),
     }
 }
@@ -3302,9 +4088,556 @@ struct WalkOutcome {
     dials: u32,
 }
 
+/// Result of a successful discovery connect walk.
+struct DiscoveryWalkOutcome {
+    server: DiscoveryServer,
+    transport: WsTransport,
+    server_info: Option<ServerInfo>,
+    dials: u32,
+}
+
+/// Computes the refresh timeout for discovery reads.
+///
+/// When a prior valid snapshot exists, clamps refresh to
+/// `min(lookup_timeout, min(walk_rem, outer_rem) / 2)` so at least half of the
+/// tighter remaining budget (current walk or outer failover budget) is
+/// preserved for dialing cached replicas on quorum loss or coordinator timeout.
+fn compute_discovery_refresh_timeout(
+    lookup_timeout: Duration,
+    walk_deadline: Instant,
+    failover_budget_deadline: Option<Instant>,
+    has_prior_snapshot: bool,
+    now: Instant,
+) -> Duration {
+    let walk_rem = walk_deadline.saturating_duration_since(now);
+    if walk_rem.is_zero() {
+        return Duration::ZERO;
+    }
+    if !has_prior_snapshot {
+        return lookup_timeout.min(walk_rem);
+    }
+    let outer_rem = failover_budget_deadline
+        .map(|dl| dl.saturating_duration_since(now))
+        .unwrap_or(walk_rem);
+    if outer_rem.is_zero() {
+        return Duration::ZERO;
+    }
+    let effective_rem = walk_rem.min(outer_rem);
+    let half_budget = (effective_rem / 2).max(Duration::from_millis(1));
+    lookup_timeout.min(half_budget)
+}
+
+fn annotate_stale_snapshot_error(err: Error, stale_reason: Option<&str>) -> Error {
+    let code = err.code();
+    let note = stale_reason.unwrap_or("coordinator quorum unavailable");
+    let msg = format!(
+        "{} ({}: {})",
+        err.msg(),
+        STALE_SNAPSHOT_ANNOTATION_MARKER,
+        note
+    );
+    err.reclassified(code, msg)
+}
+
+fn is_discovery_walk_terminal(err: &Error) -> bool {
+    WALK_TERMINAL_CODES.contains(&err.code())
+        || err.code() == ErrorCode::Cancelled
+        || err.code() == ErrorCode::DiscoveryRefused
+        || err.is_discovery_protocol_error()
+        || err.is_coordinator_tls_error()
+}
+
+/// Connects to one discovered QuestDB server and validates its `SERVER_INFO`
+/// against `cfg.target` and `cfg.zone_policy`.
+#[allow(clippy::too_many_arguments)]
+fn connect_discovered_server(
+    cfg: &ReaderConfig,
+    server: &DiscoveryServer,
+    roots_reloader: &TlsRootsReloader,
+    addr_offset: &mut usize,
+    upgrade_headers: &[(&'static str, zeroize::Zeroizing<String>)],
+    candidate_deadline: Instant,
+    walk_deadline: Instant,
+    abort: &LookupAbortHandle,
+) -> Result<(WsTransport, Option<ServerInfo>)> {
+    let endpoint_label = Endpoint::new(server.qwp_origin.host.clone(), server.qwp_origin.port);
+    let (mut transport, initial_frame) = WsTransport::connect_discovered_with_initial_frame(
+        DiscoveredConnectRequest {
+            config: cfg,
+            origin: &server.qwp_origin,
+            tls_identity: &server.tls_identity,
+            roots_reloader,
+            extra_headers: upgrade_headers,
+        },
+        addr_offset,
+        candidate_deadline,
+        walk_deadline,
+        abort,
+    )
+    .map_err(|e| {
+        let code = e.code();
+        let msg = format!("endpoint {}: {}", endpoint_label, e.msg());
+        e.reclassified(code, msg)
+    })?;
+
+    let server_info = match initial_frame {
+        Some((header, payload)) => match decode_server_info_frame(header, &payload) {
+            Ok(info) => Some(info),
+            Err(e) => {
+                transport.close_in_place();
+                return Err(e);
+            }
+        },
+        None => None,
+    };
+
+    if !matches!(cfg.target, Target::Any) {
+        match server_info.as_ref() {
+            None => {
+                transport.close_in_place();
+                return Err(fmt!(
+                    RoleMismatch,
+                    "endpoint {} supplied no SERVER_INFO and cannot match target={:?}",
+                    endpoint_label,
+                    cfg.target
+                ));
+            }
+            Some(info) if !target_matches(cfg.target, info.role) => {
+                transport.close_in_place();
+                let role = info.role;
+                let role_name = role.as_str();
+                let reject =
+                    UpgradeReject::new(role.as_u8(), role_name.clone(), info.zone_id.clone());
+                return Err(Error::new(
+                    ErrorCode::RoleMismatch,
+                    format!(
+                        "endpoint {} role={} cluster={:?} does not match target={:?}",
+                        endpoint_label, role_name, info.cluster_id, cfg.target,
+                    ),
+                )
+                .with_upgrade_reject(reject)
+                .with_server_info(info.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    // Strict zone policy: if SERVER_INFO advertises a non-empty zone that
+    // contradicts the configured client zone, classify as a topological reject.
+    if cfg.zone_policy == ZonePolicy::Strict
+        && let Some(info) = server_info.as_ref()
+        && let Some(server_zone) = info
+            .zone_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|z| !z.is_empty())
+        && let Some(client_zone) = cfg.zone.as_deref().map(str::trim)
+        && !server_zone.eq_ignore_ascii_case(client_zone)
+    {
+        transport.close_in_place();
+        // Use `roles::UNKNOWN_NAME` and a non-PRIMARY_CATCHUP role label so
+        // `UpgradeReject::is_transient()` always classifies a strict-zone
+        // mismatch as a topological rejection, even when `info.role` is
+        // `ServerRole::PrimaryCatchup`.
+        let reject = UpgradeReject::new(
+            crate::egress::wire::roles::UNKNOWN_NAME,
+            "ZONE_MISMATCH".to_string(),
+            info.zone_id.clone(),
+        );
+        return Err(Error::new(
+            ErrorCode::RoleMismatch,
+            format!(
+                "endpoint {} zone={} does not match strict client zone={}",
+                endpoint_label, server_zone, client_zone
+            ),
+        )
+        .with_upgrade_reject(reject)
+        .with_server_info(info.clone()));
+    }
+
+    Ok((transport, server_info))
+}
+
+/// Runs a single monotonic discovery connect walk bounded by `walk_deadline`
+/// (`<= 128` dials, `<= 1` single-flight refresh on `421`/server-info mismatch,
+/// quorum-loss fallback when a prior valid snapshot exists).
+fn connect_discovery_walk(
+    disc: &mut DiscoveryReaderState,
+    cfg: &ReaderConfig,
+    walk_deadline: Instant,
+    failover_budget_deadline: Option<Instant>,
+    has_prior_failover_err: bool,
+) -> Result<DiscoveryWalkOutcome> {
+    if let Some(fork) = disc.latched_fork() {
+        return Err(fork);
+    }
+
+    let (walk_abort, _walk_sub) = disc.make_walk_abort()?;
+    disc.sync_router_from_latest()?;
+
+    let mut has_prior_snapshot = disc.router.snapshot().is_some();
+    let mut used_stale_fallback = false;
+    let mut stale_fallback_reason: Option<String> = None;
+    let mut refresh_used_this_walk = false;
+
+    let run_refresh = |disc: &mut DiscoveryReaderState,
+                       has_prior_snapshot: &mut bool,
+                       used_stale_fallback: &mut bool,
+                       stale_fallback_reason: &mut Option<String>,
+                       refresh_used_this_walk: &mut bool|
+     -> Result<()> {
+        *refresh_used_this_walk = true;
+        let now = Instant::now();
+        let refresh_timeout = compute_discovery_refresh_timeout(
+            disc.lookup_timeout(),
+            walk_deadline,
+            failover_budget_deadline,
+            *has_prior_snapshot,
+            now,
+        );
+        if refresh_timeout.is_zero() {
+            if *has_prior_snapshot {
+                return Ok(());
+            }
+            return Err(Error::new(
+                ErrorCode::DiscoveryUnavailable,
+                "coordinator discovery lookup deadline exceeded",
+            ));
+        }
+        match disc.refresh_for_read(refresh_timeout, &walk_abort) {
+            DiscoveryOutcome::Ok(_snapshot) => {
+                disc.sync_router_from_latest()?;
+                *has_prior_snapshot = disc.router.snapshot().is_some();
+                Ok(())
+            }
+            DiscoveryOutcome::Unavailable { reason, detail, .. } => {
+                if *has_prior_snapshot {
+                    *used_stale_fallback = true;
+                    *stale_fallback_reason = Some(format!("reason={reason}: {detail}"));
+                    warn_discovery_throttled(
+                        DiscoveryWarnEvent::QuorumLossFallback,
+                        "coordinator unavailable during read refresh; routing against last valid topology snapshot",
+                    );
+                    Ok(())
+                } else {
+                    Err(Error::new(
+                        ErrorCode::DiscoveryUnavailable,
+                        format!("coordinator discovery unavailable (reason={reason}): {detail}"),
+                    ))
+                }
+            }
+            DiscoveryOutcome::Refused { detail, .. } => {
+                Err(Error::new(ErrorCode::DiscoveryRefused, detail))
+            }
+            DiscoveryOutcome::Tls(err) => Err(err),
+            DiscoveryOutcome::Cancelled(err) => {
+                if let Some(fork) = disc.latched_fork() {
+                    return Err(fork);
+                }
+                Err(err)
+            }
+            DiscoveryOutcome::Protocol(err) => Err(err),
+        }
+    };
+
+    if !has_prior_snapshot || disc.is_stale(Instant::now()) {
+        run_refresh(
+            disc,
+            &mut has_prior_snapshot,
+            &mut used_stale_fallback,
+            &mut stale_fallback_reason,
+            &mut refresh_used_this_walk,
+        )?;
+    }
+
+    let mut upgrade_headers =
+        match upgrade_headers_for_walk(cfg, Some(walk_deadline), Some(&walk_abort)) {
+            Ok(headers) => headers,
+            Err(err) => {
+                if let Some(fork) = disc.latched_fork() {
+                    return Err(fork);
+                }
+                return Err(err);
+            }
+        };
+    if let Some(fork) = disc.latched_fork() {
+        return Err(fork);
+    }
+    if walk_abort.is_aborted() {
+        return Err(Error::new(
+            ErrorCode::Cancelled,
+            "discovery reader connect cancelled",
+        ));
+    }
+    if cfg.token_provider.is_some() {
+        ensure_walk_deadline(Some(walk_deadline))?;
+    }
+
+    let mut auth_rotation_retry_used = false;
+    let mut tried: HashSet<ServerKey> = HashSet::new();
+    let mut dials: u32 = 0;
+    let mut last_role_mismatch: Option<Error> = None;
+    let mut last_transport_err: Option<Error> = None;
+
+    while dials < MAX_DISCOVERY_DIALS_PER_WALK {
+        if let Some(fork) = disc.latched_fork() {
+            return Err(fork);
+        }
+        if walk_abort.is_aborted() {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "discovery reader connect cancelled",
+            ));
+        }
+        let now = Instant::now();
+        let rem = walk_deadline.saturating_duration_since(now);
+        if rem.is_zero() {
+            break;
+        }
+
+        disc.sync_router_from_latest()?;
+
+        let candidates = match disc.router.ranked_candidates(now) {
+            Ok(list) => list,
+            Err(err) => {
+                if !refresh_used_this_walk {
+                    run_refresh(
+                        disc,
+                        &mut has_prior_snapshot,
+                        &mut used_stale_fallback,
+                        &mut stale_fallback_reason,
+                        &mut refresh_used_this_walk,
+                    )?;
+                    match disc.router.ranked_candidates(Instant::now()) {
+                        Ok(list) => list,
+                        Err(err2) => {
+                            return Err(if used_stale_fallback {
+                                annotate_stale_snapshot_error(
+                                    err2,
+                                    stale_fallback_reason.as_deref(),
+                                )
+                            } else {
+                                err2
+                            });
+                        }
+                    }
+                } else {
+                    return Err(if used_stale_fallback {
+                        annotate_stale_snapshot_error(err, stale_fallback_reason.as_deref())
+                    } else {
+                        err
+                    });
+                }
+            }
+        };
+
+        let untried_count = candidates
+            .iter()
+            .filter(|c| !tried.contains(&c.server_key()))
+            .count();
+        let Some(candidate) = candidates
+            .into_iter()
+            .find(|c| !tried.contains(&c.server_key()))
+        else {
+            break;
+        };
+
+        // Recompute `now` and remaining budget AFTER any in-loop refresh so
+        // synchronous refresh latency never produces an already-expired
+        // `candidate_deadline` that falsely penalizes the top-ranked replica.
+        let dial_now = Instant::now();
+        let dial_rem = walk_deadline.saturating_duration_since(dial_now);
+        if dial_rem.is_zero() {
+            break;
+        }
+
+        let key = candidate.server_key();
+        tried.insert(key.clone());
+        dials = dials.saturating_add(1);
+
+        let candidate_budget = split_linear_budget(dial_rem, untried_count.max(1));
+        let candidate_deadline = dial_now
+            .checked_add(candidate_budget)
+            .map_or(walk_deadline, |d| d.min(walk_deadline));
+
+        let roots_reloader = Arc::clone(disc.roots_reloader());
+        let mut connected = connect_discovered_server(
+            cfg,
+            &candidate,
+            &roots_reloader,
+            &mut disc.addr_offset,
+            &upgrade_headers,
+            candidate_deadline,
+            walk_deadline,
+            &walk_abort,
+        );
+
+        // Mirror static 401 token-provider rotation retry on one endpoint.
+        if matches!(&connected, Err(err) if err.upgrade_401_allows_token_refresh())
+            && !auth_rotation_retry_used
+            && cfg.token_provider.is_some()
+            && dials < MAX_DISCOVERY_DIALS_PER_WALK
+        {
+            auth_rotation_retry_used = true;
+            if let Some(fork) = disc.latched_fork() {
+                return Err(fork);
+            }
+            if walk_abort.is_aborted() {
+                return Err(Error::new(
+                    ErrorCode::Cancelled,
+                    "discovery reader connect cancelled",
+                ));
+            }
+            if ensure_walk_deadline(Some(walk_deadline)).is_err() {
+                if let Err(err) = connected {
+                    return Err(err);
+                }
+            } else {
+                let rotated_headers = match crate::token_provider::with_rejected_credential(
+                    authorization_header(&upgrade_headers),
+                    || upgrade_headers_for_walk(cfg, Some(walk_deadline), Some(&walk_abort)),
+                ) {
+                    Ok(headers) => headers,
+                    Err(error) if is_walk_deadline_cutoff(&error) => {
+                        return match connected {
+                            Err(auth_error) => Err(auth_error),
+                            Ok(_) => Err(error),
+                        };
+                    }
+                    Err(error) => {
+                        if let Some(fork) = disc.latched_fork() {
+                            return Err(fork);
+                        }
+                        return Err(error);
+                    }
+                };
+                if let Some(fork) = disc.latched_fork() {
+                    return Err(fork);
+                }
+                if walk_abort.is_aborted() {
+                    return Err(Error::new(
+                        ErrorCode::Cancelled,
+                        "discovery reader connect cancelled",
+                    ));
+                }
+                if ensure_walk_deadline(Some(walk_deadline)).is_err() {
+                    return match connected {
+                        Err(auth_error) => Err(auth_error),
+                        Ok(_) => Err(Error::new(ErrorCode::SocketError, WALK_DEADLINE_CUTOFF_MSG)),
+                    };
+                }
+                if authorization_header(&rotated_headers) != authorization_header(&upgrade_headers)
+                {
+                    upgrade_headers = rotated_headers;
+                    dials = dials.saturating_add(1);
+                    connected = connect_discovered_server(
+                        cfg,
+                        &candidate,
+                        &roots_reloader,
+                        &mut disc.addr_offset,
+                        &upgrade_headers,
+                        walk_deadline,
+                        walk_deadline,
+                        &walk_abort,
+                    );
+                }
+            }
+        }
+
+        match connected {
+            Ok((mut transport, server_info)) => {
+                if let Some(fork) = disc.latched_fork() {
+                    transport.close_in_place();
+                    return Err(fork);
+                }
+                if walk_abort.is_aborted() {
+                    transport.close_in_place();
+                    return Err(Error::new(
+                        ErrorCode::Cancelled,
+                        "discovery reader connect cancelled",
+                    ));
+                }
+                if let Some(info) = server_info.as_ref() {
+                    disc.router
+                        .record_observed_zone(&key, info.zone_id.as_deref());
+                }
+                disc.router.record_success(&key);
+                return Ok(DiscoveryWalkOutcome {
+                    server: candidate,
+                    transport,
+                    server_info,
+                    dials,
+                });
+            }
+            Err(err) => {
+                if let Some(fork) = disc.latched_fork() {
+                    return Err(fork);
+                }
+                if is_discovery_walk_terminal(&err) {
+                    return Err(err);
+                }
+                if err.code() == ErrorCode::RoleMismatch {
+                    let reject = err.upgrade_reject();
+                    let transient = reject.is_some_and(|r| r.is_transient());
+                    if let Some(r) = reject {
+                        disc.router.record_observed_zone(&key, r.zone.as_deref());
+                    }
+                    disc.router
+                        .record_role_reject(&key, transient, Instant::now());
+                    last_role_mismatch = Some(err);
+
+                    // Run at most one single-flight refresh per connect walk on
+                    // HTTP 421 or SERVER_INFO role/strict-zone mismatch.
+                    if !refresh_used_this_walk {
+                        run_refresh(
+                            disc,
+                            &mut has_prior_snapshot,
+                            &mut used_stale_fallback,
+                            &mut stale_fallback_reason,
+                            &mut refresh_used_this_walk,
+                        )?;
+                    }
+                } else {
+                    disc.router.record_transport_error(&key, Instant::now());
+                    last_transport_err = Some(err);
+                }
+            }
+        }
+    }
+
+    if dials == 0
+        && last_role_mismatch.is_none()
+        && last_transport_err.is_none()
+        && failover_budget_deadline.is_some()
+        && walk_deadline_passed(Some(walk_deadline))
+        && (!used_stale_fallback || has_prior_failover_err)
+    {
+        return Err(Error::new(ErrorCode::SocketError, WALK_DEADLINE_CUTOFF_MSG));
+    }
+
+    let final_err = last_role_mismatch
+        .or(last_transport_err)
+        .unwrap_or_else(|| {
+            fmt!(
+                ConnectTimeout,
+                "all discovered servers unreachable within connect budget (dials={})",
+                dials
+            )
+        });
+    if used_stale_fallback {
+        return Err(annotate_stale_snapshot_error(
+            final_err,
+            stale_fallback_reason.as_deref(),
+        ));
+    }
+    Err(final_err)
+}
+
 /// The `Authorization` header value from an upgrade header set, if present.
 /// Used to tell a rotated credential from an unchanged one after a 401.
-fn authorization_header<'a>(headers: &'a [(&'static str, String)]) -> Option<&'a str> {
+fn authorization_header<'a>(
+    headers: &'a [(&'static str, zeroize::Zeroizing<String>)],
+) -> Option<&'a str> {
     headers
         .iter()
         .find_map(|(name, value)| (*name == "Authorization").then_some(value.as_str()))
@@ -3361,11 +4694,35 @@ fn is_walk_deadline_cutoff(error: &Error) -> bool {
 fn upgrade_headers_for_walk(
     cfg: &ReaderConfig,
     deadline: Option<std::time::Instant>,
-) -> Result<Vec<(&'static str, String)>> {
-    let result = match deadline {
-        Some(deadline) => cfg.upgrade_headers_until(|| std::time::Instant::now() >= deadline),
-        None => cfg.upgrade_headers(),
-    };
+    abort: Option<&LookupAbortHandle>,
+) -> Result<Vec<(&'static str, zeroize::Zeroizing<String>)>> {
+    if abort.is_some_and(|a| a.is_aborted()) {
+        return Err(Error::new(
+            ErrorCode::Cancelled,
+            "discovery reader connect cancelled",
+        ));
+    }
+    let result = match (deadline, abort) {
+        (Some(deadline), Some(abort)) => cfg
+            .upgrade_headers_until(|| abort.is_aborted() || std::time::Instant::now() >= deadline),
+        (Some(deadline), None) => {
+            cfg.upgrade_headers_until(|| std::time::Instant::now() >= deadline)
+        }
+        (None, Some(abort)) => cfg.upgrade_headers_until(|| abort.is_aborted()),
+        (None, None) => cfg.upgrade_headers(),
+    }
+    .map(|headers| {
+        headers
+            .into_iter()
+            .map(|(name, value)| (name, zeroize::Zeroizing::new(value)))
+            .collect()
+    });
+    if abort.is_some_and(|a| a.is_aborted()) {
+        return Err(Error::new(
+            ErrorCode::Cancelled,
+            "discovery reader connect cancelled",
+        ));
+    }
     match result {
         Err(error)
             if crate::token_provider::is_provider_shutdown_error(&error)
@@ -3397,7 +4754,7 @@ fn upgrade_headers_for_walk(
 /// walk bails on the first occurrence per spec §6 / §11.9.3.
 fn walk_via_tracker(
     tracker: &mut HostHealthTracker,
-    cfg: &Arc<ReaderConfig>,
+    cfg: &ReaderConfig,
     allow_reset_pass: bool,
     terminal_codes: &[ErrorCode],
     deadline: Option<std::time::Instant>,
@@ -3413,7 +4770,7 @@ fn walk_via_tracker(
     // and immediately discard one socket per endpoint (or twice per endpoint
     // when the reconnect fall-through pass runs). The next outer reconnect
     // round calls this function again and therefore polls the provider afresh.
-    let mut upgrade_headers = upgrade_headers_for_walk(cfg, deadline)?;
+    let mut upgrade_headers = upgrade_headers_for_walk(cfg, deadline, None)?;
     // Provider resolution during failover is isolated and cancellation-aware.
     // Re-check immediately afterwards so a result racing the deadline is never
     // followed by endpoint dials or a second credential resolution. A static
@@ -3444,7 +4801,7 @@ fn walk_via_tracker(
             }
         };
         dials = dials.saturating_add(1);
-        let mut connected = Reader::connect_endpoint(cfg.as_ref(), idx, &upgrade_headers);
+        let mut connected = Reader::connect_endpoint(cfg, idx, &upgrade_headers);
         // A valid credential can expire during endpoint setup. On one definite
         // 401, ask only a rotating provider for a fresh header and replay this
         // same endpoint once when the value changed. Endpoint failover still
@@ -3470,7 +4827,7 @@ fn walk_via_tracker(
             // `OidcDeviceAuth` refreshes it rather than handing it back.
             let rotated_headers = match crate::token_provider::with_rejected_credential(
                 authorization_header(&upgrade_headers),
-                || upgrade_headers_for_walk(cfg, deadline),
+                || upgrade_headers_for_walk(cfg, deadline, None),
             ) {
                 Ok(headers) => headers,
                 Err(error) if is_walk_deadline_cutoff(&error) => {
@@ -3495,7 +4852,7 @@ fn walk_via_tracker(
             if authorization_header(&rotated_headers) != authorization_header(&upgrade_headers) {
                 upgrade_headers = rotated_headers;
                 dials = dials.saturating_add(1);
-                connected = Reader::connect_endpoint(cfg.as_ref(), idx, &upgrade_headers);
+                connected = Reader::connect_endpoint(cfg, idx, &upgrade_headers);
             }
         }
         match connected {
@@ -3583,12 +4940,19 @@ fn read_server_info_frame(transport: &mut WsTransport, timeout: Duration) -> Res
     let result = transport.read_frame();
     transport.set_read_timeout(None);
     let (header, payload) = result?;
+    decode_server_info_frame(header, &payload)
+}
+
+fn decode_server_info_frame(
+    header: crate::egress::wire::header::FrameHeader,
+    payload: &bytes::Bytes,
+) -> Result<ServerInfo> {
     let mut dict = SymbolDict::new();
     let mut query_schema: Option<Schema> = None;
     let mut zstd_scratch = ZstdScratch::new();
     let event = decode_frame(
         header,
-        &payload,
+        payload,
         &mut dict,
         &mut query_schema,
         &mut zstd_scratch,
@@ -3856,13 +5220,26 @@ mod tests {
             ProtocolError,
             CouldNotResolveAddr,
             RoleMismatch,
+            DiscoveryUnavailable,
+            NoEligibleServer,
         ] {
+            let err = Error::new(code, "test");
             assert!(
-                is_failover_eligible(code),
+                is_failover_eligible(&err),
                 "{:?} must be failover-eligible",
                 code
             );
         }
+        // Provenance-qualified non-eligible errors: coordinator TLS and discovery ProtocolError.
+        assert!(!is_failover_eligible(
+            &Error::new(TlsError, "coord tls").with_coordinator_tls_error()
+        ));
+        assert!(!is_failover_eligible(
+            &Error::new(ProtocolError, "disc proto").with_discovery_protocol_error()
+        ));
+        assert!(!is_failover_eligible(
+            &Error::new(ProtocolError, "raft fork").with_raft_history_fork()
+        ));
         // Not eligible: failures that signal a hard problem
         // (credentials, config, server build) which would fail
         // identically on every endpoint, OR are client-side
@@ -3882,14 +5259,17 @@ mod tests {
             LimitExceeded,
             ServerLimitExceeded,
             Cancelled,
+            DiscoveryRefused,
+            ManagedHandshakeRefused,
             // A timeout is the server having done exactly what it was
             // told. Replaying it on another endpoint would re-run the
             // work under the same budget and, for a write, risk applying
             // a statement the first attempt may already have applied.
             QueryTimeout,
         ] {
+            let err = Error::new(code, "test");
             assert!(
-                !is_failover_eligible(code),
+                !is_failover_eligible(&err),
                 "{:?} must NOT be failover-eligible",
                 code
             );
@@ -4040,6 +5420,7 @@ mod tests {
         let error = upgrade_headers_for_walk(
             &cfg,
             Some(std::time::Instant::now() + Duration::from_millis(20)),
+            None,
         )
         .unwrap_err();
         assert_eq!(error.code(), ErrorCode::SocketError);
@@ -4228,5 +5609,2346 @@ mod tests {
         // Data already delivered — only the reset hook unlocks replay.
         assert!(would_silently_duplicate(true, false));
         assert!(!would_silently_duplicate(true, true));
+    }
+
+    // -----------------------------------------------------------------------
+    // Coordinator discovery Reader unit tests
+    // -----------------------------------------------------------------------
+
+    mod discovery_tests {
+        use super::*;
+        use crate::discovery::types::{
+            Cursor as DiscoveryCursor, DiscoveryServerRole, ObservedScopePins, ParsedQwpOrigin,
+            PrimaryProjection, ReasonCode, TlsPeerName,
+        };
+        use crate::egress::wire::capabilities::CAP_ZONE;
+        use crate::egress::wire::header::PROTOCOL_VERSION;
+        use rustls_pki_types::pem::PemObject;
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+        use std::collections::VecDeque;
+        use std::io::{Read, Write};
+        use std::net::{SocketAddr, TcpListener};
+        use std::num::NonZeroU64;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        const AUTH_UUID: &str = "11111111-2222-4333-8444-555555555555";
+        const DB_UUID: &str = "22222222-3333-4444-8555-666666666666";
+
+        fn nz(v: u64) -> NonZeroU64 {
+            NonZeroU64::new(v).expect("non-zero")
+        }
+
+        fn node_uuid(id: u32) -> String {
+            format!("00000000-0000-4000-8000-{id:012x}")
+        }
+
+        fn tls_fixture_path(name: &str) -> std::path::PathBuf {
+            let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            p.pop();
+            p.push("tls_certs");
+            p.push(name);
+            p
+        }
+
+        fn test_tls_server_config() -> Arc<rustls::ServerConfig> {
+            let cert_bytes = std::fs::read(tls_fixture_path("server.crt")).unwrap();
+            let key_bytes = std::fs::read(tls_fixture_path("server.key")).unwrap();
+            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            let key = PrivateKeyDer::from_pem_slice(&key_bytes).unwrap();
+            Arc::new(
+                rustls::ServerConfig::builder_with_provider(crate::tls_crypto::provider())
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(certs, key)
+                    .unwrap(),
+            )
+        }
+
+        fn wrap_qwp1_frame(payload: &[u8]) -> Vec<u8> {
+            let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
+            frame.extend_from_slice(b"QWP1");
+            frame.push(PROTOCOL_VERSION);
+            frame.push(0); // flags
+            frame.extend_from_slice(&0u16.to_le_bytes()); // table_count
+            frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            frame.extend_from_slice(payload);
+            frame
+        }
+
+        fn write_ws_binary_frame<W: Write>(w: &mut W, payload: &[u8]) -> std::io::Result<()> {
+            let mut hdr = Vec::with_capacity(10);
+            hdr.push(0x82); // FIN + Binary
+            if payload.len() < 126 {
+                hdr.push(payload.len() as u8);
+            } else if payload.len() <= u16::MAX as usize {
+                hdr.push(126);
+                hdr.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            } else {
+                hdr.push(127);
+                hdr.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+            }
+            w.write_all(&hdr)?;
+            w.write_all(payload)?;
+            w.flush()
+        }
+
+        fn read_client_ws_frame<R: Read>(r: &mut R) -> std::io::Result<Option<Vec<u8>>> {
+            let mut head = [0u8; 2];
+            if let Err(e) = r.read_exact(&mut head) {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    return Ok(None);
+                }
+                return Err(e);
+            }
+            let opcode = head[0] & 0x0F;
+            let masked = (head[1] & 0x80) != 0;
+            let len7 = head[1] & 0x7F;
+            let len: usize = match len7 {
+                0..=125 => len7 as usize,
+                126 => {
+                    let mut b = [0u8; 2];
+                    r.read_exact(&mut b)?;
+                    u16::from_be_bytes(b) as usize
+                }
+                _ => {
+                    let mut b = [0u8; 8];
+                    r.read_exact(&mut b)?;
+                    u64::from_be_bytes(b) as usize
+                }
+            };
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                r.read_exact(&mut m)?;
+                Some(m)
+            } else {
+                None
+            };
+            let mut payload = vec![0u8; len];
+            r.read_exact(&mut payload)?;
+            if let Some(m) = mask {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= m[i % 4];
+                }
+            }
+            if opcode == 0x8 {
+                return Ok(None);
+            }
+            Ok(Some(payload))
+        }
+
+        fn build_server_info_payload(role: ServerRole, zone: Option<&str>) -> Vec<u8> {
+            let caps = if zone.is_some() { CAP_ZONE } else { 0u32 };
+            let mut p = vec![MsgKind::ServerInfo.as_u8()];
+            p.push(role.as_u8());
+            p.extend_from_slice(&1u64.to_le_bytes()); // epoch
+            p.extend_from_slice(&caps.to_le_bytes());
+            p.extend_from_slice(&0i64.to_le_bytes()); // wall_ns
+            let cluster = b"test-cluster";
+            p.extend_from_slice(&(cluster.len() as u16).to_le_bytes());
+            p.extend_from_slice(cluster);
+            let node = b"test-node";
+            p.extend_from_slice(&(node.len() as u16).to_le_bytes());
+            p.extend_from_slice(node);
+            if let Some(z) = zone {
+                p.extend_from_slice(&(z.len() as u16).to_le_bytes());
+                p.extend_from_slice(z.as_bytes());
+            }
+            p
+        }
+
+        fn build_result_end_payload(rid: i64) -> Vec<u8> {
+            let mut p = vec![MsgKind::ResultEnd.as_u8()];
+            p.extend_from_slice(&rid.to_le_bytes());
+            varint::encode_u64(0, &mut p); // final_seq
+            varint::encode_u64(0, &mut p); // total_rows
+            p
+        }
+
+        #[derive(Clone)]
+        enum MockQwpBehavior {
+            /// Accept WS, send SERVER_INFO, respond to each QUERY_REQUEST with RESULT_END.
+            ServeQueries {
+                role: ServerRole,
+                zone: Option<String>,
+            },
+            /// Accept WS, send SERVER_INFO, then drop socket on the first QUERY_REQUEST.
+            DropOnFirstQuery {
+                role: ServerRole,
+                zone: Option<String>,
+            },
+            /// Reject HTTP upgrade with 421 + X-QuestDB-Role (+ optional X-QuestDB-Zone).
+            Reject421 { role: String, zone: Option<String> },
+            /// Accept only `Authorization: Bearer <expected_token>`, otherwise return
+            /// a QuestDB-faithful chunked 401 Unauthorized with `WWW-Authenticate`.
+            RequireBearerTokenChunked401 {
+                expected_token: String,
+                role: ServerRole,
+                zone: Option<String>,
+                www_authenticate: String,
+            },
+            /// Accept WS 101 then continuously send unsolicited Pong frames without
+            /// ever sending SERVER_INFO, stopping once `stop` is set or write fails.
+            PongChatterNoServerInfo { stop: Arc<AtomicBool> },
+            /// Accept WS 101, signal `entered`, and block on `release` before either
+            /// closing or sending `SERVER_INFO` (if `send_after_release` is `Some`).
+            HoldBeforeServerInfo {
+                entered: Arc<(Mutex<bool>, std::sync::Condvar)>,
+                release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+                send_after_release: Option<(ServerRole, Option<String>)>,
+            },
+        }
+
+        fn graceful_tls_shutdown(
+            conn: &mut rustls::ServerConnection,
+            tcp: &mut std::net::TcpStream,
+        ) {
+            conn.send_close_notify();
+            while conn.wants_write() {
+                match conn.write_tls(tcp) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = tcp.flush();
+            let _ = tcp.shutdown(std::net::Shutdown::Write);
+            let _ = tcp.set_read_timeout(Some(Duration::from_millis(200)));
+            let deadline = Instant::now() + Duration::from_millis(200);
+            let mut drain = [0u8; 256];
+            while Instant::now() < deadline {
+                match tcp.read(&mut drain) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+
+        struct MockTlsQwpServer {
+            addr: SocketAddr,
+            stop: Arc<AtomicBool>,
+            close_new_conns: Arc<AtomicBool>,
+            accept_count: Arc<AtomicUsize>,
+            join: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl MockTlsQwpServer {
+            fn start(behavior: MockQwpBehavior) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server_cfg = test_tls_server_config();
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_bg = Arc::clone(&stop);
+                let close_new_conns = Arc::new(AtomicBool::new(false));
+                let close_new_bg = Arc::clone(&close_new_conns);
+                let accept_count = Arc::new(AtomicUsize::new(0));
+                let accept_bg = Arc::clone(&accept_count);
+
+                let join = std::thread::spawn(move || {
+                    let mut workers = Vec::new();
+                    while !stop_bg.load(Ordering::Acquire) {
+                        match listener.accept() {
+                            Ok((mut tcp, _)) => {
+                                accept_bg.fetch_add(1, Ordering::AcqRel);
+                                if close_new_bg.load(Ordering::Acquire) {
+                                    drop(tcp);
+                                    continue;
+                                }
+                                let _ = tcp.set_nonblocking(false);
+                                let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+                                let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+                                let cfg = Arc::clone(&server_cfg);
+                                let beh = behavior.clone();
+                                workers.push(std::thread::spawn(move || {
+                                    let Ok(mut conn) = rustls::ServerConnection::new(cfg) else {
+                                        return;
+                                    };
+                                    let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+                                    let mut req = Vec::new();
+                                    let mut buf = [0u8; 4096];
+                                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        match stream.read(&mut buf) {
+                                            Ok(0) | Err(_) => return,
+                                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                                        }
+                                    }
+                                    let Ok(req_str) = String::from_utf8(req) else {
+                                        return;
+                                    };
+                                    let Some(ws_key) = req_str
+                                        .lines()
+                                        .find(|l| {
+                                            l.to_ascii_lowercase().starts_with("sec-websocket-key:")
+                                        })
+                                        .and_then(|l| l.split_once(':'))
+                                        .map(|(_, v)| v.trim())
+                                    else {
+                                        return;
+                                    };
+
+                                    match beh {
+                                        MockQwpBehavior::PongChatterNoServerInfo { stop } => {
+                                            let accept = crate::ws::crypto::compute_accept(ws_key);
+                                            let resp = format!(
+                                                "HTTP/1.1 101 Switching Protocols\r\n\
+                                                 Upgrade: websocket\r\n\
+                                                 Connection: Upgrade\r\n\
+                                                 Sec-WebSocket-Accept: {accept}\r\n\
+                                                 X-QWP-Version: 1\r\n\
+                                                 X-QWP-Content-Encoding: raw\r\n\r\n"
+                                            );
+                                            if stream.write_all(resp.as_bytes()).is_err()
+                                                || stream.flush().is_err()
+                                            {
+                                                return;
+                                            }
+                                            while !stop.load(Ordering::Acquire) {
+                                                // Unsolicited empty WS Pong frame (FIN=1, opcode=0xA, len=0).
+                                                if stream.write_all(&[0x8Au8, 0]).is_err()
+                                                    || stream.flush().is_err()
+                                                {
+                                                    return;
+                                                }
+                                                std::thread::sleep(Duration::from_millis(20));
+                                            }
+                                        }
+                                        MockQwpBehavior::HoldBeforeServerInfo {
+                                            entered,
+                                            release,
+                                            send_after_release,
+                                        } => {
+                                            let accept = crate::ws::crypto::compute_accept(ws_key);
+                                            let resp = format!(
+                                                "HTTP/1.1 101 Switching Protocols\r\n\
+                                                 Upgrade: websocket\r\n\
+                                                 Connection: Upgrade\r\n\
+                                                 Sec-WebSocket-Accept: {accept}\r\n\
+                                                 X-QWP-Version: 1\r\n\
+                                                 X-QWP-Content-Encoding: raw\r\n\r\n"
+                                            );
+                                            if stream.write_all(resp.as_bytes()).is_err()
+                                                || stream.flush().is_err()
+                                            {
+                                                return;
+                                            }
+                                            {
+                                                let mut e = entered.0.lock().unwrap();
+                                                *e = true;
+                                                entered.1.notify_all();
+                                            }
+                                            {
+                                                let mut r = release.0.lock().unwrap();
+                                                while !*r {
+                                                    r = release.1.wait(r).unwrap();
+                                                }
+                                            }
+                                            if let Some((role, zone)) = send_after_release {
+                                                let si =
+                                                    wrap_qwp1_frame(&build_server_info_payload(
+                                                        role,
+                                                        zone.as_deref(),
+                                                    ));
+                                                let _ = write_ws_binary_frame(&mut stream, &si);
+                                            }
+                                        }
+                                        MockQwpBehavior::Reject421 { role, zone } => {
+                                            let zone_hdr = zone
+                                                .as_deref()
+                                                .map(|z| format!("X-QuestDB-Zone: {z}\r\n"))
+                                                .unwrap_or_default();
+                                            let resp = format!(
+                                                "HTTP/1.1 421 Misdirected Request\r\n\
+                                                 X-QuestDB-Role: {role}\r\n\
+                                                 {zone_hdr}\
+                                                 Content-Length: 0\r\n\r\n"
+                                            );
+                                            let _ = stream.write_all(resp.as_bytes());
+                                            let _ = stream.flush();
+                                            graceful_tls_shutdown(&mut conn, &mut tcp);
+                                        }
+                                        MockQwpBehavior::ServeQueries { role, zone } => {
+                                            let accept = crate::ws::crypto::compute_accept(ws_key);
+                                            let resp = format!(
+                                                "HTTP/1.1 101 Switching Protocols\r\n\
+                                                 Upgrade: websocket\r\n\
+                                                 Connection: Upgrade\r\n\
+                                                 Sec-WebSocket-Accept: {accept}\r\n\
+                                                 X-QWP-Version: 1\r\n\
+                                                 X-QWP-Content-Encoding: raw\r\n\r\n"
+                                            );
+                                            if stream.write_all(resp.as_bytes()).is_err()
+                                                || stream.flush().is_err()
+                                            {
+                                                return;
+                                            }
+                                            let si = wrap_qwp1_frame(&build_server_info_payload(
+                                                role,
+                                                zone.as_deref(),
+                                            ));
+                                            if write_ws_binary_frame(&mut stream, &si).is_err() {
+                                                return;
+                                            }
+                                            while let Ok(Some(msg)) =
+                                                read_client_ws_frame(&mut stream)
+                                            {
+                                                if msg.len() >= 9
+                                                    && msg[0] == MsgKind::QueryRequest.as_u8()
+                                                {
+                                                    let rid = i64::from_le_bytes(
+                                                        msg[1..9].try_into().unwrap(),
+                                                    );
+                                                    let end = wrap_qwp1_frame(
+                                                        &build_result_end_payload(rid),
+                                                    );
+                                                    if write_ws_binary_frame(&mut stream, &end)
+                                                        .is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        MockQwpBehavior::DropOnFirstQuery { role, zone } => {
+                                            let accept = crate::ws::crypto::compute_accept(ws_key);
+                                            let resp = format!(
+                                                "HTTP/1.1 101 Switching Protocols\r\n\
+                                                 Upgrade: websocket\r\n\
+                                                 Connection: Upgrade\r\n\
+                                                 Sec-WebSocket-Accept: {accept}\r\n\
+                                                 X-QWP-Version: 1\r\n\
+                                                 X-QWP-Content-Encoding: raw\r\n\r\n"
+                                            );
+                                            if stream.write_all(resp.as_bytes()).is_err()
+                                                || stream.flush().is_err()
+                                            {
+                                                return;
+                                            }
+                                            let si = wrap_qwp1_frame(&build_server_info_payload(
+                                                role,
+                                                zone.as_deref(),
+                                            ));
+                                            if write_ws_binary_frame(&mut stream, &si).is_err() {
+                                                return;
+                                            }
+                                            // Wait for QUERY_REQUEST, then drop immediately without replying.
+                                            let _ = read_client_ws_frame(&mut stream);
+                                        }
+                                        MockQwpBehavior::RequireBearerTokenChunked401 {
+                                            expected_token,
+                                            role,
+                                            zone,
+                                            www_authenticate,
+                                        } => {
+                                            let expected_header =
+                                                format!("Bearer {expected_token}");
+                                            let auth_ok = req_str
+                                                .lines()
+                                                .find(|l| {
+                                                    l.to_ascii_lowercase()
+                                                        .starts_with("authorization:")
+                                                })
+                                                .and_then(|l| l.split_once(':'))
+                                                .map(|(_, v)| v.trim() == expected_header)
+                                                .unwrap_or(false);
+                                            if !auth_ok {
+                                                let resp = format!(
+                                                    "HTTP/1.1 401 Unauthorized\r\n\
+                                                     Transfer-Encoding: chunked\r\n\
+                                                     WWW-Authenticate: {www_authenticate}\r\n\r\n\
+                                                     c\r\nUnauthorized\r\n0\r\n\r\n"
+                                                );
+                                                let _ = stream.write_all(resp.as_bytes());
+                                                let _ = stream.flush();
+                                                graceful_tls_shutdown(&mut conn, &mut tcp);
+                                                return;
+                                            }
+                                            let accept = crate::ws::crypto::compute_accept(ws_key);
+                                            let resp = format!(
+                                                "HTTP/1.1 101 Switching Protocols\r\n\
+                                                 Upgrade: websocket\r\n\
+                                                 Connection: Upgrade\r\n\
+                                                 Sec-WebSocket-Accept: {accept}\r\n\
+                                                 X-QWP-Version: 1\r\n\
+                                                 X-QWP-Content-Encoding: raw\r\n\r\n"
+                                            );
+                                            if stream.write_all(resp.as_bytes()).is_err()
+                                                || stream.flush().is_err()
+                                            {
+                                                return;
+                                            }
+                                            let si = wrap_qwp1_frame(&build_server_info_payload(
+                                                role,
+                                                zone.as_deref(),
+                                            ));
+                                            if write_ws_binary_frame(&mut stream, &si).is_err() {
+                                                return;
+                                            }
+                                            while let Ok(Some(msg)) =
+                                                read_client_ws_frame(&mut stream)
+                                            {
+                                                if msg.len() >= 9
+                                                    && msg[0] == MsgKind::QueryRequest.as_u8()
+                                                {
+                                                    let rid = i64::from_le_bytes(
+                                                        msg[1..9].try_into().unwrap(),
+                                                    );
+                                                    let end = wrap_qwp1_frame(
+                                                        &build_result_end_payload(rid),
+                                                    );
+                                                    if write_ws_binary_frame(&mut stream, &end)
+                                                        .is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }));
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    for w in workers {
+                        let _ = w.join();
+                    }
+                });
+
+                Self {
+                    addr,
+                    stop,
+                    close_new_conns,
+                    accept_count,
+                    join: Some(join),
+                }
+            }
+
+            fn port(&self) -> u16 {
+                self.addr.port()
+            }
+
+            fn accepts(&self) -> usize {
+                self.accept_count.load(Ordering::Acquire)
+            }
+
+            fn start_closing_new_conns(&self) {
+                self.close_new_conns.store(true, Ordering::Release);
+            }
+        }
+
+        /// Blocking accept-and-close TCP listener for deterministic immediate-EOF
+        /// dial failures across Linux, macOS, and Windows (avoids Windows 1–2 s
+        /// closed-port SYN retries and nonblocking poll jitter).
+        struct AcceptAndCloseListener {
+            addr: SocketAddr,
+            stop: Arc<AtomicBool>,
+            accepts: Arc<AtomicUsize>,
+            join: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl AcceptAndCloseListener {
+            fn start() -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_bg = Arc::clone(&stop);
+                let accepts = Arc::new(AtomicUsize::new(0));
+                let accepts_bg = Arc::clone(&accepts);
+                let join = std::thread::spawn(move || {
+                    loop {
+                        match listener.accept() {
+                            Ok((tcp, _)) => {
+                                if stop_bg.load(Ordering::Acquire) {
+                                    drop(tcp);
+                                    break;
+                                }
+                                accepts_bg.fetch_add(1, Ordering::AcqRel);
+                                drop(tcp);
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                });
+                Self {
+                    addr,
+                    stop,
+                    accepts,
+                    join: Some(join),
+                }
+            }
+
+            fn port(&self) -> u16 {
+                self.addr.port()
+            }
+
+            fn shutdown(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                let _ = std::net::TcpStream::connect(self.addr);
+                if let Some(j) = self.join.take() {
+                    let _ = j.join();
+                }
+            }
+
+            fn stop_and_count(mut self) -> usize {
+                self.shutdown();
+                self.accepts.load(Ordering::Acquire)
+            }
+        }
+
+        impl Drop for AcceptAndCloseListener {
+            fn drop(&mut self) {
+                self.shutdown();
+            }
+        }
+
+        impl Drop for MockTlsQwpServer {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(j) = self.join.take() {
+                    let _ = j.join();
+                }
+            }
+        }
+
+        struct MockDiscoveryClient {
+            lookup_outcomes: Mutex<VecDeque<DiscoveryOutcome>>,
+            lookup_calls: AtomicUsize,
+            lookup_timeouts: Mutex<Vec<Duration>>,
+            lookup_delay: Mutex<Duration>,
+            on_lookup: Mutex<Option<Box<dyn Fn() + Send>>>,
+            watch_calls: AtomicUsize,
+            watch_attach_delays: Mutex<Vec<Duration>>,
+            watch_fail_eagain: AtomicBool,
+            watch_listener: Mutex<Option<Arc<dyn WatchListener>>>,
+            watch_stop: Mutex<Option<LookupAbortHandle>>,
+            closed: AtomicBool,
+        }
+
+        impl MockDiscoveryClient {
+            fn new(outcomes: Vec<DiscoveryOutcome>) -> Arc<Self> {
+                Arc::new(Self {
+                    lookup_outcomes: Mutex::new(VecDeque::from(outcomes)),
+                    lookup_calls: AtomicUsize::new(0),
+                    lookup_timeouts: Mutex::new(Vec::new()),
+                    lookup_delay: Mutex::new(Duration::ZERO),
+                    on_lookup: Mutex::new(None),
+                    watch_calls: AtomicUsize::new(0),
+                    watch_attach_delays: Mutex::new(Vec::new()),
+                    watch_fail_eagain: AtomicBool::new(false),
+                    watch_listener: Mutex::new(None),
+                    watch_stop: Mutex::new(None),
+                    closed: AtomicBool::new(false),
+                })
+            }
+
+            fn emit_watch(&self, event: WatchNotification) {
+                let listener = self.watch_listener.lock().unwrap().clone();
+                if let Some(l) = listener {
+                    l.on_notification(event);
+                }
+            }
+        }
+
+        impl DiscoveryClient for MockDiscoveryClient {
+            fn lookup_fresh(
+                &self,
+                timeout: Duration,
+                _abort: &LookupAbortHandle,
+            ) -> DiscoveryOutcome {
+                self.lookup_calls.fetch_add(1, Ordering::AcqRel);
+                self.lookup_timeouts.lock().unwrap().push(timeout);
+                let delay = *self.lookup_delay.lock().unwrap();
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                if let Some(hook) = self.on_lookup.lock().unwrap().take() {
+                    hook();
+                }
+                let mut q = self.lookup_outcomes.lock().unwrap();
+                if q.len() > 1 {
+                    q.pop_front().unwrap()
+                } else if let Some(last) = q.front() {
+                    last.clone()
+                } else {
+                    DiscoveryOutcome::Unavailable {
+                        reason: ReasonCode::AuthorityUnavailable,
+                        quorum_unavailable: true,
+                        detail: "mock queue empty".to_string(),
+                    }
+                }
+            }
+
+            fn watch(
+                &self,
+                _after_cursor: Option<DiscoveryCursor>,
+                attach_delay: Duration,
+                listener: Arc<dyn WatchListener>,
+                parent_stop: Option<LookupAbortHandle>,
+            ) -> Result<WatchHandle> {
+                self.watch_calls.fetch_add(1, Ordering::AcqRel);
+                self.watch_attach_delays.lock().unwrap().push(attach_delay);
+                if self.watch_fail_eagain.load(Ordering::Acquire) {
+                    return Err(Error::new(
+                        ErrorCode::SocketError,
+                        "simulated EAGAIN thread exhaustion",
+                    ));
+                }
+                let stop = parent_stop
+                    .as_ref()
+                    .map_or_else(LookupAbortHandle::new, LookupAbortHandle::child);
+                *self.watch_listener.lock().unwrap() = Some(listener);
+                *self.watch_stop.lock().unwrap() = Some(stop.clone());
+                Ok(WatchHandle::from_parts(stop, None))
+            }
+
+            fn pinned_scope(&self) -> ObservedScopePins {
+                ObservedScopePins {
+                    authority_id: Some(AUTH_UUID.to_string()),
+                    cluster: Some("test-cluster".to_string()),
+                    database_id: Some(DB_UUID.to_string()),
+                    storage_namespace: None,
+                }
+            }
+
+            fn close(&self) {
+                self.closed.store(true, Ordering::Release);
+            }
+        }
+
+        fn make_server(
+            id: u32,
+            port: u16,
+            role: DiscoveryServerRole,
+            zone: Option<&str>,
+            read_ready: bool,
+        ) -> DiscoveryServer {
+            DiscoveryServer {
+                node_id: node_uuid(id),
+                generation: nz(1),
+                endpoint_revision: nz(1),
+                role,
+                qwp_origin: ParsedQwpOrigin::parse(&format!("wss://127.0.0.1:{port}/")).unwrap(),
+                tls_identity: TlsPeerName::parse("localhost").unwrap(),
+                zone: zone.map(str::to_string),
+                read_ready,
+            }
+        }
+
+        fn make_snapshot(index: u64, servers: Vec<DiscoveryServer>) -> Arc<DiscoverySnapshot> {
+            Arc::new(DiscoverySnapshot {
+                cursor: DiscoveryCursor {
+                    authority_id: AUTH_UUID.to_string(),
+                    database_id: Some(DB_UUID.to_string()),
+                    term: nz(1),
+                    leader_id: 1,
+                    index: nz(index),
+                },
+                primary: PrimaryProjection::NoActive {
+                    reason: ReasonCode::None,
+                },
+                servers,
+            })
+        }
+
+        fn discovery_reader_cfg(extra: &str) -> (ReaderConfig, Arc<TlsRootsReloader>) {
+            let ca_path = tls_fixture_path("server_rootCA.pem");
+            let conf = format!(
+                "wss::discovery=coord1:9093;tls_roots={};{extra}",
+                ca_path.display()
+            );
+            let cfg = ReaderConfig::from_conf(conf).expect("discovery reader cfg");
+            let reloader = build_discovery_roots_reloader(&cfg).expect("roots reloader");
+            (cfg, reloader)
+        }
+
+        #[test]
+        fn discovery_failover_classification_and_deadline_preservation() {
+            // Read-path table: DiscoveryUnavailable & NoEligibleServer retry AND preserve on deadline.
+            for code in [ErrorCode::DiscoveryUnavailable, ErrorCode::NoEligibleServer] {
+                let err = Error::new(code, "detail");
+                assert!(is_failover_eligible(&err));
+                assert!(prefer_over_trigger(&err));
+                let exhausted = failover_deadline_exhausted_error(500, 3, Some(err));
+                assert_eq!(exhausted.code(), code);
+                assert!(prefer_over_trigger(&exhausted));
+            }
+
+            // DiscoveryRefused fails closed immediately and prefers over trigger.
+            let refused = Error::new(ErrorCode::DiscoveryRefused, "403");
+            assert!(!is_failover_eligible(&refused));
+            assert!(prefer_over_trigger(&refused));
+
+            // Discovery ProtocolError (fork and non-fork) fails closed and prefers over trigger.
+            let disc_proto =
+                Error::new(ErrorCode::ProtocolError, "bad mc/1").with_discovery_protocol_error();
+            assert!(!is_failover_eligible(&disc_proto));
+            assert!(prefer_over_trigger(&disc_proto));
+
+            let raft_fork = Error::new(ErrorCode::ProtocolError, "fork").with_raft_history_fork();
+            assert!(!is_failover_eligible(&raft_fork));
+            assert!(prefer_over_trigger(&raft_fork));
+
+            // QWP binary decode ProtocolError stays failover-eligible and does not beat trigger.
+            let qwp_proto = Error::new(ErrorCode::ProtocolError, "bad varint");
+            assert!(is_failover_eligible(&qwp_proto));
+            assert!(!prefer_over_trigger(&qwp_proto));
+
+            // Coordinator TLS fails closed and prefers over trigger; data-plane TLS stays failover-eligible.
+            let coord_tls = Error::new(ErrorCode::TlsError, "coord").with_coordinator_tls_error();
+            assert!(!is_failover_eligible(&coord_tls));
+            assert!(prefer_over_trigger(&coord_tls));
+
+            let dp_tls = Error::new(ErrorCode::TlsError, "replica cert");
+            assert!(is_failover_eligible(&dp_tls));
+            assert!(prefer_over_trigger(&dp_tls));
+        }
+
+        #[test]
+        fn discovery_refresh_timeout_clamps_to_half_budget_on_prior_snapshot() {
+            let now = Instant::now();
+            let lookup_timeout = Duration::from_millis(5_000);
+            let walk_dl = now + Duration::from_millis(15_000);
+
+            // Cold start (no prior snapshot): full min(lookup_timeout, walk_rem).
+            let cold = compute_discovery_refresh_timeout(lookup_timeout, walk_dl, None, false, now);
+            assert_eq!(cold, Duration::from_millis(5_000));
+
+            // Prior snapshot with tighter failover budget (4,000 ms -> half = 2,000 ms).
+            let fb_dl = now + Duration::from_millis(4_000);
+            let clamped =
+                compute_discovery_refresh_timeout(lookup_timeout, walk_dl, Some(fb_dl), true, now);
+            assert_eq!(clamped, Duration::from_millis(2_000));
+
+            // Prior snapshot with generous failover budget (20,000 ms) and generous walk
+            // (15,000 ms) -> half of min(15,000, 20,000) is 7,500 ms -> capped by lookup_timeout 5,000 ms.
+            let fb_dl_big = now + Duration::from_millis(20_000);
+            let capped = compute_discovery_refresh_timeout(
+                lookup_timeout,
+                walk_dl,
+                Some(fb_dl_big),
+                true,
+                now,
+            );
+            assert_eq!(capped, Duration::from_millis(5_000));
+
+            // Prior snapshot where the current walk (500 ms) is shorter than the outer
+            // failover budget (30,000 ms): must cap refresh at half of walk_rem (250 ms)
+            // so the remaining 250 ms is preserved for dialing healthy cached replicas.
+            let short_walk_dl = now + Duration::from_millis(500);
+            let long_fb_dl = now + Duration::from_millis(30_000);
+            let clamped_walk = compute_discovery_refresh_timeout(
+                lookup_timeout,
+                short_walk_dl,
+                Some(long_fb_dl),
+                true,
+                now,
+            );
+            assert_eq!(clamped_walk, Duration::from_millis(250));
+        }
+
+        #[test]
+        fn standalone_one_shot_spawns_zero_watches_and_attaches_lazily_on_second_query() {
+            let srv = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
+                role: ServerRole::Replica,
+                zone: Some("az-1".to_string()),
+            });
+            let snap = make_snapshot(
+                1,
+                vec![make_server(
+                    1,
+                    srv.port(),
+                    DiscoveryServerRole::Replica,
+                    Some("az-1"),
+                    true,
+                )],
+            );
+            let client = MockDiscoveryClient::new(vec![DiscoveryOutcome::Ok(snap)]);
+            let (cfg, reloader) = discovery_reader_cfg("");
+
+            let mut reader = Reader::from_config_with_discovery_client(
+                &cfg,
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                reloader,
+            )
+            .expect("standalone discovery connect");
+
+            assert_eq!(
+                reader.current_addr(),
+                &Endpoint::new("127.0.0.1", srv.port())
+            );
+            assert_eq!(client.lookup_calls.load(Ordering::Acquire), 1);
+            assert_eq!(client.watch_calls.load(Ordering::Acquire), 0);
+            assert!(!reader.is_standalone_watch_attached());
+            let root_stop = reader
+                .standalone_watch_stop()
+                .expect("standalone discovery reader must pre-allocate watch_stop");
+            assert!(!root_stop.is_aborted());
+
+            // 1st query: 0 watches attached, 0 extra lookups.
+            {
+                let mut cursor = reader.execute("SELECT 1").expect("1st query");
+                assert_eq!(
+                    cursor.current_addr(),
+                    &Endpoint::new("127.0.0.1", srv.port())
+                );
+                assert!(cursor.next_batch().expect("drain 1st").is_none());
+            }
+            assert_eq!(client.watch_calls.load(Ordering::Acquire), 0);
+            assert!(!reader.is_standalone_watch_attached());
+            assert_eq!(client.lookup_calls.load(Ordering::Acquire), 1);
+
+            // 2nd query: lazily attaches delayed watch (attach_delay = 1,000 ms), 0 extra lookups.
+            {
+                let mut cursor = reader.execute("SELECT 2").expect("2nd query");
+                assert!(cursor.next_batch().expect("drain 2nd").is_none());
+            }
+            assert_eq!(client.watch_calls.load(Ordering::Acquire), 1);
+            assert_eq!(
+                *client.watch_attach_delays.lock().unwrap(),
+                vec![STANDALONE_LAZY_WATCH_ATTACH_DELAY]
+            );
+            assert!(reader.is_standalone_watch_attached());
+            assert_eq!(client.lookup_calls.load(Ordering::Acquire), 1);
+
+            // Tripping the pre-allocated root handle cascades immediately to the lazy watch stop.
+            let watch_stop = client
+                .watch_stop
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("watch stop");
+            assert!(!watch_stop.is_aborted());
+            root_stop.abort();
+            assert!(watch_stop.is_aborted());
+
+            drop(reader);
+            assert!(client.closed.load(Ordering::Acquire));
+        }
+
+        #[test]
+        fn standalone_lazy_watch_degrades_cleanly_on_eagain() {
+            let srv = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
+                role: ServerRole::Replica,
+                zone: Some("az-1".to_string()),
+            });
+            let snap = make_snapshot(
+                1,
+                vec![make_server(
+                    1,
+                    srv.port(),
+                    DiscoveryServerRole::Replica,
+                    Some("az-1"),
+                    true,
+                )],
+            );
+            let client = MockDiscoveryClient::new(vec![DiscoveryOutcome::Ok(snap)]);
+            client.watch_fail_eagain.store(true, Ordering::Release);
+            let (cfg, reloader) = discovery_reader_cfg("");
+
+            let mut reader = Reader::from_config_with_discovery_client(
+                &cfg,
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                reloader,
+            )
+            .expect("connect");
+
+            assert!(
+                reader
+                    .execute("SELECT 1")
+                    .unwrap()
+                    .next_batch()
+                    .unwrap()
+                    .is_none()
+            );
+            // 2nd query tries lazy watch, hits EAGAIN, degrades cleanly, and completes query.
+            assert!(
+                reader
+                    .execute("SELECT 2")
+                    .unwrap()
+                    .next_batch()
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(client.watch_calls.load(Ordering::Acquire), 1);
+        }
+
+        #[test]
+        fn http_421_and_strict_zone_mismatch_trigger_single_refresh_and_recover() {
+            let bad_421 = MockTlsQwpServer::start(MockQwpBehavior::Reject421 {
+                role: "REPLICA".to_string(),
+                zone: Some("az-1".to_string()),
+            });
+            let good_primary = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
+                role: ServerRole::Primary,
+                zone: Some("az-1".to_string()),
+            });
+
+            let snap1 = make_snapshot(
+                1,
+                vec![make_server(
+                    1,
+                    bad_421.port(),
+                    DiscoveryServerRole::Primary,
+                    Some("az-1"),
+                    true,
+                )],
+            );
+            let snap2 = make_snapshot(
+                2,
+                vec![make_server(
+                    2,
+                    good_primary.port(),
+                    DiscoveryServerRole::Primary,
+                    Some("az-1"),
+                    true,
+                )],
+            );
+
+            // Use a pooled hub with snap1 already warm (0 cold-start lookups), so the 421
+            // triggers the single allowed walk refresh and lands on good_primary.
+            let client = MockDiscoveryClient::new(vec![DiscoveryOutcome::Ok(snap2)]);
+            let (cfg, reloader) = discovery_reader_cfg("target=primary;");
+            let hub = SharedDiscoveryHub::new(
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                reloader,
+                Duration::from_secs(30),
+            )
+            .expect("hub");
+            client.emit_watch(WatchNotification::ConnectivityChanged {
+                connected: true,
+                resnapshotting: false,
+            });
+            client.emit_watch(WatchNotification::Snapshot(snap1));
+
+            let reader = Reader::from_config_with_hub(&cfg, Arc::clone(&hub))
+                .expect("should recover via single refresh on 421");
+            assert_eq!(
+                reader.current_addr(),
+                &Endpoint::new("127.0.0.1", good_primary.port())
+            );
+            assert_eq!(client.lookup_calls.load(Ordering::Acquire), 1);
+            assert!(bad_421.accepts() >= 1);
+            hub.close(Duration::from_millis(250));
+
+            // Strict zone mismatch on SERVER_INFO: server 1 claims az-2 despite snapshot az-1.
+            let wrong_zone = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
+                role: ServerRole::Replica,
+                zone: Some("az-2".to_string()),
+            });
+            let right_zone = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
+                role: ServerRole::Replica,
+                zone: Some("az-1".to_string()),
+            });
+            let zs1 = make_snapshot(
+                1,
+                vec![make_server(
+                    10,
+                    wrong_zone.port(),
+                    DiscoveryServerRole::Replica,
+                    Some("az-1"),
+                    true,
+                )],
+            );
+            let zs2 = make_snapshot(
+                2,
+                vec![make_server(
+                    11,
+                    right_zone.port(),
+                    DiscoveryServerRole::Replica,
+                    Some("az-1"),
+                    true,
+                )],
+            );
+            let zclient = MockDiscoveryClient::new(vec![DiscoveryOutcome::Ok(zs2)]);
+            let (zcfg, zreloader) = discovery_reader_cfg("zone=az-1;zone_policy=strict;");
+            let zhub = SharedDiscoveryHub::new(
+                Arc::clone(&zclient) as Arc<dyn DiscoveryClient>,
+                zreloader,
+                Duration::from_secs(30),
+            )
+            .expect("zhub");
+            zclient.emit_watch(WatchNotification::ConnectivityChanged {
+                connected: true,
+                resnapshotting: false,
+            });
+            zclient.emit_watch(WatchNotification::Snapshot(zs1));
+
+            let zreader = Reader::from_config_with_hub(&zcfg, Arc::clone(&zhub))
+                .expect("should recover from SERVER_INFO strict-zone mismatch");
+            assert_eq!(
+                zreader.current_addr(),
+                &Endpoint::new("127.0.0.1", right_zone.port())
+            );
+            assert_eq!(zclient.lookup_calls.load(Ordering::Acquire), 1);
+            zhub.close(Duration::from_millis(250));
+        }
+
+        #[test]
+        fn quorum_loss_fallback_failover_and_stale_annotation_and_fail_closed_refusal() {
+            // Case 1: Mid-query failover during coordinator quorum loss falls back to cached snapshot.
+            let drop_srv = MockTlsQwpServer::start(MockQwpBehavior::DropOnFirstQuery {
+                role: ServerRole::Replica,
+                zone: Some("az-1".to_string()),
+            });
+            let healthy_srv = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
+                role: ServerRole::Replica,
+                zone: Some("az-2".to_string()),
+            });
+            let snap = make_snapshot(
+                1,
+                vec![
+                    make_server(
+                        1,
+                        drop_srv.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-1"),
+                        true,
+                    ),
+                    make_server(
+                        2,
+                        healthy_srv.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-2"),
+                        true,
+                    ),
+                ],
+            );
+            let client = MockDiscoveryClient::new(vec![
+                DiscoveryOutcome::Ok(snap),
+                DiscoveryOutcome::Unavailable {
+                    reason: ReasonCode::AuthorityUnavailable,
+                    quorum_unavailable: true,
+                    detail: "quorum lost".to_string(),
+                },
+            ]);
+            let (cfg, reloader) = discovery_reader_cfg(
+                "zone=az-1;zone_policy=prefer;failover_backoff_initial_ms=0;failover_backoff_max_ms=0;failover_max_duration_ms=4000;",
+            );
+            let mut reader = Reader::from_config_with_discovery_client(
+                &cfg,
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                reloader,
+            )
+            .expect("initial connect to az-1");
+            assert_eq!(
+                reader.current_addr(),
+                &Endpoint::new("127.0.0.1", drop_srv.port())
+            );
+
+            let reset_events: Arc<Mutex<Vec<(Endpoint, Endpoint)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let reset_cap = Arc::clone(&reset_events);
+            {
+                let mut cursor = reader
+                    .prepare("SELECT 1")
+                    .on_failover_reset(move |ev| {
+                        reset_cap
+                            .lock()
+                            .unwrap()
+                            .push((ev.failed_addr.clone(), ev.new_addr.clone()));
+                    })
+                    .execute()
+                    .expect("execute");
+                assert!(cursor.next_batch().expect("failover to az-2").is_none());
+            }
+            assert_eq!(
+                reader.current_addr(),
+                &Endpoint::new("127.0.0.1", healthy_srv.port())
+            );
+            let resets = reset_events.lock().unwrap();
+            assert_eq!(resets.len(), 1);
+            assert_eq!(resets[0].0, Endpoint::new("127.0.0.1", drop_srv.port()));
+            assert_eq!(resets[0].1, Endpoint::new("127.0.0.1", healthy_srv.port()));
+            // Verify quorum-loss refresh timeout was clamped to <= remaining_failover_budget / 2 (2000 ms).
+            let timeouts = client.lookup_timeouts.lock().unwrap();
+            assert!(timeouts.len() >= 2);
+            assert!(
+                timeouts[1] <= Duration::from_millis(2_000),
+                "expected clamped refresh timeout <= 2000ms, got {:?}",
+                timeouts[1]
+            );
+
+            // Case 2: Cold start with Unavailable and no prior snapshot fails with DiscoveryUnavailable.
+            let unavail_client = MockDiscoveryClient::new(vec![DiscoveryOutcome::Unavailable {
+                reason: ReasonCode::AuthorityUnavailable,
+                quorum_unavailable: true,
+                detail: "no quorum".to_string(),
+            }]);
+            let (cfg2, reloader2) = discovery_reader_cfg("");
+            let err = Reader::from_config_with_discovery_client(
+                &cfg2,
+                unavail_client as Arc<dyn DiscoveryClient>,
+                reloader2,
+            )
+            .err()
+            .expect("cold start unavailable must fail");
+            assert_eq!(err.code(), ErrorCode::DiscoveryUnavailable);
+
+            // Case 3: Mid-query failover with DiscoveryRefused fails closed without cached fallback.
+            let drop2 = MockTlsQwpServer::start(MockQwpBehavior::DropOnFirstQuery {
+                role: ServerRole::Replica,
+                zone: Some("az-1".to_string()),
+            });
+            let snap_ref = make_snapshot(
+                1,
+                vec![
+                    make_server(
+                        1,
+                        drop2.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-1"),
+                        true,
+                    ),
+                    make_server(
+                        2,
+                        healthy_srv.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-2"),
+                        true,
+                    ),
+                ],
+            );
+            let ref_client = MockDiscoveryClient::new(vec![
+                DiscoveryOutcome::Ok(snap_ref),
+                DiscoveryOutcome::Refused {
+                    error_code: None,
+                    reason: ReasonCode::None,
+                    http_status: Some(403),
+                    detail: "coordinator refused".to_string(),
+                },
+            ]);
+            let (cfg3, reloader3) = discovery_reader_cfg(
+                "zone=az-1;zone_policy=prefer;failover_backoff_initial_ms=0;failover_backoff_max_ms=0;",
+            );
+            let mut r3 = Reader::from_config_with_discovery_client(
+                &cfg3,
+                ref_client as Arc<dyn DiscoveryClient>,
+                reloader3,
+            )
+            .expect("connect");
+            let err = r3
+                .execute("SELECT 1")
+                .expect("execute")
+                .next_batch()
+                .err()
+                .expect("must fail closed on DiscoveryRefused");
+            assert_eq!(err.code(), ErrorCode::DiscoveryRefused);
+
+            // Case 4: Total data-plane failure during quorum loss annotates error with stale-snapshot context.
+            let drop3 = MockTlsQwpServer::start(MockQwpBehavior::DropOnFirstQuery {
+                role: ServerRole::Replica,
+                zone: Some("az-1".to_string()),
+            });
+            let dead_port = {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap().port()
+            };
+            let snap_dead = make_snapshot(
+                1,
+                vec![
+                    make_server(
+                        1,
+                        drop3.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-1"),
+                        true,
+                    ),
+                    make_server(
+                        2,
+                        dead_port,
+                        DiscoveryServerRole::Replica,
+                        Some("az-2"),
+                        true,
+                    ),
+                ],
+            );
+            let stale_client = MockDiscoveryClient::new(vec![
+                DiscoveryOutcome::Ok(snap_dead),
+                DiscoveryOutcome::Unavailable {
+                    reason: ReasonCode::AuthorityUnavailable,
+                    quorum_unavailable: true,
+                    detail: "quorum down".to_string(),
+                },
+            ]);
+            let (cfg4, reloader4) = discovery_reader_cfg(
+                "zone=az-1;zone_policy=prefer;failover_max_attempts=2;failover_backoff_initial_ms=0;failover_backoff_max_ms=0;connect_timeout=1000;",
+            );
+            let mut r4 = Reader::from_config_with_discovery_client(
+                &cfg4,
+                stale_client as Arc<dyn DiscoveryClient>,
+                reloader4,
+            )
+            .expect("connect");
+            drop(drop3); // Now both endpoints in cached snapshot are dead.
+            let err = r4
+                .execute("SELECT 1")
+                .expect("execute")
+                .next_batch()
+                .err()
+                .expect("must fail when all cached replicas are dead");
+            assert!(
+                err.msg().contains("stale discovery snapshot"),
+                "expected stale-snapshot annotation, got: {}",
+                err.msg()
+            );
+        }
+
+        #[test]
+        fn pooled_reader_zero_extra_lookups_reap_invalidation_and_raft_fork_latching() {
+            let s1 = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
+                role: ServerRole::Replica,
+                zone: Some("az-1".to_string()),
+            });
+            let s2 = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
+                role: ServerRole::Replica,
+                zone: Some("az-2".to_string()),
+            });
+
+            let snap1 = make_snapshot(
+                1,
+                vec![
+                    make_server(
+                        1,
+                        s1.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-1"),
+                        true,
+                    ),
+                    make_server(
+                        2,
+                        s2.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-2"),
+                        true,
+                    ),
+                ],
+            );
+            let client = MockDiscoveryClient::new(vec![]);
+            let (cfg, reloader) = discovery_reader_cfg("zone=az-1;zone_policy=prefer;");
+            let hub = SharedDiscoveryHub::new(
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                reloader,
+                Duration::from_secs(30),
+            )
+            .expect("hub");
+            client.emit_watch(WatchNotification::ConnectivityChanged {
+                connected: true,
+                resnapshotting: false,
+            });
+            client.emit_watch(WatchNotification::Snapshot(snap1));
+
+            let mut reader =
+                Reader::from_config_with_hub(&cfg, Arc::clone(&hub)).expect("pooled connect");
+            assert!(reader.standalone_watch_stop().is_none());
+            assert_eq!(
+                reader.current_addr(),
+                &Endpoint::new("127.0.0.1", s1.port())
+            );
+            assert_eq!(
+                client.lookup_calls.load(Ordering::Acquire),
+                0,
+                "pooled reader must reuse hub snapshot with 0 extra lookups"
+            );
+            assert!(!reader.is_draining_or_invalid_for_reap());
+
+            // Snapshot v2 marks s1 read_ready=false while s2 stays read_ready=true.
+            let snap2 = make_snapshot(
+                2,
+                vec![
+                    make_server(
+                        1,
+                        s1.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-1"),
+                        false,
+                    ),
+                    make_server(
+                        2,
+                        s2.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-2"),
+                        true,
+                    ),
+                ],
+            );
+            client.emit_watch(WatchNotification::Snapshot(snap2));
+            assert!(reader.is_draining_or_invalid_for_reap());
+
+            // Lazy pre-query validity check drops s1 and reconnects to s2 with 0 extra lookups.
+            {
+                let mut cursor = reader.execute("SELECT 1").expect("lazy reconnect to s2");
+                assert!(cursor.next_batch().expect("drain").is_none());
+            }
+            assert_eq!(
+                reader.current_addr(),
+                &Endpoint::new("127.0.0.1", s2.port())
+            );
+            assert_eq!(client.lookup_calls.load(Ordering::Acquire), 0);
+            assert!(!reader.is_draining_or_invalid_for_reap());
+
+            // Snapshot v3 makes s2 the sole server with read_ready=false: must NOT thrash!
+            let snap3 = make_snapshot(
+                3,
+                vec![make_server(
+                    2,
+                    s2.port(),
+                    DiscoveryServerRole::Replica,
+                    Some("az-2"),
+                    false,
+                )],
+            );
+            client.emit_watch(WatchNotification::Snapshot(snap3));
+            assert!(
+                !reader.is_draining_or_invalid_for_reap(),
+                "must never thrash a sole non-ready server"
+            );
+            {
+                let mut cursor = reader.execute("SELECT 2").expect("keep sole server open");
+                assert!(cursor.next_batch().expect("drain").is_none());
+            }
+            assert_eq!(
+                reader.current_addr(),
+                &Endpoint::new("127.0.0.1", s2.port())
+            );
+            assert_eq!(client.lookup_calls.load(Ordering::Acquire), 0);
+
+            // Latched Raft fork on hub immediately marks reader invalid for reap AND fails execute().
+            client.emit_watch(WatchNotification::RaftFork(
+                Error::new(ErrorCode::ProtocolError, "simulated raft fork")
+                    .with_raft_history_fork(),
+            ));
+            assert!(reader.is_draining_or_invalid_for_reap());
+            let err = reader
+                .execute("SELECT 3")
+                .err()
+                .expect("latched fork must reject query execution");
+            assert_eq!(err.code(), ErrorCode::ProtocolError);
+            assert!(err.is_raft_history_fork());
+            assert!(reader.transport_torn_down());
+
+            hub.close(Duration::from_millis(250));
+        }
+
+        #[test]
+        fn chunked_401_fast_fails_without_spraying_and_rotates_token_provider() {
+            // 1. Without a TokenProvider, QuestDB chunked 401 fast-fails with AuthError
+            //    on server 1 and must NOT spray rejected credentials to server 2.
+            let s1 = MockTlsQwpServer::start(MockQwpBehavior::RequireBearerTokenChunked401 {
+                expected_token: "good-token".to_string(),
+                role: ServerRole::Replica,
+                zone: Some("az-1".to_string()),
+                www_authenticate: "Bearer error=\"invalid_token\"".to_string(),
+            });
+            let s2 = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
+                role: ServerRole::Replica,
+                zone: Some("az-2".to_string()),
+            });
+            let snap = make_snapshot(
+                1,
+                vec![
+                    make_server(
+                        1,
+                        s1.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-1"),
+                        true,
+                    ),
+                    make_server(
+                        2,
+                        s2.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-2"),
+                        true,
+                    ),
+                ],
+            );
+            let client = MockDiscoveryClient::new(vec![DiscoveryOutcome::Ok(Arc::clone(&snap))]);
+            let (cfg, reloader) = discovery_reader_cfg("zone=az-1;zone_policy=prefer;token=bad;");
+            let err = Reader::from_config_with_discovery_client(
+                &cfg,
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                reloader,
+            )
+            .err()
+            .expect("chunked 401 must fail with AuthError");
+            assert_eq!(err.code(), ErrorCode::AuthError);
+            assert_eq!(err.ws_http_status(), Some(401));
+            assert_eq!(s1.accepts(), 1);
+            assert_eq!(
+                s2.accepts(),
+                0,
+                "terminal AuthError must not spray rejected credentials to server 2"
+            );
+
+            // 2. With a rotating TokenProvider, chunked 401 + Bearer error="invalid_token"
+            //    refreshes the token once and succeeds on server 1 without dialing server 2.
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_cb = Arc::clone(&calls);
+            let (base_cfg, reloader2) = discovery_reader_cfg("zone=az-1;zone_policy=prefer;");
+            let cfg_rot = base_cfg
+                .token_provider(move || {
+                    let n = calls_cb.fetch_add(1, Ordering::AcqRel);
+                    if n == 0 {
+                        Ok::<_, Error>("expired-token".to_string())
+                    } else {
+                        Ok::<_, Error>("good-token".to_string())
+                    }
+                })
+                .expect("token provider");
+            let client2 = MockDiscoveryClient::new(vec![DiscoveryOutcome::Ok(snap)]);
+            let mut reader = Reader::from_config_with_discovery_client(
+                &cfg_rot,
+                Arc::clone(&client2) as Arc<dyn DiscoveryClient>,
+                reloader2,
+            )
+            .expect("401 token rotation should succeed on chunked 401");
+            assert_eq!(
+                reader.current_addr(),
+                &Endpoint::new("127.0.0.1", s1.port())
+            );
+            assert_eq!(calls.load(Ordering::Acquire), 2);
+            assert_eq!(s2.accepts(), 0);
+            assert!(
+                reader
+                    .execute("SELECT 1")
+                    .unwrap()
+                    .next_batch()
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn proactive_drain_reconnect_failure_recovers_on_subsequent_execute() {
+            let s1 = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
+                role: ServerRole::Replica,
+                zone: Some("az-1".to_string()),
+            });
+            let s3 = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
+                role: ServerRole::Replica,
+                zone: Some("az-2".to_string()),
+            });
+            let dead_port = {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap().port()
+            };
+
+            let snap1 = make_snapshot(
+                1,
+                vec![make_server(
+                    1,
+                    s1.port(),
+                    DiscoveryServerRole::Replica,
+                    Some("az-1"),
+                    true,
+                )],
+            );
+            let client = MockDiscoveryClient::new(vec![]);
+            let (cfg, reloader) =
+                discovery_reader_cfg("zone=az-1;zone_policy=prefer;connect_timeout=500;");
+            let hub = SharedDiscoveryHub::new(
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                reloader,
+                Duration::from_secs(30),
+            )
+            .expect("hub");
+            client.emit_watch(WatchNotification::ConnectivityChanged {
+                connected: true,
+                resnapshotting: false,
+            });
+            client.emit_watch(WatchNotification::Snapshot(snap1));
+
+            let mut reader =
+                Reader::from_config_with_hub(&cfg, Arc::clone(&hub)).expect("initial connect");
+            assert_eq!(
+                reader.current_addr(),
+                &Endpoint::new("127.0.0.1", s1.port())
+            );
+
+            // Snapshot v2 replaces s1 with unreachable s2 (so s1 is no longer valid and
+            // proactive drain reconnect must fail transiently).
+            let snap2 = make_snapshot(
+                2,
+                vec![make_server(
+                    2,
+                    dead_port,
+                    DiscoveryServerRole::Replica,
+                    Some("az-2"),
+                    true,
+                )],
+            );
+            client.emit_watch(WatchNotification::Snapshot(snap2));
+
+            // First execute() tears down s1 and fails to reach dead s2.
+            let err = reader
+                .execute("SELECT 1")
+                .err()
+                .expect("proactive drain reconnect to dead server must fail");
+            assert!(
+                !err.msg().contains("Reader connection is closed"),
+                "unexpected error: {}",
+                err.msg()
+            );
+
+            // Snapshot v3 publishes healthy s3; subsequent execute() must reconnect cleanly
+            // instead of being permanently bricked with "Reader connection is closed".
+            let snap3 = make_snapshot(
+                3,
+                vec![make_server(
+                    3,
+                    s3.port(),
+                    DiscoveryServerRole::Replica,
+                    Some("az-2"),
+                    true,
+                )],
+            );
+            client.emit_watch(WatchNotification::Snapshot(snap3));
+
+            {
+                let mut cursor = reader
+                    .execute("SELECT 2")
+                    .expect("subsequent execute must recover after failed proactive drain");
+                assert!(cursor.next_batch().expect("drain").is_none());
+            }
+            assert_eq!(
+                reader.current_addr(),
+                &Endpoint::new("127.0.0.1", s3.port())
+            );
+            hub.close(Duration::from_millis(250));
+        }
+
+        #[test]
+        fn failover_wall_clock_backoff_exhaustion_preserves_no_eligible_and_stale_annotation() {
+            // Case 1: Round 1 fails with NoEligibleServer, round 2 backoff sleep reaches
+            // budget.deadline -> zero-dial cutoff must NOT clobber NoEligibleServer.
+            let drop_srv = MockTlsQwpServer::start(MockQwpBehavior::DropOnFirstQuery {
+                role: ServerRole::Replica,
+                zone: Some("az-1".to_string()),
+            });
+            let snap_initial = make_snapshot(
+                1,
+                vec![make_server(
+                    1,
+                    drop_srv.port(),
+                    DiscoveryServerRole::Replica,
+                    Some("az-1"),
+                    true,
+                )],
+            );
+            let snap_empty = make_snapshot(2, vec![]);
+            let client = MockDiscoveryClient::new(vec![
+                DiscoveryOutcome::Ok(snap_initial),
+                DiscoveryOutcome::Ok(snap_empty),
+            ]);
+            let (cfg, reloader) = discovery_reader_cfg(
+                "zone=az-1;zone_policy=strict;\
+                 failover_max_attempts=10;\
+                 failover_backoff_initial_ms=400;\
+                 failover_backoff_max_ms=800;\
+                 failover_max_duration_ms=600;\
+                 connect_timeout=1000;",
+            );
+            let mut reader = Reader::from_config_with_discovery_client(
+                &cfg,
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                reloader,
+            )
+            .expect("connect");
+
+            let err = reader
+                .execute("SELECT 1")
+                .expect("execute")
+                .next_batch()
+                .err()
+                .expect("must exhaust with NoEligibleServer");
+            assert_eq!(
+                err.code(),
+                ErrorCode::NoEligibleServer,
+                "zero-dial cutoff clobbered NoEligibleServer: {:?}",
+                err
+            );
+
+            // Case 2: Round 1 fails with stale-snapshot-annotated error during quorum loss,
+            // round 2 backoff sleep hits budget.deadline -> stale annotation must be preserved.
+            // Use blocking accept-and-close listeners instead of closed ports so Windows
+            // does not burn 1-2 s on TCP SYN retries before round 1 completes.
+            let drop_srv2 = MockTlsQwpServer::start(MockQwpBehavior::DropOnFirstQuery {
+                role: ServerRole::Replica,
+                zone: Some("az-1".to_string()),
+            });
+            let eof_srv2 = AcceptAndCloseListener::start();
+            let snap_stale = make_snapshot(
+                1,
+                vec![
+                    make_server(
+                        1,
+                        drop_srv2.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-1"),
+                        true,
+                    ),
+                    make_server(
+                        2,
+                        eof_srv2.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-2"),
+                        true,
+                    ),
+                ],
+            );
+            let client2 = MockDiscoveryClient::new(vec![
+                DiscoveryOutcome::Ok(snap_stale),
+                DiscoveryOutcome::Unavailable {
+                    reason: ReasonCode::AuthorityUnavailable,
+                    quorum_unavailable: true,
+                    detail: "quorum lost".to_string(),
+                },
+            ]);
+            let (cfg2, reloader2) = discovery_reader_cfg(
+                "zone=az-1;zone_policy=prefer;\
+                 failover_max_attempts=10;\
+                 failover_backoff_initial_ms=500;\
+                 failover_backoff_max_ms=800;\
+                 failover_max_duration_ms=900;\
+                 connect_timeout=1000;",
+            );
+            let mut reader2 = Reader::from_config_with_discovery_client(
+                &cfg2,
+                Arc::clone(&client2) as Arc<dyn DiscoveryClient>,
+                reloader2,
+            )
+            .expect("connect");
+            // Keep drop_srv2 bound so reconnect attempts fail with immediate EOF rather
+            // than Windows closed-port SYN retries, while the existing connection drops on query 1.
+            drop_srv2.start_closing_new_conns();
+
+            let err2 = reader2
+                .execute("SELECT 1")
+                .expect("execute")
+                .next_batch()
+                .err()
+                .expect("must exhaust with stale-snapshot annotation");
+            assert!(
+                err2.msg().contains(STALE_SNAPSHOT_ANNOTATION_MARKER),
+                "zero-dial cutoff clobbered stale-snapshot annotation: {}",
+                err2.msg()
+            );
+            drop(eof_srv2);
+            drop(drop_srv2);
+        }
+
+        #[test]
+        fn in_loop_refresh_recomputes_dial_budget_before_candidate_deadline() {
+            // Fresh snapshot has 0 eligible servers (so upfront refresh is skipped).
+            // Inside the loop, `ranked_candidates` triggers `run_refresh` which sleeps
+            // 1050ms and returns 10 servers where server 1 (local zone az-1) is healthy.
+            // With walk budget = 10000ms and N = 10, stale pre-refresh budget would be
+            // 1000ms < 1050ms (already expired!), causing server 1 to fail with ConnectTimeout.
+            // Recomputing `(dial_now, dial_rem)` post-refresh gives ~895ms > 0 so server 1
+            // succeeds on the very first dial even under cold Debug TLS 1.3 handshakes.
+            let healthy = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
+                role: ServerRole::Replica,
+                zone: Some("az-1".to_string()),
+            });
+            let dead_port = {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap().port()
+            };
+
+            let snap_empty = make_snapshot(1, vec![]);
+            let mut servers = Vec::with_capacity(10);
+            servers.push(make_server(
+                1,
+                healthy.port(),
+                DiscoveryServerRole::Replica,
+                Some("az-1"),
+                true,
+            ));
+            for id in 2..=10 {
+                servers.push(make_server(
+                    id,
+                    dead_port,
+                    DiscoveryServerRole::Replica,
+                    Some("az-2"),
+                    true,
+                ));
+            }
+            let snap_populated = make_snapshot(2, servers);
+
+            let client = MockDiscoveryClient::new(vec![DiscoveryOutcome::Ok(snap_populated)]);
+            *client.lookup_delay.lock().unwrap() = Duration::from_millis(1_050);
+            let (cfg, reloader) =
+                discovery_reader_cfg("zone=az-1;zone_policy=prefer;connect_timeout=10000;");
+            let hub = SharedDiscoveryHub::new(
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                reloader,
+                Duration::from_secs(30),
+            )
+            .expect("hub");
+            client.emit_watch(WatchNotification::ConnectivityChanged {
+                connected: true,
+                resnapshotting: false,
+            });
+            client.emit_watch(WatchNotification::Snapshot(snap_empty));
+
+            let reader = Reader::from_config_with_hub(&cfg, Arc::clone(&hub))
+                .expect("top-ranked local-zone server must connect after in-loop refresh");
+            assert_eq!(
+                reader.current_addr(),
+                &Endpoint::new("127.0.0.1", healthy.port())
+            );
+            assert_eq!(
+                healthy.accepts(),
+                1,
+                "healthy server should succeed on first dial without stale-deadline timeout"
+            );
+            hub.close(Duration::from_millis(250));
+        }
+
+        #[test]
+        fn strict_zone_mismatch_on_primary_catchup_is_classified_as_topological() {
+            let wrong_zone_catchup = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
+                role: ServerRole::PrimaryCatchup,
+                zone: Some("az-2".to_string()),
+            });
+            let server = make_server(
+                1,
+                wrong_zone_catchup.port(),
+                DiscoveryServerRole::Primary,
+                Some("az-1"),
+                true,
+            );
+            let (cfg, reloader) = discovery_reader_cfg("target=any;zone=az-1;zone_policy=strict;");
+            let headers = upgrade_headers_for_walk(&cfg, None, None).unwrap();
+            let abort = LookupAbortHandle::new();
+            let mut offset = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(5);
+
+            let err = connect_discovered_server(
+                &cfg,
+                &server,
+                &reloader,
+                &mut offset,
+                &headers,
+                deadline,
+                deadline,
+                &abort,
+            )
+            .err()
+            .expect("strict-zone mismatch must reject PrimaryCatchup in wrong zone");
+            assert_eq!(err.code(), ErrorCode::RoleMismatch);
+            let reject = err
+                .upgrade_reject()
+                .expect("must attach UpgradeReject for strict-zone mismatch");
+            assert!(
+                !reject.is_transient(),
+                "strict-zone mismatch on PrimaryCatchup must be TopologyReject, not TransientReject"
+            );
+        }
+
+        #[test]
+        fn run_refresh_installs_monotonic_latest_and_never_regresses_concurrent_watch() {
+            // Setup: watch is connected with empty snap1 (index 1).
+            // In-loop `lookup_fresh` returns older snap2 (index 2, only dead server A),
+            // while concurrently the watch commits newer snap3 (index 3, healthy server B).
+            // `run_refresh` must install monotonic latest (snap3 -> server B), never regressing
+            // the router to snap2 (dead server A).
+            let srv_b = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
+                role: ServerRole::Replica,
+                zone: Some("az-1".to_string()),
+            });
+            let dead_port = {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap().port()
+            };
+
+            let snap1 = make_snapshot(1, vec![]);
+            let snap2_older = make_snapshot(
+                2,
+                vec![make_server(
+                    1,
+                    dead_port,
+                    DiscoveryServerRole::Replica,
+                    Some("az-1"),
+                    true,
+                )],
+            );
+            let snap3_newer = make_snapshot(
+                3,
+                vec![make_server(
+                    2,
+                    srv_b.port(),
+                    DiscoveryServerRole::Replica,
+                    Some("az-1"),
+                    true,
+                )],
+            );
+
+            let client = MockDiscoveryClient::new(vec![DiscoveryOutcome::Ok(snap2_older)]);
+            let client_hook = Arc::clone(&client);
+            let snap3_for_hook = Arc::clone(&snap3_newer);
+            *client.on_lookup.lock().unwrap() = Some(Box::new(move || {
+                client_hook.emit_watch(WatchNotification::Snapshot(Arc::clone(&snap3_for_hook)));
+            }));
+
+            let (cfg, reloader) =
+                discovery_reader_cfg("zone=az-1;zone_policy=prefer;connect_timeout=2000;");
+            let hub = SharedDiscoveryHub::new(
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                reloader,
+                Duration::from_secs(30),
+            )
+            .expect("hub");
+            client.emit_watch(WatchNotification::ConnectivityChanged {
+                connected: true,
+                resnapshotting: false,
+            });
+            client.emit_watch(WatchNotification::Snapshot(snap1));
+
+            let reader = Reader::from_config_with_hub(&cfg, Arc::clone(&hub))
+                .expect("router must use monotonic latest snap3 (srv_b)");
+            assert_eq!(
+                reader.current_addr(),
+                &Endpoint::new("127.0.0.1", srv_b.port())
+            );
+            hub.close(Duration::from_millis(250));
+        }
+
+        #[test]
+        fn walk_abort_cancels_slow_token_provider_and_surfaces_latched_fork() {
+            struct ReleaseOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
+            impl Drop for ReleaseOnDrop {
+                fn drop(&mut self) {
+                    let mut g = self.0.0.lock().unwrap_or_else(|p| p.into_inner());
+                    *g = true;
+                    self.0.1.notify_all();
+                }
+            }
+
+            fn wait_latch(latch: &(Mutex<bool>, std::sync::Condvar), timeout: Duration) -> bool {
+                let dl = Instant::now() + timeout;
+                let mut g = latch.0.lock().unwrap_or_else(|p| p.into_inner());
+                while !*g {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return false;
+                    }
+                    let (next, _) = latch
+                        .1
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(|p| p.into_inner());
+                    g = next;
+                }
+                true
+            }
+
+            let srv = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
+                role: ServerRole::Replica,
+                zone: Some("az-1".to_string()),
+            });
+            let snap = make_snapshot(
+                1,
+                vec![make_server(
+                    1,
+                    srv.port(),
+                    DiscoveryServerRole::Replica,
+                    Some("az-1"),
+                    true,
+                )],
+            );
+
+            // 1. Hub close aborts a slow TokenProvider promptly (well below 10s connect_timeout).
+            let entered1 = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let release1 = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let _release_guard1 = ReleaseOnDrop(Arc::clone(&release1));
+            let entered1_p = Arc::clone(&entered1);
+            let release1_p = Arc::clone(&release1);
+
+            let client = MockDiscoveryClient::new(vec![]);
+            let (base_cfg, reloader) = discovery_reader_cfg("connect_timeout=10000;");
+            let cfg = base_cfg
+                .token_provider(move || {
+                    {
+                        let mut g = entered1_p.0.lock().unwrap_or_else(|p| p.into_inner());
+                        *g = true;
+                        entered1_p.1.notify_all();
+                    }
+                    let _ = wait_latch(&release1_p, Duration::from_secs(10));
+                    Ok::<_, Error>("late-token".to_string())
+                })
+                .expect("token provider");
+            let hub = SharedDiscoveryHub::new(
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                reloader,
+                Duration::from_secs(30),
+            )
+            .expect("hub");
+            client.emit_watch(WatchNotification::ConnectivityChanged {
+                connected: true,
+                resnapshotting: false,
+            });
+            client.emit_watch(WatchNotification::Snapshot(Arc::clone(&snap)));
+
+            let hub_closer = Arc::clone(&hub);
+            let entered1_bg = Arc::clone(&entered1);
+            let closer_thread = std::thread::spawn(move || {
+                assert!(
+                    wait_latch(&entered1_bg, Duration::from_secs(5)),
+                    "token provider did not enter within 5 s"
+                );
+                hub_closer.close(Duration::from_millis(250));
+            });
+
+            let started = Instant::now();
+            let err = Reader::from_config_with_hub(&cfg, Arc::clone(&hub))
+                .err()
+                .expect("hub close must cancel slow token provider wait");
+            let elapsed = started.elapsed();
+            closer_thread.join().unwrap();
+            drop(_release_guard1);
+            assert_eq!(err.code(), ErrorCode::Cancelled);
+            assert!(
+                elapsed < Duration::from_secs(4),
+                "walk waited past abort; elapsed={elapsed:?}"
+            );
+
+            // 2. Raft fork during slow TokenProvider wait aborts and surfaces the latched fork.
+            let entered2 = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let release2 = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let _release_guard2 = ReleaseOnDrop(Arc::clone(&release2));
+            let entered2_p = Arc::clone(&entered2);
+            let release2_p = Arc::clone(&release2);
+
+            let client2 = MockDiscoveryClient::new(vec![]);
+            let (base_cfg2, reloader2) = discovery_reader_cfg("connect_timeout=10000;");
+            let cfg2 = base_cfg2
+                .token_provider(move || {
+                    {
+                        let mut g = entered2_p.0.lock().unwrap_or_else(|p| p.into_inner());
+                        *g = true;
+                        entered2_p.1.notify_all();
+                    }
+                    let _ = wait_latch(&release2_p, Duration::from_secs(10));
+                    Ok::<_, Error>("late-token".to_string())
+                })
+                .expect("token provider");
+            let hub2 = SharedDiscoveryHub::new(
+                Arc::clone(&client2) as Arc<dyn DiscoveryClient>,
+                reloader2,
+                Duration::from_secs(30),
+            )
+            .expect("hub2");
+            client2.emit_watch(WatchNotification::ConnectivityChanged {
+                connected: true,
+                resnapshotting: false,
+            });
+            client2.emit_watch(WatchNotification::Snapshot(snap));
+
+            let client2_bg = Arc::clone(&client2);
+            let entered2_bg = Arc::clone(&entered2);
+            let fork_thread = std::thread::spawn(move || {
+                assert!(
+                    wait_latch(&entered2_bg, Duration::from_secs(5)),
+                    "token provider 2 did not enter within 5 s"
+                );
+                client2_bg.emit_watch(WatchNotification::RaftFork(
+                    Error::new(ErrorCode::ProtocolError, "fork during token wait")
+                        .with_raft_history_fork(),
+                ));
+            });
+
+            let started2 = Instant::now();
+            let err2 = Reader::from_config_with_hub(&cfg2, Arc::clone(&hub2))
+                .err()
+                .expect("raft fork must cancel slow token provider wait");
+            let elapsed2 = started2.elapsed();
+            fork_thread.join().unwrap();
+            drop(_release_guard2);
+            assert_eq!(err2.code(), ErrorCode::ProtocolError);
+            assert!(err2.is_raft_history_fork());
+            assert!(
+                elapsed2 < Duration::from_secs(4),
+                "walk waited past fork abort; elapsed={elapsed2:?}"
+            );
+            hub2.close(Duration::from_millis(250));
+        }
+
+        #[test]
+        fn discovery_connect_walk_enforces_128_dial_cap() {
+            // Stand up a blocking accept-and-close TCP listener (fast EOF on TLS handshake)
+            // and populate a snapshot with 135 distinct servers pointing at it.
+            // `connect_discovery_walk` must stop after exactly `MAX_DISCOVERY_DIALS_PER_WALK` (128).
+            let eof_listener = AcceptAndCloseListener::start();
+            let port = eof_listener.port();
+
+            let servers: Vec<DiscoveryServer> = (1..=135)
+                .map(|id| make_server(id, port, DiscoveryServerRole::Replica, Some("az-1"), true))
+                .collect();
+            let snap = make_snapshot(1, servers);
+            let client = MockDiscoveryClient::new(vec![DiscoveryOutcome::Ok(snap)]);
+            let (cfg, reloader) = discovery_reader_cfg("connect_timeout=30000;");
+
+            let err = Reader::from_config_with_discovery_client(
+                &cfg,
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                reloader,
+            )
+            .err()
+            .expect("all 128 dials fail on immediate EOF");
+            assert_eq!(err.code(), ErrorCode::SocketError);
+            let total_accepts = eof_listener.stop_and_count();
+            assert_eq!(
+                total_accepts, MAX_DISCOVERY_DIALS_PER_WALK as usize,
+                "walk must cap total dials at MAX_DISCOVERY_DIALS_PER_WALK (128)"
+            );
+        }
+
+        #[test]
+        fn config_validation_error_and_reader_from_conf_zeroize_paths() {
+            // Invalid `failover_max_attempts=0` exercises the `cfg.validate()` error
+            // zeroization path in `ReaderConfig::from_conf` with credentials present.
+            let err = ReaderConfig::from_conf(
+                "wss::addr=localhost:9000;username=alice;password=s3cr3t;failover_max_attempts=0;",
+            )
+            .expect_err("failover_max_attempts=0 must fail validate()");
+            assert_eq!(err.code(), ErrorCode::ConfigError);
+
+            // `Reader::from_conf` wraps its temporary `ReaderConfig` in `ZeroizingReaderConfig`
+            // and returns an error cleanly when the peer rejects the WebSocket upgrade with an
+            // explicit HTTP 401 (deterministic across Linux, macOS, and Windows with no FIN/RST race).
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let peer = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    let mut req = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
+                        match std::io::Read::read(&mut stream, &mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let _ = std::io::Write::write_all(
+                        &mut stream,
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+                    );
+                    let _ = std::io::Write::flush(&mut stream);
+                }
+            });
+            let err = Reader::from_conf(format!(
+                "ws::addr=127.0.0.1:{port};username=alice;password=s3cr3t;connect_timeout=5000;"
+            ))
+            .err()
+            .expect("HTTP 401 upgrade rejection must fail");
+            let _ = peer.join();
+            assert_eq!(err.code(), ErrorCode::AuthError);
+        }
+
+        #[test]
+        fn server_info_pong_chatter_respects_candidate_deadline_and_falls_back() {
+            let stop_pong = Arc::new(AtomicBool::new(false));
+            let stalling_srv = MockTlsQwpServer::start(MockQwpBehavior::PongChatterNoServerInfo {
+                stop: Arc::clone(&stop_pong),
+            });
+            let healthy_srv = MockTlsQwpServer::start(MockQwpBehavior::ServeQueries {
+                role: ServerRole::Replica,
+                zone: Some("az-1".to_string()),
+            });
+
+            // Candidate 1 (same zone, read_ready=true) ranks ahead of Candidate 2 (other zone).
+            // With connect_timeout=3000 ms and 2 candidates, candidate 1 receives ~1500 ms;
+            // continuous Pong frames must NOT extend SERVER_INFO past candidate 1's deadline,
+            // preserving budget for candidate 2 to connect and serve queries.
+            let snap = make_snapshot(
+                1,
+                vec![
+                    make_server(
+                        1,
+                        stalling_srv.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-1"),
+                        true,
+                    ),
+                    make_server(
+                        2,
+                        healthy_srv.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-2"),
+                        true,
+                    ),
+                ],
+            );
+            let client = MockDiscoveryClient::new(vec![DiscoveryOutcome::Ok(snap)]);
+            let (mut cfg, reloader) = discovery_reader_cfg("connect_timeout=3000;zone=az-1;");
+            cfg.server_info_timeout_ms = 10_000;
+
+            let mut reader = Reader::from_config_with_discovery_client(
+                &cfg,
+                Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                reloader,
+            )
+            .expect("must fail over from Pong-chattering candidate 1 to healthy candidate 2");
+            stop_pong.store(true, Ordering::Release);
+
+            assert_eq!(reader.current_addr().port, healthy_srv.port());
+            assert!(
+                stalling_srv.accepts() >= 1,
+                "candidate 1 must have been dialed first"
+            );
+            let mut cursor = reader.execute("SELECT 1").expect("query on candidate 2");
+            assert!(cursor.next_batch().expect("next_batch").is_none());
+        }
+
+        #[test]
+        fn server_info_wait_aborts_promptly_on_hub_shutdown_and_raft_fork() {
+            struct ReleaseOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
+            impl Drop for ReleaseOnDrop {
+                fn drop(&mut self) {
+                    let mut r = self.0.0.lock().unwrap();
+                    *r = true;
+                    self.0.1.notify_all();
+                }
+            }
+
+            // Subcase A: Hub shutdown aborts SERVER_INFO wait promptly (< 3 s, well below 15 s timeout).
+            {
+                let entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                let hold_srv = MockTlsQwpServer::start(MockQwpBehavior::HoldBeforeServerInfo {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                    send_after_release: None,
+                });
+                // Declare `_release_guard` AFTER `hold_srv` so LIFO drop wakes worker threads
+                // before `MockTlsQwpServer::drop` joins them.
+                let _release_guard = ReleaseOnDrop(Arc::clone(&release));
+
+                let snap = make_snapshot(
+                    1,
+                    vec![make_server(
+                        1,
+                        hold_srv.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-1"),
+                        true,
+                    )],
+                );
+                let client = MockDiscoveryClient::new(vec![DiscoveryOutcome::Ok(snap)]);
+                let (mut cfg, reloader) = discovery_reader_cfg("connect_timeout=15000;");
+                cfg.server_info_timeout_ms = 15_000;
+                let hub = SharedDiscoveryHub::new(
+                    Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                    Arc::clone(&reloader),
+                    Duration::from_secs(30),
+                )
+                .expect("hub");
+
+                let hub_w = Arc::clone(&hub);
+                let entered_w = Arc::clone(&entered);
+                let closer = std::thread::spawn(move || {
+                    let mut e = entered_w.0.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !*e {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        assert!(!rem.is_zero(), "server never reached SERVER_INFO wait");
+                        let (next, _) = entered_w.1.wait_timeout(e, rem).unwrap();
+                        e = next;
+                    }
+                    hub_w.close(Duration::from_millis(100));
+                });
+
+                let t0 = Instant::now();
+                let err = Reader::from_config_with_hub(&cfg, Arc::clone(&hub))
+                    .err()
+                    .expect("hub shutdown must abort SERVER_INFO wait");
+                closer.join().unwrap();
+
+                assert_eq!(err.code(), ErrorCode::Cancelled, "{err}");
+                assert!(
+                    t0.elapsed() < Duration::from_secs(3),
+                    "SERVER_INFO wait did not wake promptly on hub close: {:?}",
+                    t0.elapsed()
+                );
+            }
+
+            // Subcase B: Raft fork emitted while waiting for SERVER_INFO aborts the wait
+            // and surfaces ProtocolError with is_raft_history_fork() == true.
+            {
+                let entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                let hold_srv = MockTlsQwpServer::start(MockQwpBehavior::HoldBeforeServerInfo {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                    send_after_release: Some((ServerRole::Replica, Some("az-1".to_string()))),
+                });
+                let _release_guard = ReleaseOnDrop(Arc::clone(&release));
+
+                let snap = make_snapshot(
+                    1,
+                    vec![make_server(
+                        1,
+                        hold_srv.port(),
+                        DiscoveryServerRole::Replica,
+                        Some("az-1"),
+                        true,
+                    )],
+                );
+                let client = MockDiscoveryClient::new(vec![DiscoveryOutcome::Ok(snap)]);
+                let (mut cfg, reloader) = discovery_reader_cfg("connect_timeout=15000;");
+                cfg.server_info_timeout_ms = 15_000;
+                let hub = SharedDiscoveryHub::new(
+                    Arc::clone(&client) as Arc<dyn DiscoveryClient>,
+                    Arc::clone(&reloader),
+                    Duration::from_secs(30),
+                )
+                .expect("hub");
+
+                let client_f = Arc::clone(&client);
+                let entered_f = Arc::clone(&entered);
+                let forker = std::thread::spawn(move || {
+                    let mut e = entered_f.0.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !*e {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        assert!(!rem.is_zero(), "server never reached SERVER_INFO wait");
+                        let (next, _) = entered_f.1.wait_timeout(e, rem).unwrap();
+                        e = next;
+                    }
+                    let fork_err = Error::new(
+                        ErrorCode::ProtocolError,
+                        "coordinator Raft history fork during SERVER_INFO",
+                    )
+                    .with_raft_history_fork();
+                    client_f.emit_watch(WatchNotification::RaftFork(fork_err));
+                });
+
+                let t0 = Instant::now();
+                let err = Reader::from_config_with_hub(&cfg, Arc::clone(&hub))
+                    .err()
+                    .expect("Raft fork must abort SERVER_INFO wait");
+                forker.join().unwrap();
+
+                assert_eq!(err.code(), ErrorCode::ProtocolError, "{err}");
+                assert!(err.is_raft_history_fork(), "expected fork flag: {err}");
+                assert!(
+                    t0.elapsed() < Duration::from_secs(3),
+                    "SERVER_INFO wait did not wake promptly on Raft fork: {:?}",
+                    t0.elapsed()
+                );
+                hub.close(Duration::from_millis(100));
+            }
+        }
     }
 }

@@ -33,9 +33,11 @@ a slot with this release before an older one reads it; see
 
 HTTP Basic authentication and reconnect to one configured endpoint work with
 QuestDB Open Source and Enterprise. Bearer-token and OIDC authentication,
-multi-host failover, and replicated durable acknowledgement
-(`request_durable_ack=on` or `replicated`) require QuestDB Enterprise. Local
-durable acknowledgement (`request_durable_ack=local`) needs a server running
+multi-host failover, coordinator-backed discovery (`wss::discovery=...`; see
+[Coordinator discovery and managed failover](MANAGED_FAILOVER.md)), and
+replicated durable acknowledgement (`request_durable_ack=on` or `replicated`)
+require QuestDB Enterprise. Local durable acknowledgement
+(`request_durable_ack=local`) needs a server running
 `cairo.commit.mode=adaptive`, which QuestDB 10.1.0, QuestDB Enterprise 4.1.0
 and earlier releases do not have. QuestDB Enterprise 4.1.0 and earlier also
 refuse the explicit names `replicated` and `local,replicated`; use `on` with

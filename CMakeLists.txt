@@ -485,10 +485,28 @@ if (QUESTDB_TESTS_AND_EXAMPLES)
     # Broker-independent C++ tests for the reader FFI. Covers the
     # error-handling surface, parser rejection paths, the connect-failure
     # path against a closed port, NULL-idempotent free / close functions,
-    # `from_env`, and the C++ `questdb::error` exception wrapper.
+    # `from_env`, the C++ `questdb::error` exception wrapper, discovery
+    # connect-string rejection, and closed-stderr active-cursor close safety.
     compile_test(
         test_reader_offline
+        cpp_test/qwp_mock_server.cpp
         cpp_test/test_reader_offline.cpp)
+
+    # Broker-independent C/C++ tests for the additive discovery FFI surface:
+    # ErrorCode 40..=43, questdb_error_is_raft_history_fork across C and all
+    # three C++ error constructors, and discovery pool/sender/reader guards.
+    compile_test(
+        test_discovery
+        cpp_test/test_discovery.cpp)
+
+    # Managed write-failover C/C++ integration tests: discovery write entry
+    # points (row/SF, direct column, pool), ErrorCode::ManagedHandshakeRefused
+    # (43) formatting, discovery write-mode setter guards, saturating borrow
+    # retry clamping, NULL/bounds/UTF-8 redaction, and static ws::/wss:: parity.
+    compile_test(
+        test_managed_failover
+        cpp_test/qwp_mock_server.cpp
+        cpp_test/test_managed_failover.cpp)
 
     # Mock-server-driven C++ tests for the reader FFI. Drives the
     # reader against an in-process WebSocket + QWP1 mock so the

@@ -216,7 +216,11 @@ build with the `ring-crypto` feature is not affected.
 available only when the `insecure-skip-verify` feature was compiled in and is
 intended for isolated diagnostics, not production. Install the relevant CA
 instead. The certificates under [`tls_certs`](../tls_certs/README.md) are test
-fixtures and must not be deployed as production trust material.
+fixtures and must not be deployed as production trust material. Coordinator
+discovery (`wss::discovery=...`) forbids `tls_verify=unsafe_off`, enforces
+TLS 1.3 on `:9093`, isolates coordinator mTLS from QuestDB data-plane
+connections, and supports zero-restart certificate reload; see
+[Coordinator discovery and managed failover](MANAGED_FAILOVER.md).
 
 ## QWP/UDP posture
 

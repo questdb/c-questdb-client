@@ -1652,7 +1652,7 @@ pub(crate) fn connection_listener_from_c(
 pub unsafe extern "C" fn questdb_db_connect_with_event_handler(
     conf: *const c_char,
     conf_len: size_t,
-    callback: questdb_connection_event_cb,
+    callback: Option<questdb_connection_event_cb>,
     user_data: *mut c_void,
     inbox_capacity: size_t,
     err_out: *mut *mut questdb_error,
@@ -1660,6 +1660,18 @@ pub unsafe extern "C" fn questdb_db_connect_with_event_handler(
     let conf = match unsafe { name_str(conf, conf_len, err_out) } {
         Some(s) => s,
         None => return std::ptr::null_mut(),
+    };
+    let Some(callback) = callback else {
+        unsafe {
+            set_err_out_from_error(
+                err_out,
+                Error::new(
+                    ErrorCode::InvalidApiCall,
+                    "questdb_db_connect_with_event_handler requires non-NULL callback".to_string(),
+                ),
+            );
+        }
+        return std::ptr::null_mut();
     };
     let listener = connection_listener_from_c(callback, user_data);
     match QuestDb::connect_with_listener(conf, listener, inbox_capacity) {
@@ -6832,5 +6844,851 @@ mod tests {
         let retried = retried.expect("retry import struct");
         assert_eq!(retried.num_columns(), 1);
         assert_eq!(retried.num_rows(), 2);
+    }
+
+    unsafe fn err_code_and_msg(err: *mut questdb_error) -> (u32, String) {
+        assert!(!err.is_null(), "expected non-NULL error");
+        let code = unsafe { crate::questdb_error_get_code(err) as u32 };
+        let mut len = 0;
+        let ptr = unsafe { crate::questdb_error_msg(err, &mut len) };
+        let msg = if len == 0 {
+            String::new()
+        } else {
+            unsafe {
+                std::str::from_utf8(slice::from_raw_parts(ptr as *const u8, len))
+                    .unwrap()
+                    .to_string()
+            }
+        };
+        unsafe { crate::questdb_error_free(err) };
+        (code, msg)
+    }
+
+    #[test]
+    fn pool_and_direct_sender_guard_null_oversized_and_redacted_utf8() {
+        unsafe {
+            // NULL pool reap/close safety
+            assert_eq!(questdb_db_reap_idle(std::ptr::null_mut()), 0);
+            questdb_db_close(std::ptr::null_mut());
+
+            // NULL opts on qwp_direct_sender_from_opts
+            let mut err = std::ptr::null_mut();
+            assert!(qwp_direct_sender_from_opts(std::ptr::null(), &mut err).is_null());
+            assert_eq!(
+                err_code_and_msg(err).0,
+                line_sender_error_code::line_sender_error_invalid_api_call as u32
+            );
+
+            // NULL callback on questdb_db_connect_with_event_handler -> InvalidApiCall
+            let valid_conf = b"wss::discovery=coord1.internal:9093;sender_pool_min=0;";
+            err = std::ptr::null_mut();
+            assert!(
+                questdb_db_connect_with_event_handler(
+                    valid_conf.as_ptr() as *const c_char,
+                    valid_conf.len(),
+                    None,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut err,
+                )
+                .is_null()
+            );
+            assert_eq!(
+                err_code_and_msg(err).0,
+                line_sender_error_code::line_sender_error_invalid_api_call as u32
+            );
+
+            unsafe extern "C" fn dummy_cb(
+                _user_data: *mut c_void,
+                _event: *const questdb_connection_event,
+            ) {
+            }
+
+            // (NULL, len>0) and len > isize::MAX across all connect* and direct_sender_from_conf
+            let oversized_ptr = b"x".as_ptr() as *const c_char;
+            let oversized_len = (isize::MAX as usize) + 1;
+            for (ptr, len) in [(std::ptr::null(), 4usize), (oversized_ptr, oversized_len)] {
+                err = std::ptr::null_mut();
+                assert!(questdb_db_connect(ptr, len, &mut err).is_null());
+                assert_eq!(
+                    err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                err = std::ptr::null_mut();
+                assert!(questdb_db_connect_ex(ptr, len, std::ptr::null(), &mut err).is_null());
+                assert_eq!(
+                    err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                err = std::ptr::null_mut();
+                assert!(
+                    questdb_db_connect_with_event_handler(
+                        ptr,
+                        len,
+                        Some(dummy_cb),
+                        std::ptr::null_mut(),
+                        0,
+                        &mut err,
+                    )
+                    .is_null()
+                );
+                assert_eq!(
+                    err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                err = std::ptr::null_mut();
+                assert!(
+                    questdb_db_connect_with_handlers(
+                        ptr,
+                        len,
+                        None,
+                        std::ptr::null_mut(),
+                        0,
+                        None,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut err,
+                    )
+                    .is_null()
+                );
+                assert_eq!(
+                    err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                err = std::ptr::null_mut();
+                assert!(qwp_direct_sender_from_conf(ptr, len, &mut err).is_null());
+                assert_eq!(
+                    err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+            }
+
+            // Invalid UTF-8 echoes zero raw secret bytes across connect* and direct_sender_from_conf
+            let secret_bad = b"wss::discovery=coord:9093;password=POOL_SECRET_654\xff";
+            let bad_ptr = secret_bad.as_ptr() as *const c_char;
+            let bad_len = secret_bad.len();
+
+            err = std::ptr::null_mut();
+            assert!(questdb_db_connect(bad_ptr, bad_len, &mut err).is_null());
+            let (code, msg) = err_code_and_msg(err);
+            assert_eq!(
+                code,
+                line_sender_error_code::line_sender_error_invalid_utf8 as u32
+            );
+            assert!(!msg.contains("POOL_SECRET_654"), "leaked secret: {msg}");
+
+            err = std::ptr::null_mut();
+            assert!(questdb_db_connect_ex(bad_ptr, bad_len, std::ptr::null(), &mut err).is_null());
+            let (code, msg) = err_code_and_msg(err);
+            assert_eq!(
+                code,
+                line_sender_error_code::line_sender_error_invalid_utf8 as u32
+            );
+            assert!(!msg.contains("POOL_SECRET_654"), "leaked secret: {msg}");
+
+            err = std::ptr::null_mut();
+            assert!(
+                questdb_db_connect_with_event_handler(
+                    bad_ptr,
+                    bad_len,
+                    Some(dummy_cb),
+                    std::ptr::null_mut(),
+                    0,
+                    &mut err,
+                )
+                .is_null()
+            );
+            let (code, msg) = err_code_and_msg(err);
+            assert_eq!(
+                code,
+                line_sender_error_code::line_sender_error_invalid_utf8 as u32
+            );
+            assert!(!msg.contains("POOL_SECRET_654"), "leaked secret: {msg}");
+
+            err = std::ptr::null_mut();
+            assert!(
+                questdb_db_connect_with_handlers(
+                    bad_ptr,
+                    bad_len,
+                    None,
+                    std::ptr::null_mut(),
+                    0,
+                    None,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut err,
+                )
+                .is_null()
+            );
+            let (code, msg) = err_code_and_msg(err);
+            assert_eq!(
+                code,
+                line_sender_error_code::line_sender_error_invalid_utf8 as u32
+            );
+            assert!(!msg.contains("POOL_SECRET_654"), "leaked secret: {msg}");
+
+            err = std::ptr::null_mut();
+            assert!(qwp_direct_sender_from_conf(bad_ptr, bad_len, &mut err).is_null());
+            let (code, msg) = err_code_and_msg(err);
+            assert_eq!(
+                code,
+                line_sender_error_code::line_sender_error_invalid_utf8 as u32
+            );
+            assert!(!msg.contains("POOL_SECRET_654"), "leaked secret: {msg}");
+
+            // NULL err_out is safely ignored across direct and pool entry points
+            assert!(qwp_direct_sender_from_conf(bad_ptr, bad_len, std::ptr::null_mut()).is_null());
+            assert!(qwp_direct_sender_from_opts(std::ptr::null(), std::ptr::null_mut()).is_null());
+            assert!(questdb_db_connect(bad_ptr, bad_len, std::ptr::null_mut()).is_null());
+            assert!(questdb_db_borrow_sender(std::ptr::null_mut(), std::ptr::null_mut()).is_null());
+            assert!(
+                questdb_db_borrow_direct_sender(std::ptr::null_mut(), std::ptr::null_mut())
+                    .is_null()
+            );
+            assert!(
+                questdb_db_borrow_sender_with_retry(
+                    std::ptr::null_mut(),
+                    u64::MAX,
+                    std::ptr::null_mut()
+                )
+                .is_null()
+            );
+            assert!(
+                questdb_db_borrow_direct_sender_with_retry(
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut()
+                )
+                .is_null()
+            );
+
+            // Disallowed discovery write settings fail closed with ConfigError and zero secret echo
+            for bad_disc in [
+                b"wss::discovery=coord1.internal:9093;request_durable_ack=off;token=DIRECT_SECRET_321;" as &[u8],
+                b"wss::discovery=coord1.internal:9093;request_durable_ack=local;token=DIRECT_SECRET_321;",
+                b"wss::discovery=coord1.internal:9093;request_durable_ack=local,replicated;token=DIRECT_SECRET_321;",
+                b"wss::discovery=coord1.internal:9093;qwp_ws_progress=manual;token=DIRECT_SECRET_321;",
+                b"wss::discovery=coord1.internal:9093;connect_timeout=0;token=DIRECT_SECRET_321;",
+                b"wss::discovery=coord1.internal:9093;durable_ack_keepalive_interval_millis=0;token=DIRECT_SECRET_321;",
+                b"wss::discovery=coord1.internal:9093;tls_roots=/secret/ks.p12;tls_roots_password=DIRECT_SECRET_321;",
+            ] {
+                err = std::ptr::null_mut();
+                assert!(
+                    qwp_direct_sender_from_conf(
+                        bad_disc.as_ptr() as *const c_char,
+                        bad_disc.len(),
+                        &mut err,
+                    )
+                    .is_null()
+                );
+                let (code, msg) = err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                assert!(!msg.contains("DIRECT_SECRET_321"), "leaked secret: {msg}");
+                assert!(!msg.contains("/secret/ks.p12"), "leaked path: {msg}");
+
+                err = std::ptr::null_mut();
+                assert!(
+                    questdb_db_connect(
+                        bad_disc.as_ptr() as *const c_char,
+                        bad_disc.len(),
+                        &mut err,
+                    )
+                    .is_null()
+                );
+                let (code, msg) = err_code_and_msg(err);
+                assert_eq!(
+                    code,
+                    line_sender_error_code::line_sender_error_config_error as u32
+                );
+                assert!(!msg.contains("DIRECT_SECRET_321"), "leaked secret: {msg}");
+                assert!(!msg.contains("/secret/ks.p12"), "leaked path: {msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_direct_sender_and_pool_write_activation_and_error_43() {
+        use crate::tests::managed_failover_test_support::{
+            AcceptCounterProbe, CoordReply, DataPlaneBehavior, MockManagedCluster,
+        };
+
+        fn utf8_raw(bytes: &[u8]) -> crate::line_sender_utf8 {
+            crate::line_sender_utf8 {
+                len: bytes.len(),
+                buf: bytes.as_ptr() as *const c_char,
+            }
+        }
+
+        let cluster = MockManagedCluster::start();
+        let ca_path = cluster.ca_path();
+        let probe = AcceptCounterProbe::bind();
+
+        unsafe {
+            // 1. qwp_direct_sender_from_conf activates wss::discovery=..., keeps token off
+            // coordinator :9093, and rejects LocalDurable commit with InvalidApiCall.
+            cluster.set_coord_default(CoordReply::Active);
+            cluster.set_dp_behavior(DataPlaneBehavior::Accept);
+            cluster.reset_counts();
+            let direct_conf = format!(
+                "wss::discovery=localhost:{};tls_roots={};token=DIRECT_TOK_42;connect_timeout=5000;",
+                cluster.coord_port(),
+                ca_path.display()
+            );
+            let mut err = std::ptr::null_mut();
+            let direct = qwp_direct_sender_from_conf(
+                direct_conf.as_ptr() as *const c_char,
+                direct_conf.len(),
+                &mut err,
+            );
+            assert!(!direct.is_null(), "direct sender discovery connect failed");
+            assert!(err.is_null());
+            assert!(!cluster.coord_saw_forbidden_header());
+            assert!(!cluster.dp_saw_forbidden_header());
+            assert_eq!(
+                cluster.last_dp_auth().as_deref(),
+                Some("Bearer DIRECT_TOK_42")
+            );
+
+            assert!(!qwp_direct_sender_commit(
+                direct,
+                qwpws_ack_level_local_durable,
+                &mut err,
+            ));
+            assert_eq!(
+                err_code_and_msg(err).0,
+                line_sender_error_code::line_sender_error_invalid_api_call as u32
+            );
+            qwp_direct_sender_free(direct);
+
+            // 2. qwp_direct_sender_from_opts activates wss::discovery=... and enforces final
+            // discovery security invariants (opening zero sockets on invalid opts).
+            cluster.reset_counts();
+            let base_conf = format!(
+                "wss::discovery=localhost:{};tls_roots={};connect_timeout=5000;",
+                cluster.coord_port(),
+                ca_path.display()
+            );
+            err = std::ptr::null_mut();
+            let opts = crate::line_sender_opts_from_conf(utf8_raw(base_conf.as_bytes()), &mut err);
+            assert!(!opts.is_null());
+            assert!(crate::line_sender_opts_token(
+                opts,
+                utf8_raw(b"OPTS_DIRECT_TOK_99"),
+                &mut err,
+            ));
+            let direct_opts = qwp_direct_sender_from_opts(opts, &mut err);
+            assert!(!direct_opts.is_null(), "qwp_direct_sender_from_opts failed");
+            assert!(err.is_null());
+            assert!(!cluster.coord_saw_forbidden_header());
+            assert_eq!(
+                cluster.last_dp_auth().as_deref(),
+                Some("Bearer OPTS_DIRECT_TOK_99")
+            );
+            qwp_direct_sender_free(direct_opts);
+            crate::line_sender_opts_free(opts);
+
+            // Invalid opts (tls_roots_password without discovery_tls_roots) -> ConfigError, 0 dials
+            let probe_conf = format!(
+                "wss::discovery=127.0.0.1:{};connect_timeout=500;",
+                probe.port()
+            );
+            err = std::ptr::null_mut();
+            let bad_opts =
+                crate::line_sender_opts_from_conf(utf8_raw(probe_conf.as_bytes()), &mut err);
+            assert!(!bad_opts.is_null());
+            assert!(crate::line_sender_opts_tls_roots(
+                bad_opts,
+                utf8_raw(b"/secret/direct.p12"),
+                &mut err,
+            ));
+            assert!(crate::line_sender_opts_tls_roots_password(
+                bad_opts,
+                utf8_raw(b"DIRECT_PW_SECRET_77"),
+                &mut err,
+            ));
+            assert!(qwp_direct_sender_from_opts(bad_opts, &mut err).is_null());
+            let (code, msg) = err_code_and_msg(err);
+            assert_eq!(
+                code,
+                line_sender_error_code::line_sender_error_config_error as u32
+            );
+            assert!(!msg.contains("DIRECT_PW_SECRET_77"), "leaked pw: {msg}");
+            assert!(!msg.contains("/secret/direct.p12"), "leaked path: {msg}");
+            crate::line_sender_opts_free(bad_opts);
+            assert_eq!(probe.accepted(), 0, "invalid opts must open zero sockets");
+
+            // 3. questdb_db_connect (default sender_pool_min=1), questdb_db_connect_ex (with
+            // TokenProvider isolated from coordinator :9093), questdb_db_connect_with_event_handler,
+            // questdb_db_connect_with_handlers, and borrow_sender / borrow_direct_sender.
+            let pool_conf = format!(
+                "wss::discovery=localhost:{};tls_roots={};query_pool_min=0;connect_timeout=5000;",
+                cluster.coord_port(),
+                ca_path.display()
+            );
+            cluster.reset_counts();
+            err = std::ptr::null_mut();
+            let db = questdb_db_connect(
+                pool_conf.as_ptr() as *const c_char,
+                pool_conf.len(),
+                &mut err,
+            );
+            assert!(!db.is_null(), "questdb_db_connect failed");
+            assert!(err.is_null());
+            assert!(
+                cluster.dp_dials() >= 1,
+                "omitted sender_pool_min must default to 1 eager managed writer"
+            );
+            let s = questdb_db_borrow_sender(db, &mut err);
+            assert!(!s.is_null(), "questdb_db_borrow_sender failed");
+            assert!(err.is_null());
+            questdb_db_return_sender(db, s);
+
+            let ds = questdb_db_borrow_direct_sender(db, &mut err);
+            assert!(!ds.is_null(), "questdb_db_borrow_direct_sender failed");
+            assert!(err.is_null());
+            questdb_db_return_direct_sender(db, ds);
+            questdb_db_close(db);
+
+            // questdb_db_connect_ex with TokenProvider: token reaches QuestDB, never coordinator.
+            unsafe extern "C" fn test_token_cb(
+                _user_data: *mut c_void,
+                sink: *mut crate::token_provider::questdb_token_sink,
+            ) {
+                let tok = b"POOL_PROVIDER_SECRET_555";
+                unsafe {
+                    crate::token_provider::questdb_token_sink_set_token(
+                        sink,
+                        tok.as_ptr() as *const c_char,
+                        tok.len(),
+                        0,
+                        0,
+                    );
+                }
+            }
+            cluster.reset_counts();
+            let vtable = crate::token_provider::questdb_token_provider_vtable {
+                struct_size: std::mem::size_of::<
+                    crate::token_provider::questdb_token_provider_vtable,
+                >(),
+                get_token: Some(test_token_cb),
+                on_rejected: None,
+                release: None,
+            };
+            let provider = crate::token_provider::questdb_token_provider_new(
+                &vtable,
+                std::ptr::null_mut(),
+                &mut err,
+            );
+            assert!(!provider.is_null());
+            let mut ex_opts: questdb_db_connect_options = std::mem::zeroed();
+            questdb_db_connect_options_init(
+                &mut ex_opts,
+                std::mem::size_of::<questdb_db_connect_options>(),
+            );
+            ex_opts.token_provider = provider;
+            let db_ex = questdb_db_connect_ex(
+                pool_conf.as_ptr() as *const c_char,
+                pool_conf.len(),
+                &ex_opts,
+                &mut err,
+            );
+            crate::token_provider::questdb_token_provider_free(provider);
+            assert!(!db_ex.is_null(), "questdb_db_connect_ex failed");
+            assert!(err.is_null());
+            assert!(!cluster.coord_saw_forbidden_header());
+            assert_eq!(
+                cluster.last_dp_auth().as_deref(),
+                Some("Bearer POOL_PROVIDER_SECRET_555")
+            );
+            questdb_db_close(db_ex);
+
+            // questdb_db_connect_with_event_handler and questdb_db_connect_with_handlers
+            struct ConnectedWaiter {
+                mu: std::sync::Mutex<usize>,
+                cv: std::sync::Condvar,
+            }
+            unsafe extern "C" fn count_events(
+                user_data: *mut c_void,
+                ev: *const questdb_connection_event,
+            ) {
+                if user_data.is_null() || ev.is_null() {
+                    return;
+                }
+                let waiter = unsafe { &*(user_data as *const ConnectedWaiter) };
+                if unsafe { (*ev).kind } == questdb_connection_event_connected {
+                    let mut count = waiter.mu.lock().unwrap_or_else(|e| e.into_inner());
+                    *count += 1;
+                    waiter.cv.notify_all();
+                }
+            }
+            let event_waiter = ConnectedWaiter {
+                mu: std::sync::Mutex::new(0),
+                cv: std::sync::Condvar::new(),
+            };
+            let db_ev = questdb_db_connect_with_event_handler(
+                pool_conf.as_ptr() as *const c_char,
+                pool_conf.len(),
+                Some(count_events),
+                (&event_waiter as *const ConnectedWaiter) as *mut c_void,
+                0,
+                &mut err,
+            );
+            assert!(!db_ev.is_null(), "connect_with_event_handler failed");
+            assert!(err.is_null());
+            let saw_connected = {
+                let guard = event_waiter.mu.lock().unwrap_or_else(|e| e.into_inner());
+                let (guard, _) = event_waiter
+                    .cv
+                    .wait_timeout_while(guard, std::time::Duration::from_secs(5), |c| *c == 0)
+                    .unwrap_or_else(|e| e.into_inner());
+                *guard >= 1
+            };
+            questdb_db_close(db_ev);
+            assert!(
+                saw_connected,
+                "expected at least one Connected event before close"
+            );
+
+            let db_h = questdb_db_connect_with_handlers(
+                pool_conf.as_ptr() as *const c_char,
+                pool_conf.len(),
+                None,
+                std::ptr::null_mut(),
+                0,
+                None,
+                std::ptr::null_mut(),
+                0,
+                &mut err,
+            );
+            assert!(!db_h.is_null(), "connect_with_handlers failed");
+            assert!(err.is_null());
+            questdb_db_close(db_h);
+
+            // 4. ManagedHandshakeRefused (43) across direct sender and pool borrow.
+            cluster.set_dp_behavior(DataPlaneBehavior::Reject {
+                status: 503,
+                reason: "Service Unavailable".to_string(),
+                error_code_raw: Some(b"unsupported_configuration".to_vec()),
+            });
+            err = std::ptr::null_mut();
+            assert!(
+                qwp_direct_sender_from_conf(
+                    base_conf.as_ptr() as *const c_char,
+                    base_conf.len(),
+                    &mut err,
+                )
+                .is_null()
+            );
+            let (code, msg) = err_code_and_msg(err);
+            assert_eq!(
+                code,
+                line_sender_error_code::line_sender_error_managed_handshake_refused as u32
+            );
+            assert!(msg.contains("status=503"), "msg: {msg}");
+            assert!(msg.contains("retriable=false"), "msg: {msg}");
+            assert!(
+                msg.contains("error_code=unsupported_configuration"),
+                "msg: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_borrow_with_retry_clamping_zero_and_u64_max() {
+        use crate::tests::managed_failover_test_support::{
+            CoordReply, DataPlaneBehavior, MockManagedCluster,
+        };
+
+        let cluster = MockManagedCluster::start();
+        let ca_path = cluster.ca_path();
+
+        unsafe {
+            // NULL db with budget_ms == 0 and u64::MAX -> InvalidApiCall
+            for budget in [0u64, u64::MAX] {
+                let mut err = std::ptr::null_mut();
+                assert!(
+                    questdb_db_borrow_sender_with_retry(std::ptr::null_mut(), budget, &mut err)
+                        .is_null()
+                );
+                assert_eq!(
+                    err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+
+                err = std::ptr::null_mut();
+                assert!(
+                    questdb_db_borrow_direct_sender_with_retry(
+                        std::ptr::null_mut(),
+                        budget,
+                        &mut err,
+                    )
+                    .is_null()
+                );
+                assert_eq!(
+                    err_code_and_msg(err).0,
+                    line_sender_error_code::line_sender_error_invalid_api_call as u32
+                );
+            }
+
+            // Lazy discovery pool with generous 5 s connect_timeout for single-lookup
+            // Active and BindingRefused checks so cold Debug TLS 1.3 handshakes never time out.
+            let single_pool_conf = format!(
+                "wss::discovery=localhost:{};tls_roots={};sender_pool_min=0;query_pool_min=0;\
+                 connect_timeout=5000;",
+                cluster.coord_port(),
+                ca_path.display()
+            );
+            let mut err = std::ptr::null_mut();
+            let db_single = questdb_db_connect(
+                single_pool_conf.as_ptr() as *const c_char,
+                single_pool_conf.len(),
+                &mut err,
+            );
+            assert!(!db_single.is_null(), "single pool connect failed");
+            assert!(err.is_null());
+
+            // budget_ms == 0 on BindingRefused -> 1 single attempt (1 lookup), fail-fast DiscoveryRefused.
+            cluster.set_coord_default(CoordReply::BindingRefused);
+            cluster.reset_counts();
+            err = std::ptr::null_mut();
+            assert!(questdb_db_borrow_sender_with_retry(db_single, 0, &mut err).is_null());
+            assert_eq!(
+                err_code_and_msg(err).0,
+                line_sender_error_code::line_sender_error_discovery_refused as u32
+            );
+            assert_eq!(cluster.coord_lookups(), 1);
+
+            cluster.reset_counts();
+            err = std::ptr::null_mut();
+            assert!(questdb_db_borrow_direct_sender_with_retry(db_single, 0, &mut err).is_null());
+            assert_eq!(
+                err_code_and_msg(err).0,
+                line_sender_error_code::line_sender_error_discovery_refused as u32
+            );
+            assert_eq!(cluster.coord_lookups(), 1);
+
+            // budget_ms == 0 on Active -> succeeds in one attempt (1 lookup).
+            cluster.set_coord_default(CoordReply::Active);
+            cluster.set_dp_behavior(DataPlaneBehavior::Accept);
+            cluster.reset_counts();
+            err = std::ptr::null_mut();
+            let s0 = questdb_db_borrow_sender_with_retry(db_single, 0, &mut err);
+            assert!(!s0.is_null(), "budget=0 sender borrow must succeed");
+            assert!(err.is_null());
+            assert_eq!(cluster.coord_lookups(), 1);
+            questdb_db_drop_sender(db_single, s0);
+
+            cluster.reset_counts();
+            let d0 = questdb_db_borrow_direct_sender_with_retry(db_single, 0, &mut err);
+            assert!(!d0.is_null(), "budget=0 direct borrow must succeed");
+            assert!(err.is_null());
+            assert_eq!(cluster.coord_lookups(), 1);
+            questdb_db_drop_direct_sender(db_single, d0);
+            questdb_db_close(db_single);
+
+            // Lazy discovery pool (sender_pool_min=0) with 1,000 ms connect_timeout. Inside a
+            // single pick() round, inner discovery backoff sleeps 50 + [50..100] + [100..200] +
+            // [200..400] + [250..500] + [250..500] + [250..500] >= 1,150 ms after 7 attempts, so
+            // 1 pick() executes at most 7 lookups (<= 8). A 9x NoActive + Active script therefore
+            // guarantees:
+            //   - budget_ms == 0 fails inside 1 pick() (<= 8 lookups, zero outer retry loop)
+            //   - budget_ms == u64::MAX crosses reconnect_pick's outer backoff/deadline branch
+            //     and succeeds after >= 10 lookups without Instant::checked_add overflow.
+            let short_pool_conf = format!(
+                "wss::discovery=localhost:{};tls_roots={};sender_pool_min=0;query_pool_min=0;\
+                 connect_timeout=1000;reconnect_initial_backoff_millis=25;\
+                 reconnect_max_backoff_millis=50;",
+                cluster.coord_port(),
+                ca_path.display()
+            );
+            err = std::ptr::null_mut();
+            let db_short = questdb_db_connect(
+                short_pool_conf.as_ptr() as *const c_char,
+                short_pool_conf.len(),
+                &mut err,
+            );
+            assert!(!db_short.is_null(), "short pool connect failed");
+            assert!(err.is_null());
+
+            // budget_ms == 0 on retriable [NoActive x 9, Active] -> runs a single connect_timeout
+            // attempt (<= 8 lookups) with zero outer retry loop and returns DiscoveryUnavailable.
+            let nine_no_active_then_active = [
+                CoordReply::NoActive,
+                CoordReply::NoActive,
+                CoordReply::NoActive,
+                CoordReply::NoActive,
+                CoordReply::NoActive,
+                CoordReply::NoActive,
+                CoordReply::NoActive,
+                CoordReply::NoActive,
+                CoordReply::NoActive,
+                CoordReply::Active,
+            ];
+            cluster.set_coord_default(CoordReply::Active);
+            cluster.set_dp_behavior(DataPlaneBehavior::Accept);
+
+            cluster.reset_counts();
+            cluster.set_coord_script(nine_no_active_then_active.clone());
+            let t0 = std::time::Instant::now();
+            err = std::ptr::null_mut();
+            assert!(questdb_db_borrow_sender_with_retry(db_short, 0, &mut err).is_null());
+            assert_eq!(
+                err_code_and_msg(err).0,
+                line_sender_error_code::line_sender_error_discovery_unavailable as u32
+            );
+            assert!(
+                (1..=8).contains(&cluster.coord_lookups()),
+                "budget=0 sender must stop after 1 pick() round (1..=8 lookups), got {}",
+                cluster.coord_lookups()
+            );
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(5),
+                "budget=0 sender elapsed={:?}",
+                t0.elapsed()
+            );
+
+            cluster.reset_counts();
+            cluster.set_coord_script(nine_no_active_then_active.clone());
+            let t0 = std::time::Instant::now();
+            err = std::ptr::null_mut();
+            assert!(questdb_db_borrow_direct_sender_with_retry(db_short, 0, &mut err).is_null());
+            assert_eq!(
+                err_code_and_msg(err).0,
+                line_sender_error_code::line_sender_error_discovery_unavailable as u32
+            );
+            assert!(
+                (1..=8).contains(&cluster.coord_lookups()),
+                "budget=0 direct sender must stop after 1 pick() round (1..=8 lookups), got {}",
+                cluster.coord_lookups()
+            );
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(5),
+                "budget=0 direct sender elapsed={:?}",
+                t0.elapsed()
+            );
+
+            // budget_ms == u64::MAX on [NoActive x 9, Active] -> exhausts attempt 1's 1,000 ms
+            // connect_timeout, enters reconnect_pick's saturating deadline + backoff loop, and
+            // succeeds after >= 10 lookups without Duration/Instant overflow.
+            cluster.reset_counts();
+            cluster.set_coord_script(nine_no_active_then_active.clone());
+            err = std::ptr::null_mut();
+            let s_u64 = questdb_db_borrow_sender_with_retry(db_short, u64::MAX, &mut err);
+            assert!(
+                !s_u64.is_null(),
+                "budget=u64::MAX sender must recover across reconnect_pick rounds"
+            );
+            assert!(err.is_null());
+            assert!(
+                cluster.coord_lookups() >= 10,
+                "expected >= 10 lookups (9 NoActive + Active across reconnect_pick rounds), got {}",
+                cluster.coord_lookups()
+            );
+            questdb_db_drop_sender(db_short, s_u64);
+
+            cluster.reset_counts();
+            cluster.set_coord_script(nine_no_active_then_active);
+            err = std::ptr::null_mut();
+            let d_u64 = questdb_db_borrow_direct_sender_with_retry(db_short, u64::MAX, &mut err);
+            assert!(
+                !d_u64.is_null(),
+                "budget=u64::MAX direct sender must recover across reconnect_pick rounds"
+            );
+            assert!(err.is_null());
+            assert!(
+                cluster.coord_lookups() >= 10,
+                "expected >= 10 lookups (9 NoActive + Active across reconnect_pick rounds), got {}",
+                cluster.coord_lookups()
+            );
+            questdb_db_drop_direct_sender(db_short, d_u64);
+            questdb_db_close(db_short);
+
+            // Pool with default 15s connect_timeout (sender_pool_min=0): test tight budget clamping
+            // and u64::MAX fail-fast on non-retriable 43.
+            let default_pool_conf = format!(
+                "wss::discovery=localhost:{};tls_roots={};sender_pool_min=0;query_pool_min=0;",
+                cluster.coord_port(),
+                ca_path.display()
+            );
+            err = std::ptr::null_mut();
+            let db = questdb_db_connect(
+                default_pool_conf.as_ptr() as *const c_char,
+                default_pool_conf.len(),
+                &mut err,
+            );
+            assert!(!db.is_null(), "default pool connect failed");
+            assert!(err.is_null());
+
+            // Tight positive budget (200 ms vs 15 s default connect_timeout) on persistent NoActive:
+            // must clamp and return DiscoveryUnavailable promptly for both borrow APIs.
+            cluster.set_coord_default(CoordReply::NoActive);
+            cluster.reset_counts();
+            let started = std::time::Instant::now();
+            err = std::ptr::null_mut();
+            assert!(questdb_db_borrow_sender_with_retry(db, 200, &mut err).is_null());
+            assert_eq!(
+                err_code_and_msg(err).0,
+                line_sender_error_code::line_sender_error_discovery_unavailable as u32
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "tight 200ms sender budget must clamp 15s connect_timeout, elapsed={:?}",
+                started.elapsed()
+            );
+
+            cluster.reset_counts();
+            let started = std::time::Instant::now();
+            err = std::ptr::null_mut();
+            assert!(questdb_db_borrow_direct_sender_with_retry(db, 200, &mut err).is_null());
+            assert_eq!(
+                err_code_and_msg(err).0,
+                line_sender_error_code::line_sender_error_discovery_unavailable as u32
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "tight 200ms direct budget must clamp 15s connect_timeout, elapsed={:?}",
+                started.elapsed()
+            );
+
+            // budget_ms == u64::MAX: fail-fast on non-retriable 43 (1 dial).
+            cluster.set_coord_default(CoordReply::Active);
+            cluster.set_dp_behavior(DataPlaneBehavior::Reject {
+                status: 503,
+                reason: "Service Unavailable".to_string(),
+                error_code_raw: Some(b"unsupported_configuration".to_vec()),
+            });
+            cluster.reset_counts();
+            err = std::ptr::null_mut();
+            assert!(questdb_db_borrow_sender_with_retry(db, u64::MAX, &mut err).is_null());
+            let (code, msg) = err_code_and_msg(err);
+            assert_eq!(
+                code,
+                line_sender_error_code::line_sender_error_managed_handshake_refused as u32
+            );
+            assert!(msg.contains("status=503"), "msg: {msg}");
+            assert!(msg.contains("retriable=false"), "msg: {msg}");
+            assert_eq!(cluster.dp_dials(), 1);
+
+            cluster.reset_counts();
+            err = std::ptr::null_mut();
+            assert!(questdb_db_borrow_direct_sender_with_retry(db, u64::MAX, &mut err).is_null());
+            let (code, msg) = err_code_and_msg(err);
+            assert_eq!(
+                code,
+                line_sender_error_code::line_sender_error_managed_handshake_refused as u32
+            );
+            assert!(msg.contains("status=503"), "msg: {msg}");
+            assert!(msg.contains("retriable=false"), "msg: {msg}");
+            assert_eq!(cluster.dp_dials(), 1);
+
+            questdb_db_close(db);
+        }
     }
 }

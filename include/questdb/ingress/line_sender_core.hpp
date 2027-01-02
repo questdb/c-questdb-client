@@ -108,6 +108,10 @@ enum class error_code : int
     symbol_dict_full = ::line_sender_error_symbol_dict_full,
     query_timeout = ::line_sender_error_query_timeout,
     flush_aborted = ::line_sender_error_flush_aborted,
+    discovery_unavailable = ::line_sender_error_discovery_unavailable,
+    discovery_refused = ::line_sender_error_discovery_refused,
+    no_eligible_server = ::line_sender_error_no_eligible_server,
+    managed_handshake_refused = ::line_sender_error_managed_handshake_refused,
 };
 // clang-format on
 
@@ -185,6 +189,15 @@ public:
     }
 
     /**
+     * Whether the error was caused by a coordinator Raft history fork or
+     * authority/scope pin mismatch.
+     */
+    bool is_raft_history_fork() const noexcept
+    {
+        return _is_raft_history_fork;
+    }
+
+    /**
      * How a token source or token provider classified its failure, when that
      * failure caused this error; `std::nullopt` for any other error.
      *
@@ -210,8 +223,7 @@ public:
         size_t len{0};
         const char* msg{::questdb_error_msg(owned_err.get(), &len)};
         error err{code, std::string{msg, len}};
-        err._token_unavailable = token_unavailable_from_c(owned_err.get());
-        err._c_error = owned_err;
+        err.populate_common_from_c(owned_err);
         return err;
     }
 
@@ -266,6 +278,15 @@ protected:
         return info;
     }
 
+    void populate_common_from_c(
+        std::shared_ptr<const ::questdb_error> c_err) noexcept
+    {
+        _token_unavailable = token_unavailable_from_c(c_err.get());
+        _is_raft_history_fork =
+            ::questdb_error_is_raft_history_fork(c_err.get());
+        _c_error = std::move(c_err);
+    }
+
     void set_token_unavailable(
         std::optional<token_unavailable_info> info) noexcept
     {
@@ -280,6 +301,7 @@ protected:
 
 private:
     error_code _code;
+    bool _is_raft_history_fork{false};
     std::optional<token_unavailable_info> _token_unavailable;
     /** The C error this was converted from, so that a token provider that
      *  lets it escape passes it on unchanged; empty for an error constructed
@@ -455,23 +477,18 @@ inline bool error::has_oidc_detail(const ::questdb_error* c_err) noexcept
         return data ? std::string{data, size} : std::string{};
     };
 
-    auto token_unavailable = token_unavailable_from_c(owned_err.get());
-
     ::questdb_oidc_error_view view{};
     view.struct_size = sizeof view;
     if (!::questdb_error_oidc_get_view(owned_err.get(), &view))
     {
         error err{code, copy(message, message_len)};
-        err.set_token_unavailable(std::move(token_unavailable));
-        err._c_error = owned_err;
+        err.populate_common_from_c(owned_err);
         throw err;
     }
 
     auto err = ::questdb::oidc::error_from_view(
         code, copy(message, message_len), view);
-    auto& base = static_cast<error&>(err);
-    base.set_token_unavailable(std::move(token_unavailable));
-    base._c_error = owned_err;
+    static_cast<error&>(err).populate_common_from_c(owned_err);
     throw err;
 }
 
@@ -739,10 +756,9 @@ private:
             in_doubt,
             std::move(qwp_ws_diagnostic),
             std::move(oidc_diagnostic)};
-        err.set_token_unavailable(token_unavailable_from_c(owned_err.get()));
+        err.populate_common_from_c(owned_err);
         err._qwp_ws_role_reject =
             ::questdb_error_is_qwp_ws_role_reject(owned_err.get());
-        err.set_c_error(owned_err);
         return err;
     }
 

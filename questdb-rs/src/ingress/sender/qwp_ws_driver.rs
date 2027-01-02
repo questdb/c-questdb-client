@@ -32,14 +32,22 @@
 
 use std::collections::{HashMap, VecDeque};
 #[cfg(feature = "sync-sender-qwp-ws")]
+use std::fmt::{Debug, Formatter};
+#[cfg(feature = "sync-sender-qwp-ws")]
 use std::io::Write;
 use std::sync::Arc;
+#[cfg(feature = "sync-sender-qwp-ws")]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "sync-sender-qwp-ws")]
 use rand::Rng;
 
+#[cfg(feature = "sync-sender-qwp-ws")]
+use crate::discovery::tls::TlsRootsReloader;
+#[cfg(feature = "sync-sender-qwp-ws")]
+use crate::discovery::{DiscoveryClient, LookupAbortHandle};
 use crate::error;
 use crate::ingress::conf::DurableAckTiers;
 #[cfg(feature = "sync-sender-qwp-ws")]
@@ -50,14 +58,17 @@ use crate::{Error, ErrorCode};
 
 #[cfg(feature = "sync-sender-qwp-ws")]
 use super::qwp_ws::{
-    QwpWsConnectKind, QwpWsConnectRoundSuccess, QwpWsHostHealthTracker, TrafficGate, WsFrameRead,
-    WsFrameReader, WsStream, connect_qwp_ws_endpoint_round, qwp_ws_configured_endpoints,
-    write_binary_frame, write_ping_frame,
+    ManagedWriteConnectSuccess, QwpWsConnectKind, QwpWsConnectRoundSuccess, QwpWsHostHealthTracker,
+    TrafficGate, WsFrameRead, WsFrameReader, WsStream, connect_managed_write_round,
+    connect_qwp_ws_endpoint_round, qwp_ws_configured_endpoints, write_binary_frame,
+    write_ping_frame,
 };
 use super::qwp_ws_auth_rejection::{
     AuthRejectionPolicy, OrphanAuthRideOut, is_upgrade_auth_rejection,
 };
 use super::qwp_ws_codec::{self as codec, PipelinedResponse};
+#[cfg(feature = "sync-sender-qwp-ws")]
+use super::qwp_ws_managed_fencer::ManagedConnectFencer;
 use super::qwp_ws_ownership::{
     QwpWsErrorCategory, QwpWsErrorPolicy, QwpWsProgress, QwpWsSenderError,
 };
@@ -322,12 +333,15 @@ impl QwpWsReconnectState {
         initial_error: Error,
     ) -> Self {
         let started = Instant::now();
+        let deadline = (!policy.max_duration.is_zero())
+            .then(|| started.checked_add(policy.max_duration))
+            .flatten();
         Self {
             policy,
             context,
             reason,
             started,
-            deadline: started.checked_add(policy.max_duration),
+            deadline,
             backoff: policy.initial_backoff,
             pace_first_attempt: None,
             last_error: initial_error,
@@ -358,8 +372,28 @@ impl QwpWsReconnectState {
         self.attempts
     }
 
-    fn deadline_expired(&self) -> bool {
-        reconnect_deadline_expired(self.deadline)
+    /// Computes the remaining outer reconnect budget from a single monotonic
+    /// clock read, returning `Err(())` once `self.deadline` has expired (or
+    /// after the single attempt allowed when `max_duration` is zero).
+    fn remaining_budget(&self) -> Result<Option<Duration>, ()> {
+        if self.policy.max_duration.is_zero() {
+            return if self.attempts == 0 {
+                Ok(None)
+            } else {
+                Err(())
+            };
+        }
+        match self.deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    Err(())
+                } else {
+                    Ok(Some(remaining))
+                }
+            }
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn retry_budget_exhausted_error(&self) -> Error {
@@ -384,17 +418,30 @@ impl QwpWsReconnectState {
         self.pace_first_attempt.take()
     }
 
-    fn record_retryable_error(&mut self, err: Error) -> Duration {
+    fn record_retryable_error(&mut self, err: Error) -> (Duration, bool) {
         let role_reject = is_qwp_ws_role_reject_error(&err);
-        self.last_error = err;
         let sleep_for =
             reconnect_sleep_duration(role_reject, self.policy.initial_backoff, self.backoff);
+        let budget_expired = self.policy.max_duration.is_zero()
+            || self
+                .deadline
+                .is_some_and(|dl| dl.saturating_duration_since(Instant::now()) <= sleep_for);
+        let prior = std::mem::replace(&mut self.last_error, Error::new(ErrorCode::SocketError, ""));
+        // Only carry a prior attempt's refusal forward within the same reconnect
+        // cycle; on Attempt 1, `self.last_error` holds the disconnect trigger or
+        // previous cycle's exhausted error.
+        let same_cycle_prior = (self.attempts > 1).then_some(prior);
+        self.last_error = super::qwp_ws::select_managed_write_retryable_error(
+            same_cycle_prior,
+            err,
+            budget_expired,
+        );
         self.backoff = if role_reject {
             self.policy.initial_backoff
         } else {
             double_duration(self.backoff).min(self.policy.max_backoff)
         };
-        sleep_for
+        (sleep_for, budget_expired)
     }
 }
 
@@ -1039,6 +1086,7 @@ impl<T: QwpWsCoreTransport> QwpWsSendCore<T> {
                     let sender_error = sender_error_for_qwp_error(&error, wire_seq, fsn, policy);
                     let terminal_error =
                         server_rejection_error(error.error.clone(), sender_error.clone());
+                    self.disconnect();
                     store.record_terminal_sender_error(sender_error, terminal_error, Some(error));
                     return Ok(DriveOutcome::Terminal);
                 }
@@ -1068,6 +1116,7 @@ impl<T: QwpWsCoreTransport> QwpWsSendCore<T> {
                             error.message
                         )
                     };
+                    self.disconnect();
                     store.last_server_error = Some(error);
                     store.record_protocol_violation(None, reason);
                     return Ok(DriveOutcome::Terminal);
@@ -1154,6 +1203,7 @@ impl<T: QwpWsCoreTransport> QwpWsSendCore<T> {
         }
         if policy == QwpWsErrorPolicy::Terminal {
             let terminal_error = server_rejection_error(error.error.clone(), sender_error.clone());
+            self.disconnect();
             store.record_terminal_sender_error(sender_error, terminal_error, Some(error));
             Ok(DriveOutcome::Terminal)
         } else {
@@ -1190,6 +1240,7 @@ impl<T: QwpWsCoreTransport> QwpWsSendCore<T> {
                         strikes, error.message
                     )
                 };
+                self.disconnect();
                 store.last_server_error = Some(error);
                 store.push_sender_error(sender_error);
                 store.record_protocol_violation(None, reason);
@@ -1882,6 +1933,13 @@ impl<T: QwpWsCoreTransport> QwpWsSendCore<T> {
             .is_some_and(DurableAckTracker::has_pending)
     }
 
+    #[cfg(test)]
+    pub(crate) fn durable_ack_replicated_only(&self) -> bool {
+        self.durable_ack
+            .as_ref()
+            .is_some_and(|tracker| !tracker.trim_on_local)
+    }
+
     pub(crate) fn transport_failure_action<Q: PublicationLog>(
         &mut self,
         store: &mut QwpWsPublicationStore<Q>,
@@ -1952,6 +2010,10 @@ impl<T: QwpWsCoreTransport> QwpWsSendCore<T> {
         None
     }
 
+    pub(crate) fn disconnect(&mut self) {
+        self.transport.disconnect();
+    }
+
     pub(crate) fn restart_connection(
         &mut self,
         reason: ReconnectReason,
@@ -1960,11 +2022,13 @@ impl<T: QwpWsCoreTransport> QwpWsSendCore<T> {
     }
 
     pub(crate) fn begin_reconnect(
-        &self,
+        &mut self,
         context: &'static str,
         reason: ReconnectReason,
         initial_error: Error,
     ) -> QwpWsReconnectState {
+        // Drop the demoted or failed wire socket immediately before any backoff sleep.
+        self.transport.disconnect();
         QwpWsReconnectState::new(self.reconnect_policy, context, reason, initial_error)
     }
 
@@ -1983,14 +2047,17 @@ impl<T: QwpWsCoreTransport> QwpWsSendCore<T> {
         &mut self,
         reconnect: &mut QwpWsReconnectState,
     ) -> Result<QwpWsReconnectStep, DriverError> {
-        if reconnect.deadline_expired() {
+        let Ok(max_budget) = reconnect.remaining_budget() else {
             return Ok(QwpWsReconnectStep::BudgetExhausted(
                 reconnect.retry_budget_exhausted_error(),
             ));
-        }
+        };
 
         reconnect.attempts += 1;
-        match self.restart_connection(reconnect.reason) {
+        match self
+            .transport
+            .restart_connection_bounded(reconnect.reason, max_budget)
+        {
             Ok(()) => Ok(QwpWsReconnectStep::Reconnected {
                 reason: reconnect.reason,
             }),
@@ -2004,7 +2071,12 @@ impl<T: QwpWsCoreTransport> QwpWsSendCore<T> {
                     {
                         return Ok(QwpWsReconnectStep::Terminal(give_up));
                     }
-                    let sleep_for = reconnect.record_retryable_error(err);
+                    let (sleep_for, budget_expired) = reconnect.record_retryable_error(err);
+                    if budget_expired {
+                        return Ok(QwpWsReconnectStep::BudgetExhausted(
+                            reconnect.retry_budget_exhausted_error(),
+                        ));
+                    }
                     Ok(QwpWsReconnectStep::RetryAfter { sleep_for })
                 }
                 Err(err) => Err(err),
@@ -2088,11 +2160,13 @@ impl<T: QwpWsCoreTransport> QwpWsSendCore<T> {
                 })
             }
             QwpWsReconnectStep::Terminal(error) => {
+                self.disconnect();
                 store.mark_terminal(Some(error));
                 Ok(DriveOutcome::Terminal)
             }
             QwpWsReconnectStep::BudgetExhausted(error) => {
                 if reconnect_error_is_terminal_when_established(&error) {
+                    self.disconnect();
                     store.mark_terminal(Some(error));
                     Ok(DriveOutcome::Terminal)
                 } else {
@@ -2385,6 +2459,7 @@ impl<T: QwpWsCoreTransport> QwpWsSendCore<T> {
                 return Ok(Some(self.apply_transport_failure(store, failure)?));
             }
             Err(CatchUpDriveError::Terminal(err)) => {
+                self.disconnect();
                 store.mark_terminal(Some(err));
                 return Ok(Some(DriveOutcome::Terminal));
             }
@@ -2405,6 +2480,7 @@ impl<T: QwpWsCoreTransport> QwpWsSendCore<T> {
             return Ok(None);
         };
         if let Err(err) = outbound.with_view(|view| self.guard_dict_not_torn(view.payload)) {
+            self.disconnect();
             store.mark_terminal(Some(err));
             return Ok(Some(DriveOutcome::Terminal));
         }
@@ -2443,6 +2519,7 @@ impl<T: QwpWsCoreTransport> QwpWsSendCore<T> {
             }
             QwpWsTransportFailureAction::Terminal(error) => {
                 self.pending_reconnect = None;
+                self.disconnect();
                 store.mark_terminal(Some(error));
                 Ok(DriveOutcome::Terminal)
             }
@@ -2757,6 +2834,16 @@ pub(crate) fn reconnect_error_is_terminal(err: &Error) -> bool {
     if is_qwp_ws_role_reject_error(err) {
         return false;
     }
+    if err.code() == ErrorCode::ManagedHandshakeRefused {
+        return !err
+            .managed_handshake_refusal()
+            .is_some_and(|refusal| refusal.is_retriable());
+    }
+    if err.code() == ErrorCode::ProtocolError
+        && (err.is_discovery_protocol_error() || err.is_raft_history_fork())
+    {
+        return true;
+    }
     matches!(
         err.code(),
         // NB: `InvalidApiCall` is deliberately NOT here. The connection pool
@@ -2780,6 +2867,8 @@ pub(crate) fn reconnect_error_is_terminal(err: &Error) -> bool {
             // `StoreResendRequired` above is the sibling `seed` raises from the very
             // same call and is already terminal; this belongs beside it.
             | ErrorCode::SymbolDictFull
+            | ErrorCode::DiscoveryRefused
+            | ErrorCode::Cancelled
     )
 }
 
@@ -2813,7 +2902,7 @@ pub(crate) fn reconnect_error_is_terminal_when_established(err: &Error) -> bool 
 /// using [`reconnect_error_is_terminal`]. Do not classify any of these as a
 /// terminal *driver* error: store-and-forward frames must remain replayable.
 pub(crate) fn reconnect_error_is_foreground_terminal(err: &Error) -> bool {
-    if reconnect_error_is_terminal(err) {
+    if reconnect_error_is_terminal(err) || err.code() == ErrorCode::TlsError {
         return true;
     }
     // A provider failure is retried only when the provider classified it
@@ -2835,10 +2924,6 @@ pub(crate) fn reconnect_error_is_foreground_terminal(err: &Error) -> bool {
 
 pub(super) fn is_qwp_ws_role_reject_error(err: &Error) -> bool {
     err.qwp_ws_role_reject().is_some()
-}
-
-fn reconnect_deadline_expired(deadline: Option<Instant>) -> bool {
-    deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
 
 fn double_duration(duration: Duration) -> Duration {
@@ -3352,8 +3437,22 @@ pub(crate) trait QwpWsCoreTransport {
         frame: OutboundFrameView<'_>,
     ) -> Result<TransportSendResult, TransportFailure>;
 
+    /// Drops the active wire socket immediately before any reconnect backoff
+    /// sleep or terminal exit. Idempotent when already disconnected.
+    fn disconnect(&mut self) {}
+
     fn restart_connection(&mut self, _reason: ReconnectReason) -> Result<(), DriverError> {
         Ok(())
+    }
+
+    /// Reconnects with an optional outer remaining budget so managed reconnect
+    /// rounds stay clamped to `min(connect_timeout, outer_remaining_budget)`.
+    fn restart_connection_bounded(
+        &mut self,
+        reason: ReconnectReason,
+        _max_budget: Option<Duration>,
+    ) -> Result<(), DriverError> {
+        self.restart_connection(reason)
     }
 
     /// The server's advertised max batch size in bytes, or 0 when the server
@@ -3417,20 +3516,55 @@ impl PendingWireSequenceRun {
     }
 }
 
+/// Coordinator-managed transport context shared across reconnects of a
+/// [`BlockingQwpWsTransport`].
+#[cfg(feature = "sync-sender-qwp-ws")]
+pub(crate) struct ManagedTransportContext {
+    pub(crate) client: Arc<dyn DiscoveryClient>,
+    pub(crate) fencer: ManagedConnectFencer,
+    pub(crate) roots: Arc<TlsRootsReloader>,
+    pub(crate) attach_delay: Duration,
+    pub(crate) attempt_abort_slot: Arc<Mutex<Option<LookupAbortHandle>>>,
+    pub(crate) root_abort: LookupAbortHandle,
+    pub(crate) addr_offset: usize,
+}
+
+#[cfg(feature = "sync-sender-qwp-ws")]
+impl Debug for ManagedTransportContext {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let has_attempt_abort = self
+            .attempt_abort_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        f.debug_struct("ManagedTransportContext")
+            .field("fencer", &self.fencer)
+            .field("roots", &self.roots)
+            .field("attach_delay", &self.attach_delay)
+            .field("has_attempt_abort", &has_attempt_abort)
+            .field("root_aborted", &self.root_abort.is_aborted())
+            .field("addr_offset", &self.addr_offset)
+            .finish()
+    }
+}
+
 #[cfg(feature = "sync-sender-qwp-ws")]
 pub(crate) struct BlockingQwpWsTransport {
     endpoints: Arc<[QwpWsEndpoint]>,
     previous_idx: Option<usize>,
-    tracker: QwpWsHostHealthTracker,
+    tracker: Option<QwpWsHostHealthTracker>,
     use_tls: bool,
     tls_settings: Option<TlsSettings>,
     connect_kind: QwpWsConnectKind,
     qwp_ws: QwpWsConfig,
-    auth_header: Option<String>,
+    auth_header: Option<zeroize::Zeroizing<String>>,
     negotiated_version: u8,
     server_max_batch_size: Arc<AtomicUsize>,
     traffic_gate: Option<Arc<TrafficGate>>,
-    stream: WsStream,
+    stream: Option<WsStream>,
+    active_endpoint: Option<(String, String)>,
+    disconnect_emitted: bool,
+    managed: Option<ManagedTransportContext>,
     reader: WsFrameReader,
     send_buf: Vec<u8>,
     /// Frames grouped for one socket write while a background burst is open.
@@ -3450,7 +3584,7 @@ impl BlockingQwpWsTransport {
         tls_settings: Option<TlsSettings>,
         connect_kind: QwpWsConnectKind,
         qwp_ws: QwpWsConfig,
-        auth_header: Option<String>,
+        auth_header: Option<zeroize::Zeroizing<String>>,
         server_max_batch_size: Arc<AtomicUsize>,
         traffic_gate: Option<Arc<TrafficGate>>,
     ) -> crate::Result<Self> {
@@ -3468,7 +3602,7 @@ impl BlockingQwpWsTransport {
             tls_settings.clone(),
             connect_kind,
             &qwp_ws,
-            auth_header.as_deref(),
+            auth_header.as_deref().map(String::as_str),
             qwp_ws.conn_events.as_deref(),
             traffic_gate.as_deref(),
         )?;
@@ -3494,16 +3628,19 @@ impl BlockingQwpWsTransport {
         tls_settings: Option<TlsSettings>,
         connect_kind: QwpWsConnectKind,
         qwp_ws: QwpWsConfig,
-        auth_header: Option<String>,
+        auth_header: Option<zeroize::Zeroizing<String>>,
         server_max_batch_size: Arc<AtomicUsize>,
         traffic_gate: Option<Arc<TrafficGate>>,
         connected: QwpWsConnectRoundSuccess,
     ) -> Self {
         server_max_batch_size.store(connected.server_max_batch_size, Ordering::Release);
+        let active_endpoint = endpoints
+            .get(connected.endpoint_idx)
+            .map(|ep| (ep.host.clone(), ep.port.clone()));
         let transport = Self {
             endpoints,
             previous_idx: Some(connected.endpoint_idx),
-            tracker,
+            tracker: Some(tracker),
             use_tls,
             tls_settings,
             connect_kind,
@@ -3512,7 +3649,48 @@ impl BlockingQwpWsTransport {
             negotiated_version: connected.negotiated_version,
             server_max_batch_size,
             traffic_gate,
-            stream: connected.stream,
+            stream: Some(connected.stream),
+            active_endpoint,
+            disconnect_emitted: false,
+            managed: None,
+            reader: WsFrameReader::with_initial_input(connected.leftover),
+            send_buf: Vec::with_capacity(16 * 1024),
+            batch: super::qwp_ws_batch::QwpWsBatch::new(),
+            batching: false,
+            pending_wire_sequences: PendingWireSequenceRun::default(),
+            last_durable_keepalive_ping: None,
+        };
+        transport.emit_connect_succeeded();
+        transport
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_connected_managed(
+        managed: ManagedTransportContext,
+        connect_kind: QwpWsConnectKind,
+        qwp_ws: QwpWsConfig,
+        auth_header: Option<zeroize::Zeroizing<String>>,
+        server_max_batch_size: Arc<AtomicUsize>,
+        traffic_gate: Option<Arc<TrafficGate>>,
+        connected: ManagedWriteConnectSuccess,
+    ) -> Self {
+        server_max_batch_size.store(connected.server_max_batch_size, Ordering::Release);
+        let transport = Self {
+            endpoints: Arc::from(Vec::new()),
+            previous_idx: None,
+            tracker: None,
+            use_tls: true,
+            tls_settings: None,
+            connect_kind,
+            qwp_ws,
+            auth_header,
+            negotiated_version: connected.negotiated_version,
+            server_max_batch_size,
+            traffic_gate,
+            stream: Some(connected.stream),
+            active_endpoint: Some((connected.endpoint_host, connected.endpoint_port)),
+            disconnect_emitted: false,
+            managed: Some(managed),
             reader: WsFrameReader::with_initial_input(connected.leftover),
             send_buf: Vec::with_capacity(16 * 1024),
             batch: super::qwp_ws_batch::QwpWsBatch::new(),
@@ -3528,23 +3706,75 @@ impl BlockingQwpWsTransport {
         self.negotiated_version
     }
 
-    fn reconnect(&mut self, reason: ReconnectReason) -> Result<(), DriverError> {
+    fn disconnect_stream(&mut self) {
         // Unwritten frames die with the connection; the SF log replays them.
         self.batch.clear();
         self.batching = false;
+        self.send_buf.clear();
+        self.pending_wire_sequences.clear();
+        self.last_durable_keepalive_ping = None;
+        self.reader = WsFrameReader::with_initial_input(Vec::new());
         if let Some(gate) = self.traffic_gate.as_deref() {
             gate.clear();
         }
-        if matches!(self.connect_kind, QwpWsConnectKind::Foreground)
-            && let Some(events) = self.qwp_ws.conn_events.as_deref()
-            && let Some(idx) = self.previous_idx
-            && let Some(endpoint) = self.endpoints.get(idx)
-        {
-            events.disconnected(&endpoint.host, &endpoint.port);
+        let had_stream = self.stream.take().is_some();
+        if had_stream && !self.disconnect_emitted {
+            self.disconnect_emitted = true;
+            if matches!(self.connect_kind, QwpWsConnectKind::Foreground)
+                && let Some(events) = self.qwp_ws.conn_events.as_deref()
+                && let Some((host, port)) = self.active_endpoint.as_ref()
+            {
+                events.disconnected(host, port);
+            }
         }
+    }
+
+    fn reconnect(
+        &mut self,
+        reason: ReconnectReason,
+        max_budget: Option<Duration>,
+    ) -> Result<(), DriverError> {
+        self.disconnect_stream();
+        if let Some(managed) = self.managed.as_mut() {
+            let connected = connect_managed_write_round(
+                &managed.client,
+                &managed.fencer,
+                &managed.roots,
+                managed.attach_delay,
+                &managed.attempt_abort_slot,
+                &mut managed.addr_offset,
+                self.connect_kind.for_reconnect(),
+                &self.qwp_ws,
+                self.auth_header.as_deref().map(String::as_str),
+                self.qwp_ws.conn_events.as_deref(),
+                self.traffic_gate.as_deref(),
+                &managed.root_abort,
+                max_budget,
+            )
+            .map_err(DriverError::Transport)?;
+            self.stream = Some(connected.stream);
+            self.active_endpoint = Some((connected.endpoint_host, connected.endpoint_port));
+            self.disconnect_emitted = false;
+            self.negotiated_version = connected.negotiated_version;
+            self.server_max_batch_size
+                .store(connected.server_max_batch_size, Ordering::Release);
+            self.reader = WsFrameReader::with_initial_input(connected.leftover);
+            self.send_buf.clear();
+            self.pending_wire_sequences.clear();
+            self.last_durable_keepalive_ping = None;
+            self.emit_connect_succeeded();
+            return Ok(());
+        }
+
+        let Some(tracker) = self.tracker.as_mut() else {
+            return Err(DriverError::Transport(error::fmt!(
+                ConfigError,
+                "static endpoint health tracker missing during reconnect"
+            )));
+        };
         let connected = connect_qwp_ws_endpoint_round(
             &self.endpoints,
-            &mut self.tracker,
+            tracker,
             &mut self.previous_idx,
             Some(reason),
             self.use_tls,
@@ -3554,13 +3784,18 @@ impl BlockingQwpWsTransport {
             // fallback instead of the OS-default dial.
             self.connect_kind.for_reconnect(),
             &self.qwp_ws,
-            self.auth_header.as_deref(),
+            self.auth_header.as_deref().map(String::as_str),
             self.qwp_ws.conn_events.as_deref(),
             self.traffic_gate.as_deref(),
         )
         .map_err(DriverError::Transport)?;
         self.previous_idx = Some(connected.endpoint_idx);
-        self.stream = connected.stream;
+        self.active_endpoint = self
+            .endpoints
+            .get(connected.endpoint_idx)
+            .map(|ep| (ep.host.clone(), ep.port.clone()));
+        self.stream = Some(connected.stream);
+        self.disconnect_emitted = false;
         self.negotiated_version = connected.negotiated_version;
         self.server_max_batch_size
             .store(connected.server_max_batch_size, Ordering::Release);
@@ -3575,15 +3810,36 @@ impl BlockingQwpWsTransport {
     fn emit_connect_succeeded(&self) {
         if matches!(self.connect_kind, QwpWsConnectKind::Foreground)
             && let Some(events) = self.qwp_ws.conn_events.as_deref()
-            && let Some(idx) = self.previous_idx
-            && let Some(endpoint) = self.endpoints.get(idx)
+            && let Some((host, port)) = self.active_endpoint.as_ref()
         {
-            events.connect_succeeded(&endpoint.host, &endpoint.port);
+            events.connect_succeeded(host, port);
         }
     }
 
     fn complete_pending_through(&mut self, sequence: u64) {
         self.pending_wire_sequences.complete_through(sequence);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_connected(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_endpoint(&self) -> Option<(&str, &str)> {
+        self.active_endpoint
+            .as_ref()
+            .map(|(host, port)| (host.as_str(), port.as_str()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disconnect_emitted(&self) -> bool {
+        self.disconnect_emitted
+    }
+
+    #[cfg(test)]
+    pub(crate) fn managed_context(&self) -> Option<&ManagedTransportContext> {
+        self.managed.as_ref()
     }
 }
 
@@ -3657,7 +3913,14 @@ impl QwpWsCoreTransport for BlockingQwpWsTransport {
 
     fn finish_send_batch(&mut self) -> Result<(), TransportFailure> {
         self.batching = false;
-        self.batch.flush(&mut self.stream).map_err(|io| {
+        let Some(stream) = self.stream.as_mut() else {
+            self.batch.clear();
+            return Err(TransportFailure::Disconnect(error::fmt!(
+                SocketError,
+                "Could not flush WebSocket batch: transport is disconnected"
+            )));
+        };
+        self.batch.flush(stream).map_err(|io| {
             TransportFailure::Disconnect(error::fmt!(
                 SocketError,
                 "Could not flush WebSocket batch: {}",
@@ -3670,9 +3933,15 @@ impl QwpWsCoreTransport for BlockingQwpWsTransport {
         if self.pending_wire_sequences.is_empty() && !self.qwp_ws.request_durable_ack.is_enabled() {
             return Ok(TransportPoll::Idle);
         }
+        let Some(stream) = self.stream.as_mut() else {
+            return Err(TransportFailure::Disconnect(error::fmt!(
+                SocketError,
+                "Could not poll WebSocket response: transport is disconnected"
+            )));
+        };
         let read = self
             .reader
-            .try_read_one(&mut self.stream, &mut self.send_buf)
+            .try_read_one(stream, &mut self.send_buf)
             .map_err(|err| match err {
                 super::qwp_ws::WsMessageError::Close(close) if close.is_orderly() => {
                     TransportFailure::Disconnect(close.into_error())
@@ -3747,14 +4016,20 @@ impl QwpWsCoreTransport for BlockingQwpWsTransport {
         {
             return Ok(false);
         }
-        write_ping_frame(&mut self.stream, &mut self.send_buf, b"").map_err(|io| {
+        let Some(stream) = self.stream.as_mut() else {
+            return Err(TransportFailure::Disconnect(error::fmt!(
+                SocketError,
+                "Could not send WebSocket durable ACK keepalive PING: transport is disconnected"
+            )));
+        };
+        write_ping_frame(stream, &mut self.send_buf, b"").map_err(|io| {
             TransportFailure::Disconnect(error::fmt!(
                 SocketError,
                 "Could not send WebSocket durable ACK keepalive PING: {}",
                 io
             ))
         })?;
-        self.stream.flush().map_err(|io| {
+        stream.flush().map_err(|io| {
             TransportFailure::Disconnect(error::fmt!(
                 SocketError,
                 "Could not flush WebSocket durable ACK keepalive PING: {}",
@@ -3769,13 +4044,19 @@ impl QwpWsCoreTransport for BlockingQwpWsTransport {
         &mut self,
         frame: OutboundFrameView<'_>,
     ) -> Result<TransportSendResult, TransportFailure> {
+        let Some(stream) = self.stream.as_mut() else {
+            return Err(TransportFailure::Disconnect(error::fmt!(
+                SocketError,
+                "Could not send WebSocket frame: transport is disconnected"
+            )));
+        };
         if self.batching {
             let grouped = (|| {
                 if self.batch.full_before(frame.payload.len()) {
-                    self.batch.flush(&mut self.stream)?;
+                    self.batch.flush(stream)?;
                 }
                 if self.batch.append(frame.payload, rand::random())? {
-                    self.batch.flush(&mut self.stream)?;
+                    self.batch.flush(stream)?;
                 }
                 std::io::Result::Ok(())
             })();
@@ -3789,14 +4070,14 @@ impl QwpWsCoreTransport for BlockingQwpWsTransport {
             self.pending_wire_sequences.push(frame.wire_seq);
             return Ok(TransportSendResult::NoResponse);
         }
-        write_binary_frame(&mut self.stream, &mut self.send_buf, frame.payload).map_err(|io| {
+        write_binary_frame(stream, &mut self.send_buf, frame.payload).map_err(|io| {
             TransportFailure::Disconnect(error::fmt!(
                 SocketError,
                 "Could not send WebSocket frame: {}",
                 io
             ))
         })?;
-        self.stream.flush().map_err(|io| {
+        stream.flush().map_err(|io| {
             TransportFailure::Disconnect(error::fmt!(
                 SocketError,
                 "Could not flush WebSocket frame: {}",
@@ -3807,8 +4088,20 @@ impl QwpWsCoreTransport for BlockingQwpWsTransport {
         Ok(TransportSendResult::NoResponse)
     }
 
+    fn disconnect(&mut self) {
+        self.disconnect_stream();
+    }
+
     fn restart_connection(&mut self, reason: ReconnectReason) -> Result<(), DriverError> {
-        self.reconnect(reason)
+        self.reconnect(reason, None)
+    }
+
+    fn restart_connection_bounded(
+        &mut self,
+        reason: ReconnectReason,
+        max_budget: Option<Duration>,
+    ) -> Result<(), DriverError> {
+        self.reconnect(reason, max_budget)
     }
 
     fn server_max_batch_size(&self) -> usize {
@@ -5223,6 +5516,154 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_zero_max_duration_allows_one_unclamped_attempt_per_cycle_without_spinning() {
+        let policy = ReconnectPolicy::bounded(
+            Duration::ZERO,
+            Duration::from_millis(25),
+            Duration::from_millis(200),
+        );
+        let mut state = QwpWsReconnectState::new(
+            policy,
+            "QWP/WebSocket reconnect",
+            ReconnectReason::Disconnect,
+            fake_transport_error("initial disconnect"),
+        );
+        assert!(state.deadline().is_none());
+        assert_eq!(state.remaining_budget(), Ok(None));
+
+        let transport = TestTransport::scripted([]).with_restart_results([
+            Err(DriverError::Transport(fake_transport_error(
+                "primary unreachable",
+            ))),
+            Ok(()),
+        ]);
+        let mut core = QwpWsSendCore::new(transport, policy);
+
+        // Attempt 1 runs unclamped (max_budget = None) and exhausts the single-attempt cycle.
+        let step1 = core.reconnect_once(&mut state).unwrap();
+        let err1 = match step1 {
+            QwpWsReconnectStep::BudgetExhausted(err) => err,
+            other => {
+                panic!("expected BudgetExhausted after single zero-budget attempt, got {other:?}")
+            }
+        };
+        assert_eq!(state.attempts(), 1);
+        assert_eq!(core.transport.restart_attempts, 1);
+        assert_eq!(core.transport.restart_budgets, vec![None]);
+        assert!(err1.msg().contains("primary unreachable"), "{err1}");
+        assert_eq!(state.remaining_budget(), Err(()));
+
+        // Re-invoking reconnect_once on the already-exhausted state must not dial again.
+        let step_repeat = core.reconnect_once(&mut state).unwrap();
+        assert!(matches!(
+            step_repeat,
+            QwpWsReconnectStep::BudgetExhausted(_)
+        ));
+        assert_eq!(core.transport.restart_attempts, 1);
+
+        // A fresh cycle gets deadline = None (preserving backoff sleeps) and one unclamped dial.
+        let mut next = state.next_after_retryable_terminal(err1);
+        assert!(next.deadline().is_none());
+        assert_eq!(next.remaining_budget(), Ok(None));
+        let step2 = core.reconnect_once(&mut next).unwrap();
+        assert!(matches!(
+            step2,
+            QwpWsReconnectStep::Reconnected {
+                reason: ReconnectReason::Disconnect
+            }
+        ));
+        assert_eq!(core.transport.restart_attempts, 2);
+        assert_eq!(core.transport.restart_budgets, vec![None, None]);
+
+        // Full driver drive_once loop under zero max_duration must sleep initial_backoff with
+        // deadline = None between failed cycles instead of busy-spinning, then reconnect.
+        let driver_transport = TestTransport::scripted([
+            Err(TransportFailure::Retryable(fake_transport_error(
+                "socket drop",
+            ))),
+            Ok(TransportSendResult::Response(TransportResponse::Ack {
+                wire_seq: 0,
+            })),
+        ])
+        .with_restart_results([
+            Err(DriverError::Transport(fake_transport_error(
+                "primary still down",
+            ))),
+            Ok(()),
+        ]);
+        let mut driver = QwpWsCoreTestHarness::from_queue_with_reconnect_policy(
+            memory_queue(options(8, 1024)),
+            driver_transport,
+            policy,
+            DurableAckTiers::Off,
+        );
+        driver.try_submit(b"payload").unwrap();
+
+        match driver.drive_once().unwrap() {
+            DriveOutcome::ReconnectDelay {
+                sleep_for,
+                deadline,
+            } => {
+                assert_eq!(sleep_for, Duration::from_millis(25));
+                assert!(deadline.is_none());
+            }
+            other => panic!(
+                "expected ReconnectDelay with positive backoff and no deadline, got {other:?}"
+            ),
+        }
+        assert_eq!(driver.send_core.transport.restart_attempts, 1);
+        assert_eq!(driver.send_core.transport.restart_budgets, vec![None]);
+        let failure = driver.store.reconnect_failure().expect("latched failure");
+        assert!(failure.msg().contains("primary still down"), "{failure}");
+
+        assert!(matches!(
+            driver.drive_once().unwrap(),
+            DriveOutcome::Reconnected { .. }
+        ));
+        assert_eq!(driver.send_core.transport.restart_attempts, 2);
+        assert_eq!(driver.send_core.transport.restart_budgets, vec![None, None]);
+    }
+
+    #[test]
+    fn reconnect_positive_expired_deadline_stops_before_dialing() {
+        let policy = ReconnectPolicy::bounded(
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+        );
+        let mut state = QwpWsReconnectState::new(
+            policy,
+            "QWP/WebSocket reconnect",
+            ReconnectReason::Disconnect,
+            fake_transport_error("initial disconnect"),
+        );
+        assert!(
+            state.deadline().is_some(),
+            "positive max_duration sets deadline"
+        );
+        assert!(matches!(
+            state.remaining_budget(),
+            Ok(Some(rem)) if !rem.is_zero() && rem <= Duration::from_secs(5)
+        ));
+
+        // Expire the positive deadline directly without relying on wall-clock sleeps.
+        state.deadline = Some(
+            Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .unwrap_or_else(Instant::now),
+        );
+        assert_eq!(state.remaining_budget(), Err(()));
+
+        let transport = TestTransport::scripted([]).with_restart_results([Ok(())]);
+        let mut core = QwpWsSendCore::new(transport, policy);
+        let step = core.reconnect_once(&mut state).unwrap();
+        assert!(matches!(step, QwpWsReconnectStep::BudgetExhausted(_)));
+        assert_eq!(state.attempts(), 0);
+        assert_eq!(core.transport.restart_attempts, 0);
+        assert!(core.transport.restart_budgets.is_empty());
+    }
+
+    #[test]
     fn reconnect_retries_provider_failures_but_terminalizes_server_auth_rejection() {
         let provider = crate::token_provider::TokenProvider::new(|| {
             Err::<String, _>(Error::new(ErrorCode::ConfigError, "refresh unavailable"))
@@ -6044,6 +6485,7 @@ mod tests {
         keepalive_pending_args: Vec<bool>,
         restart_attempts: usize,
         restart_reasons: Vec<ReconnectReason>,
+        restart_budgets: Vec<Option<Duration>>,
         sent_frames: Vec<SentFrame>,
         sent_payloads: Vec<Vec<u8>>,
     }
@@ -6061,6 +6503,7 @@ mod tests {
                 keepalive_pending_args: Vec::new(),
                 restart_attempts: 0,
                 restart_reasons: Vec::new(),
+                restart_budgets: Vec::new(),
                 sent_frames: Vec::new(),
                 sent_payloads: Vec::new(),
             }
@@ -6140,6 +6583,15 @@ mod tests {
             self.restart_attempts += 1;
             self.restart_reasons.push(reason);
             self.restart_results.pop_front().unwrap_or(Ok(()))
+        }
+
+        fn restart_connection_bounded(
+            &mut self,
+            reason: ReconnectReason,
+            max_budget: Option<Duration>,
+        ) -> Result<(), DriverError> {
+            self.restart_budgets.push(max_budget);
+            self.restart_connection(reason)
         }
     }
 
@@ -6684,12 +7136,19 @@ mod tests {
         // and the read times out.
         transport
             .stream
+            .as_ref()
+            .expect("replacement stream connected")
             .set_timeouts(Some(Duration::from_secs(5)), None)
             .unwrap();
         traffic_gate.shutdown().unwrap();
 
         let mut byte = [0u8; 1];
-        match transport.stream.read(&mut byte) {
+        match transport
+            .stream
+            .as_mut()
+            .expect("replacement stream connected")
+            .read(&mut byte)
+        {
             Ok(0) => {}
             Err(err)
                 if matches!(
@@ -10965,5 +11424,887 @@ mod tests {
             driver.receipt_status(second),
             QwpReceiptStatus::Completed { fsn: 1 }
         );
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DisconnectTraceOp {
+        Disconnect,
+        Restart(ReconnectReason),
+    }
+
+    struct DisconnectOrderTransport {
+        ops: Vec<DisconnectTraceOp>,
+        responses: VecDeque<Result<TransportPoll, TransportFailure>>,
+        next_send_failure: Option<TransportFailure>,
+        max_batch_size: usize,
+        fail_restart: Option<Error>,
+    }
+
+    impl DisconnectOrderTransport {
+        fn new() -> Self {
+            Self {
+                ops: Vec::new(),
+                responses: VecDeque::new(),
+                next_send_failure: None,
+                max_batch_size: 0,
+                fail_restart: None,
+            }
+        }
+    }
+
+    impl QwpWsCoreTransport for DisconnectOrderTransport {
+        fn try_poll_response(&mut self) -> Result<TransportPoll, TransportFailure> {
+            self.responses
+                .pop_front()
+                .unwrap_or(Ok(TransportPoll::Idle))
+        }
+
+        fn send_frame(
+            &mut self,
+            _frame: OutboundFrameView<'_>,
+        ) -> Result<TransportSendResult, TransportFailure> {
+            if let Some(failure) = self.next_send_failure.take() {
+                return Err(failure);
+            }
+            Ok(TransportSendResult::NoResponse)
+        }
+
+        fn disconnect(&mut self) {
+            self.ops.push(DisconnectTraceOp::Disconnect);
+        }
+
+        fn restart_connection(&mut self, reason: ReconnectReason) -> Result<(), DriverError> {
+            self.ops.push(DisconnectTraceOp::Restart(reason));
+            if let Some(err) = self.fail_restart.clone() {
+                return Err(DriverError::Transport(err));
+            }
+            Ok(())
+        }
+
+        fn server_max_batch_size(&self) -> usize {
+            self.max_batch_size
+        }
+    }
+
+    fn make_single_symbol_delta_frame(symbol: &str, delta_start: u32) -> Vec<u8> {
+        // Minimal valid QWP v1 header with FLAG_DELTA_SYMBOL_DICT so
+        // `frame_delta_start` and `SentDictMirror` recognize the frame.
+        let mut out = Vec::new();
+        out.extend_from_slice(b"QWP1");
+        out.push(1); // version
+        out.push(0x08); // FLAG_DELTA_SYMBOL_DICT
+        out.extend_from_slice(&0u16.to_le_bytes()); // table_count = 0
+        let payload_len_pos = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let body_start = out.len();
+        // LEB128 delta_start, count = 1, symbol len + bytes
+        let mut v = u64::from(delta_start);
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+        out.push(1); // count = 1
+        out.push(symbol.len() as u8);
+        out.extend_from_slice(symbol.as_bytes());
+        let payload_len = (out.len() - body_start) as u32;
+        out[payload_len_pos..payload_len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn begin_reconnect_and_terminal_exits_disconnect_immediately_before_backoff() {
+        let policy = ReconnectPolicy::bounded(
+            Duration::from_secs(30),
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+        );
+
+        // Call site 1: `apply_response` -> Reject (`WS_STATUS_NOT_WRITABLE` 0x0C with defer_reconnect=true).
+        let queue = SfaFrameQueue::open_memory(SfaMemoryQueueOptions {
+            segment_size_bytes: 64 * 1024,
+            max_bytes: 256 * 1024,
+        })
+        .unwrap();
+        let mut transport = DisconnectOrderTransport::new();
+        transport
+            .responses
+            .push_back(Ok(TransportPoll::Response(TransportResponse::Reject {
+                wire_seq: 0,
+                error: QwpServerError {
+                    status: codec::WS_STATUS_NOT_WRITABLE,
+                    message: "not primary".into(),
+                    error: Error::new(ErrorCode::ServerFlushError, "not primary"),
+                },
+            })));
+        let mut store = QwpWsPublicationStore::new(queue, DEFAULT_EVENT_CAPACITY);
+        let mut send_core = QwpWsSendCore::new(transport, policy);
+        let _ = store.try_submit(b"row0").unwrap();
+        assert!(matches!(
+            send_core.drive_send_once(&mut store),
+            Ok(DriveOutcome::Sent(_))
+        ));
+        let poll = send_core.try_poll_response().unwrap();
+        let TransportPoll::Response(resp) = poll else {
+            panic!("expected reject response");
+        };
+        let outcome = send_core
+            .finish_response_defer_reconnect(&mut store, resp)
+            .unwrap();
+        assert!(matches!(outcome, DriveOutcome::ReconnectDelay { .. }));
+        // Socket MUST be disconnected before any backoff sleep or restart_connection.
+        assert_eq!(send_core.transport.ops, vec![DisconnectTraceOp::Disconnect]);
+
+        // Call site 2: `record_presend_reject` (catch-up reject with pace > 0).
+        let queue = SfaFrameQueue::open_memory(SfaMemoryQueueOptions {
+            segment_size_bytes: 64 * 1024,
+            max_bytes: 256 * 1024,
+        })
+        .unwrap();
+        let mut transport = DisconnectOrderTransport::new();
+        transport
+            .responses
+            .push_back(Ok(TransportPoll::Response(TransportResponse::Reject {
+                wire_seq: 0,
+                error: QwpServerError {
+                    status: codec::WS_STATUS_WRITE_ERROR,
+                    message: "presend busy".into(),
+                    error: Error::new(ErrorCode::ServerFlushError, "presend busy"),
+                },
+            })));
+        let mut store = QwpWsPublicationStore::new(queue, DEFAULT_EVENT_CAPACITY);
+        let mut send_core = QwpWsSendCore::new(transport, policy);
+        let _ = store.try_submit(b"row0").unwrap();
+        let outcome = send_core.drive_receive_once(&mut store).unwrap();
+        assert!(matches!(outcome, DriveOutcome::ReconnectDelay { .. }));
+        assert_eq!(send_core.transport.ops, vec![DisconnectTraceOp::Disconnect]);
+
+        // Call site 3: `drive_send_available` -> `CatchUpDriveError::RetryConnection`
+        // (catch-up entry exceeds server_max_batch_size).
+        let queue = SfaFrameQueue::open_memory(SfaMemoryQueueOptions {
+            segment_size_bytes: 64 * 1024,
+            max_bytes: 256 * 1024,
+        })
+        .unwrap();
+        let mut transport = DisconnectOrderTransport::new();
+        transport.max_batch_size = 16; // Smaller than catch-up frame with a 20-byte symbol.
+        let mut store = QwpWsPublicationStore::new(queue, DEFAULT_EVENT_CAPACITY);
+        let mut send_core = QwpWsSendCore::new(transport, policy);
+        let mut seed = Vec::new();
+        seed.push(20u8);
+        seed.extend_from_slice(&[b'a'; 20]);
+        send_core.enable_delta_dict(&seed, 1);
+        let _ = store.try_submit(b"row0").unwrap();
+        let outcome = send_core.drive_send_once(&mut store).unwrap();
+        assert!(matches!(outcome, DriveOutcome::ReconnectDelay { .. }));
+        assert_eq!(send_core.transport.ops, vec![DisconnectTraceOp::Disconnect]);
+
+        // Call site 4: `apply_transport_failure` -> `TransportFailure::Disconnect` with
+        // failing restart (so Disconnect runs BEFORE Restart).
+        let queue = SfaFrameQueue::open_memory(SfaMemoryQueueOptions {
+            segment_size_bytes: 64 * 1024,
+            max_bytes: 256 * 1024,
+        })
+        .unwrap();
+        let mut transport = DisconnectOrderTransport::new();
+        transport.next_send_failure = Some(TransportFailure::Disconnect(Error::new(
+            ErrorCode::SocketError,
+            "peer reset",
+        )));
+        transport.fail_restart = Some(Error::new(ErrorCode::DiscoveryUnavailable, "no primary"));
+        let mut store = QwpWsPublicationStore::new(queue, DEFAULT_EVENT_CAPACITY);
+        let mut send_core = QwpWsSendCore::new(transport, policy);
+        let _ = store.try_submit(b"row0").unwrap();
+        let outcome = send_core.drive_send_once(&mut store).unwrap();
+        assert!(matches!(outcome, DriveOutcome::ReconnectDelay { .. }));
+        assert_eq!(
+            send_core.transport.ops,
+            vec![
+                DisconnectTraceOp::Disconnect,
+                DisconnectTraceOp::Restart(ReconnectReason::Disconnect),
+            ]
+        );
+
+        // Call site 5: direct `QwpWsSendCore::begin_reconnect` (used by SyncQwpWsRunnerCore).
+        let transport = DisconnectOrderTransport::new();
+        let mut send_core = QwpWsSendCore::new(transport, policy);
+        let _ = send_core.begin_reconnect(
+            "QWP/WebSocket reconnect",
+            ReconnectReason::NotWritable,
+            Error::new(ErrorCode::SocketError, "demoted"),
+        );
+        assert_eq!(send_core.transport.ops, vec![DisconnectTraceOp::Disconnect]);
+
+        // Terminal exit paths also call `disconnect()` immediately.
+        let queue = SfaFrameQueue::open_memory(SfaMemoryQueueOptions {
+            segment_size_bytes: 64 * 1024,
+            max_bytes: 256 * 1024,
+        })
+        .unwrap();
+        let mut transport = DisconnectOrderTransport::new();
+        transport.next_send_failure = Some(TransportFailure::Terminal(Error::new(
+            ErrorCode::DiscoveryRefused,
+            "binding refused",
+        )));
+        let mut store = QwpWsPublicationStore::new(queue, DEFAULT_EVENT_CAPACITY);
+        let mut send_core = QwpWsSendCore::new(transport, policy);
+        let _ = store.try_submit(b"row0").unwrap();
+        assert_eq!(
+            send_core.drive_send_once(&mut store).unwrap(),
+            DriveOutcome::Terminal
+        );
+        assert_eq!(send_core.transport.ops, vec![DisconnectTraceOp::Disconnect]);
+
+        // Terminal server rejection (schema mismatch) disconnects immediately.
+        let queue = SfaFrameQueue::open_memory(SfaMemoryQueueOptions {
+            segment_size_bytes: 64 * 1024,
+            max_bytes: 256 * 1024,
+        })
+        .unwrap();
+        let mut transport = DisconnectOrderTransport::new();
+        transport
+            .responses
+            .push_back(Ok(TransportPoll::Response(TransportResponse::Reject {
+                wire_seq: 0,
+                error: schema_mismatch_error("bad schema"),
+            })));
+        let mut store = QwpWsPublicationStore::new(queue, DEFAULT_EVENT_CAPACITY);
+        let mut send_core = QwpWsSendCore::new(transport, policy);
+        let _ = store.try_submit(b"row0").unwrap();
+        let _ = send_core.drive_send_once(&mut store).unwrap();
+        assert_eq!(
+            send_core.drive_receive_once(&mut store).unwrap(),
+            DriveOutcome::Terminal
+        );
+        assert_eq!(send_core.transport.ops, vec![DisconnectTraceOp::Disconnect]);
+
+        // Torn dictionary terminal exit disconnects immediately.
+        let queue = SfaFrameQueue::open_memory(SfaMemoryQueueOptions {
+            segment_size_bytes: 64 * 1024,
+            max_bytes: 256 * 1024,
+        })
+        .unwrap();
+        let transport = DisconnectOrderTransport::new();
+        let mut store = QwpWsPublicationStore::new(queue, DEFAULT_EVENT_CAPACITY);
+        let mut send_core = QwpWsSendCore::new(transport, policy);
+        let torn = make_single_symbol_delta_frame("sym", 5);
+        let _ = store.try_submit(&torn).unwrap();
+        assert_eq!(
+            send_core.drive_send_once(&mut store).unwrap(),
+            DriveOutcome::Terminal
+        );
+        assert_eq!(send_core.transport.ops, vec![DisconnectTraceOp::Disconnect]);
+    }
+
+    #[test]
+    fn feature_002_error_classification_table_invariants() {
+        use crate::error::ManagedHandshakeRefusal;
+
+        let unavailable = Error::new(ErrorCode::DiscoveryUnavailable, "no active primary");
+        assert!(!reconnect_error_is_terminal(&unavailable));
+        assert!(!reconnect_error_is_terminal_when_established(&unavailable));
+        assert!(!reconnect_error_is_foreground_terminal(&unavailable));
+
+        let refused = Error::new(ErrorCode::DiscoveryRefused, "binding refused");
+        assert!(reconnect_error_is_terminal(&refused));
+        assert!(reconnect_error_is_terminal_when_established(&refused));
+        assert!(reconnect_error_is_foreground_terminal(&refused));
+
+        let retriable_mhr = Error::new(ErrorCode::ManagedHandshakeRefused, "409 conflict")
+            .with_managed_handshake_refusal(ManagedHandshakeRefusal::new(
+                true,
+                Some(409),
+                Some("superseded".into()),
+                None,
+            ));
+        assert!(!reconnect_error_is_terminal(&retriable_mhr));
+        assert!(!reconnect_error_is_terminal_when_established(
+            &retriable_mhr
+        ));
+        assert!(!reconnect_error_is_foreground_terminal(&retriable_mhr));
+
+        let non_retriable_mhr = Error::new(
+            ErrorCode::ManagedHandshakeRefused,
+            "503 unsupported_configuration",
+        )
+        .with_managed_handshake_refusal(ManagedHandshakeRefusal::new(
+            false,
+            Some(503),
+            Some("unsupported_configuration".into()),
+            None,
+        ));
+        assert!(reconnect_error_is_terminal(&non_retriable_mhr));
+        assert!(reconnect_error_is_terminal_when_established(
+            &non_retriable_mhr
+        ));
+        assert!(reconnect_error_is_foreground_terminal(&non_retriable_mhr));
+
+        // Fail closed if ManagedHandshakeRefused arrives without refusal payload.
+        let bare_mhr = Error::new(ErrorCode::ManagedHandshakeRefused, "bare refusal");
+        assert!(reconnect_error_is_terminal(&bare_mhr));
+        assert!(reconnect_error_is_terminal_when_established(&bare_mhr));
+        assert!(reconnect_error_is_foreground_terminal(&bare_mhr));
+
+        // Discovery ProtocolError (fork and non-fork) is terminal; binary QWP decode is unchanged.
+        let discovery_proto =
+            Error::new(ErrorCode::ProtocolError, "bad mc/1").with_discovery_protocol_error();
+        assert!(reconnect_error_is_terminal(&discovery_proto));
+        assert!(reconnect_error_is_terminal_when_established(
+            &discovery_proto
+        ));
+        assert!(reconnect_error_is_foreground_terminal(&discovery_proto));
+
+        let raft_fork = Error::new(ErrorCode::ProtocolError, "raft fork").with_raft_history_fork();
+        assert!(reconnect_error_is_terminal(&raft_fork));
+        assert!(reconnect_error_is_terminal_when_established(&raft_fork));
+        assert!(reconnect_error_is_foreground_terminal(&raft_fork));
+
+        let qwp_binary_proto = Error::new(ErrorCode::ProtocolError, "truncated QWP frame");
+        assert!(!reconnect_error_is_terminal(&qwp_binary_proto));
+        assert!(!reconnect_error_is_terminal_when_established(
+            &qwp_binary_proto
+        ));
+        assert!(!reconnect_error_is_foreground_terminal(&qwp_binary_proto));
+
+        let cancelled = Error::new(ErrorCode::Cancelled, "shutdown");
+        assert!(reconnect_error_is_terminal(&cancelled));
+        assert!(reconnect_error_is_terminal_when_established(&cancelled));
+        assert!(reconnect_error_is_foreground_terminal(&cancelled));
+
+        // Coordinator and data-plane TlsError: fail fast in foreground/sync/borrow,
+        // retry with cert/CA reload in async startup and established SF reconnects.
+        let coord_tls =
+            Error::new(ErrorCode::TlsError, "coord cert rejected").with_coordinator_tls_error();
+        assert!(!reconnect_error_is_terminal(&coord_tls));
+        assert!(!reconnect_error_is_terminal_when_established(&coord_tls));
+        assert!(reconnect_error_is_foreground_terminal(&coord_tls));
+
+        let data_tls = Error::new(ErrorCode::TlsError, "SAN mismatch");
+        assert!(!reconnect_error_is_terminal(&data_tls));
+        assert!(!reconnect_error_is_terminal_when_established(&data_tls));
+        assert!(reconnect_error_is_foreground_terminal(&data_tls));
+
+        // Data-plane SocketError / ConnectTimeout stay retryable everywhere.
+        for transient in [
+            Error::new(ErrorCode::SocketError, "connection reset"),
+            Error::new(ErrorCode::ConnectTimeout, "dial timed out"),
+        ] {
+            assert!(!reconnect_error_is_terminal(&transient));
+            assert!(!reconnect_error_is_terminal_when_established(&transient));
+            assert!(!reconnect_error_is_foreground_terminal(&transient));
+        }
+    }
+
+    #[test]
+    fn durable_ack_replicated_prunes_only_on_0x02_never_on_0x00_or_0x0e() {
+        let queue = SfaFrameQueue::open_memory(SfaMemoryQueueOptions {
+            segment_size_bytes: 64 * 1024,
+            max_bytes: 256 * 1024,
+        })
+        .unwrap();
+        let transport = DisconnectOrderTransport::new();
+        let mut store = QwpWsPublicationStore::new(queue, DEFAULT_EVENT_CAPACITY);
+        let mut send_core = QwpWsSendCore::new_with_durable_ack(
+            transport,
+            ReconnectPolicy::no_backoff(Duration::from_secs(5)),
+            DurableAckTiers::LegacyReplicated,
+        );
+
+        let receipt = store.try_submit(b"managed-batch-0").unwrap();
+        assert!(matches!(
+            send_core.drive_send_once(&mut store),
+            Ok(DriveOutcome::Sent(_))
+        ));
+
+        // Encode WS_STATUS_OK (0x00) for seq=0 with table "trades" seq_txn=7.
+        let ok_payload = qwp_ok_payload_with_table_entries(0, &[("trades", 7)]);
+        let ok_resp = decode_durable_transport_response(&ok_payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            send_core.finish_response(&mut store, ok_resp).unwrap(),
+            DriveOutcome::Idle
+        );
+        // 0x00 must NOT prune retained durable state.
+        assert_eq!(store.completed_fsn(), None);
+        assert!(send_core.has_pending_durable_ack());
+        assert!(matches!(
+            send_core.receipt_status(&store, receipt),
+            QwpReceiptStatus::Sent {
+                fsn: 0,
+                wire_seq: 0
+            }
+        ));
+
+        // Encode WS_STATUS_LOCAL_DURABLE_ACK (0x0E) for table "trades" seq_txn=7.
+        let mut local_payload = vec![codec::WS_STATUS_LOCAL_DURABLE_ACK];
+        append_table_seq_txns(&mut local_payload, &[("trades", 7)]);
+        let local_resp = decode_durable_transport_response(&local_payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            send_core.finish_response(&mut store, local_resp).unwrap(),
+            DriveOutcome::Idle
+        );
+        // 0x0E must NOT prune retained durable state in managed replicated mode.
+        assert_eq!(store.completed_fsn(), None);
+        assert!(send_core.has_pending_durable_ack());
+
+        // Encode WS_STATUS_DURABLE_ACK (0x02) for table "trades" seq_txn=7.
+        let durable_payload = qwp_durable_ack_payload(&[("trades", 7)]);
+        let durable_resp = decode_durable_transport_response(&durable_payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            send_core.finish_response(&mut store, durable_resp).unwrap(),
+            DriveOutcome::Acked { wire_seq: 0 }
+        );
+        // 0x02 advances the watermark and prunes retained durable state.
+        assert_eq!(store.completed_fsn(), Some(0));
+        assert!(!send_core.has_pending_durable_ack());
+        assert_eq!(
+            send_core.receipt_status(&store, receipt),
+            QwpReceiptStatus::Completed { fsn: 0 }
+        );
+    }
+
+    #[cfg(feature = "sync-sender-qwp-ws")]
+    #[test]
+    fn blocking_transport_managed_context_disconnect_once_and_d40_quorum_loss_survival() {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        use std::num::NonZeroU64;
+
+        use crate::discovery::{
+            Binding, DiscoveryOutcome, GrantRef, Incarnation, IntentRef, ObservedScopePins,
+            ParsedQwpOrigin, ReasonCode, Scope, TlsPeerName, WatchHandle, WatchListener,
+            WatchNotification,
+        };
+        use crate::ingress::CertificateAuthority;
+        use crate::ingress::conf::ConfigSetting;
+        use crate::ingress::conn_events::{
+            ConnectionEvent, ConnectionEventKind, ConnectionEventSource,
+        };
+        use crate::ws::nosigpipe::NoSigpipeTcp;
+
+        use super::super::qwp_ws_managed_fencer::ManagedFencerWatchListener;
+
+        struct QuorumLossClient {
+            lookups: AtomicUsize,
+        }
+
+        impl DiscoveryClient for QuorumLossClient {
+            fn lookup_fresh(
+                &self,
+                _timeout: Duration,
+                _abort: &LookupAbortHandle,
+            ) -> DiscoveryOutcome {
+                self.lookups.fetch_add(1, Ordering::Relaxed);
+                DiscoveryOutcome::Unavailable {
+                    reason: ReasonCode::AuthorityUnavailable,
+                    quorum_unavailable: true,
+                    detail: "coordinator quorum lost".to_owned(),
+                }
+            }
+
+            fn watch(
+                &self,
+                _after_cursor: Option<crate::discovery::Cursor>,
+                _attach_delay: Duration,
+                _listener: Arc<dyn WatchListener>,
+                _parent_stop: Option<LookupAbortHandle>,
+            ) -> crate::Result<WatchHandle> {
+                Ok(WatchHandle::noop())
+            }
+
+            fn pinned_scope(&self) -> ObservedScopePins {
+                ObservedScopePins::default()
+            }
+
+            fn close(&self) {}
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_tcp = TcpStream::connect(addr).unwrap();
+        let (mut server_tcp, _) = listener.accept().unwrap();
+        server_tcp
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let recorded: Arc<Mutex<Vec<ConnectionEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_cb = Arc::clone(&recorded);
+        let events = Arc::new(ConnectionEventSource::new(
+            Arc::new(move |ev: &ConnectionEvent| {
+                recorded_cb.lock().unwrap().push(ev.clone());
+            }),
+            32,
+        ));
+
+        let qwp_ws = QwpWsConfig {
+            connect_timeout: ConfigSetting::new_specified(Some(Duration::from_millis(120))),
+            request_durable_ack: ConfigSetting::new_specified(DurableAckTiers::LegacyReplicated),
+            conn_events: Some(Arc::clone(&events)),
+            ..Default::default()
+        };
+
+        let client = Arc::new(QuorumLossClient {
+            lookups: AtomicUsize::new(0),
+        });
+        let fencer = ManagedConnectFencer::new();
+        #[cfg(feature = "tls-webpki-certs")]
+        let ca = CertificateAuthority::WebpkiRoots;
+        #[cfg(all(not(feature = "tls-webpki-certs"), feature = "tls-native-certs"))]
+        let ca = CertificateAuthority::OsRoots;
+        let roots = Arc::new(TlsRootsReloader::new(None, None, ca).unwrap());
+        let attempt_abort_slot = Arc::new(Mutex::new(None));
+        let root_abort = LookupAbortHandle::new();
+
+        let managed = ManagedTransportContext {
+            client: client.clone(),
+            fencer: fencer.clone(),
+            roots,
+            attach_delay: Duration::from_millis(1_000),
+            attempt_abort_slot: Arc::clone(&attempt_abort_slot),
+            root_abort: root_abort.clone(),
+            addr_offset: 0,
+        };
+        let binding = Arc::new(Binding {
+            scope: Scope {
+                authority_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+                cluster: "prod".to_owned(),
+                storage_namespace:
+                    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        .to_owned(),
+            },
+            database_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+            active_intent: IntentRef {
+                operation_id: "op-1".to_owned(),
+                intent_digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .to_owned(),
+            },
+            epoch: NonZeroU64::new(1).unwrap(),
+            grant: GrantRef {
+                operation_id: "grant-1".to_owned(),
+                order: NonZeroU64::new(1).unwrap(),
+                owner: Incarnation {
+                    node_id: "33333333-3333-4333-8333-333333333333".to_owned(),
+                    generation: NonZeroU64::new(1).unwrap(),
+                },
+            },
+            endpoint_revision: NonZeroU64::new(1).unwrap(),
+            qwp_origin: ParsedQwpOrigin::parse("wss://primary-1.example:9000").unwrap(),
+            tls_identity: TlsPeerName::parse("primary-1.example").unwrap(),
+        });
+        let connected = ManagedWriteConnectSuccess {
+            stream: WsStream::Plain(NoSigpipeTcp::new(client_tcp).unwrap()),
+            negotiated_version: 1,
+            server_max_batch_size: 4096,
+            leftover: Vec::new(),
+            binding,
+            endpoint_host: "primary-1.example".to_owned(),
+            endpoint_port: "9000".to_owned(),
+        };
+
+        let mut transport = BlockingQwpWsTransport::from_connected_managed(
+            managed,
+            QwpWsConnectKind::Foreground,
+            qwp_ws,
+            None,
+            Arc::new(AtomicUsize::new(0)),
+            None,
+            connected,
+        );
+        assert!(transport.is_connected());
+        assert_eq!(
+            transport.active_endpoint(),
+            Some(("primary-1.example", "9000"))
+        );
+        assert!(!transport.disconnect_emitted());
+        assert_eq!(
+            transport.managed_context().unwrap().attach_delay,
+            Duration::from_millis(1_000)
+        );
+
+        // Coordinator quorum loss on watch must not drop the established live socket.
+        let watch_listener = ManagedFencerWatchListener::new(fencer);
+        watch_listener.on_notification(WatchNotification::ConnectivityChanged {
+            connected: false,
+            resnapshotting: true,
+        });
+        assert!(transport.is_connected());
+        assert!(!transport.disconnect_emitted());
+
+        // Immediate pre-backoff disconnect drops the socket (peer observes EOF immediately)
+        // and emits Disconnected once; a second disconnect is idempotent.
+        transport.disconnect();
+        assert!(!transport.is_connected());
+        assert!(transport.disconnect_emitted());
+        let mut buf = [0u8; 8];
+        assert_eq!(server_tcp.read(&mut buf).unwrap(), 0);
+        transport.disconnect();
+
+        // Reconnect during quorum loss fails closed with DiscoveryUnavailable (no cached fallback)
+        // and clears attempt_abort_slot before returning.
+        let err = transport
+            .restart_connection_bounded(
+                ReconnectReason::Disconnect,
+                Some(Duration::from_millis(120)),
+            )
+            .unwrap_err();
+        match err {
+            DriverError::Transport(err) => {
+                assert_eq!(err.code(), ErrorCode::DiscoveryUnavailable);
+            }
+            other => panic!("expected DriverError::Transport(DiscoveryUnavailable), got {other:?}"),
+        }
+        assert!(client.lookups.load(Ordering::Relaxed) >= 1);
+        assert!(!transport.is_connected());
+        assert!(attempt_abort_slot.lock().unwrap().is_none());
+
+        // Wait for the asynchronous event dispatcher thread to deliver Connected,
+        // Disconnected, and at least one pre-dial EndpointAttemptFailed before close().
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while events.delivered() < 3 && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        events.close();
+        let seen = recorded.lock().unwrap();
+        assert!(
+            seen.iter().any(|ev| {
+                ev.kind == ConnectionEventKind::Connected
+                    && ev.host.as_deref() == Some("primary-1.example")
+                    && ev.port.as_deref() == Some("9000")
+            }),
+            "expected Connected event with discovered endpoint, got {seen:?}"
+        );
+        let disconnect_events: Vec<&ConnectionEvent> = seen
+            .iter()
+            .filter(|ev| ev.kind == ConnectionEventKind::Disconnected)
+            .collect();
+        assert_eq!(
+            disconnect_events.len(),
+            1,
+            "Disconnected must fire exactly once, got {disconnect_events:?}"
+        );
+        assert_eq!(
+            disconnect_events[0].host.as_deref(),
+            Some("primary-1.example")
+        );
+        assert_eq!(disconnect_events[0].port.as_deref(), Some("9000"));
+        assert!(
+            seen.iter().any(|ev| {
+                ev.kind == ConnectionEventKind::EndpointAttemptFailed
+                    && ev.host.as_deref() == Some("")
+                    && ev.port.as_deref() == Some("")
+                    && ev.cause_code == Some(ErrorCode::DiscoveryUnavailable)
+            }),
+            "expected pre-dial EndpointAttemptFailed with empty host/port and DiscoveryUnavailable, got {seen:?}"
+        );
+    }
+
+    #[test]
+    fn reconnect_state_preserves_same_cycle_refusal_without_carrying_across_cycles() {
+        use crate::error::ManagedHandshakeRefusal;
+
+        let make_retriable_refusal = || {
+            Error::new(
+                ErrorCode::ManagedHandshakeRefused,
+                "503 authority_unavailable",
+            )
+            .with_managed_handshake_refusal(ManagedHandshakeRefusal::new(
+                true,
+                Some(503),
+                Some("authority_unavailable".into()),
+                None,
+            ))
+        };
+
+        // (a) Within the same reconnect cycle, Attempt 1 ManagedHandshakeRefused is
+        // preserved when Attempt 2 expires with trailing DiscoveryUnavailable or
+        // ConnectTimeout.
+        for trailing_err in [
+            Error::new(ErrorCode::DiscoveryUnavailable, "quorum unavailable"),
+            Error::new(ErrorCode::ConnectTimeout, "dial timed out"),
+        ] {
+            let policy = ReconnectPolicy::bounded(
+                Duration::from_secs(5),
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+            );
+            let mut state = QwpWsReconnectState::new(
+                policy,
+                "managed write reconnect",
+                ReconnectReason::Disconnect,
+                Error::new(ErrorCode::SocketError, "initial disconnect"),
+            );
+
+            state.attempts += 1;
+            let (_, expired1) = state.record_retryable_error(make_retriable_refusal());
+            assert!(!expired1, "attempt 1 must still have budget remaining");
+            assert_eq!(
+                state.last_error().code(),
+                ErrorCode::ManagedHandshakeRefused
+            );
+
+            // Force deadline expiry deterministically before Attempt 2.
+            state.deadline = Some(Instant::now());
+            state.attempts += 1;
+            let (_, expired2) = state.record_retryable_error(trailing_err);
+            assert!(expired2, "attempt 2 must observe budget expiry");
+            assert_eq!(
+                state.last_error().code(),
+                ErrorCode::ManagedHandshakeRefused
+            );
+            assert_eq!(
+                state
+                    .last_error()
+                    .managed_handshake_refusal()
+                    .and_then(|r| r.error_code()),
+                Some("authority_unavailable")
+            );
+        }
+
+        // (b1) Across consecutive reconnect cycles under max_duration = 0, Cycle 2+
+        // replaces Cycle 1's ManagedHandshakeRefused with the real ongoing error and
+        // never re-wraps the budget-exhausted message.
+        {
+            let policy = ReconnectPolicy::bounded(
+                Duration::ZERO,
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+            );
+            let mut state = QwpWsReconnectState::new(
+                policy,
+                "managed write reconnect",
+                ReconnectReason::Disconnect,
+                Error::new(ErrorCode::SocketError, "initial disconnect"),
+            );
+
+            state.attempts += 1;
+            let (_, expired) = state.record_retryable_error(make_retriable_refusal());
+            assert!(expired);
+            let mut exhausted = state.retry_budget_exhausted_error();
+            assert_eq!(exhausted.code(), ErrorCode::ManagedHandshakeRefused);
+            assert_eq!(
+                exhausted
+                    .msg()
+                    .matches("reconnect retry budget exhausted")
+                    .count(),
+                1
+            );
+
+            let mut baseline_len = None;
+            for cycle in 2..=8 {
+                let ongoing = if cycle % 2 == 0 {
+                    Error::new(ErrorCode::DiscoveryUnavailable, "quorum lost")
+                } else {
+                    Error::new(ErrorCode::ConnectTimeout, "connect timed out")
+                };
+                let expected_code = ongoing.code();
+
+                state = state.next_after_retryable_terminal(exhausted);
+                state.attempts += 1;
+                let (_, expired) = state.record_retryable_error(ongoing);
+                assert!(expired);
+                assert_eq!(state.last_error().code(), expected_code);
+                assert!(state.last_error().managed_handshake_refusal().is_none());
+
+                exhausted = state.retry_budget_exhausted_error();
+                assert_eq!(exhausted.code(), expected_code);
+                assert!(exhausted.managed_handshake_refusal().is_none());
+                assert_eq!(
+                    exhausted
+                        .msg()
+                        .matches("reconnect retry budget exhausted")
+                        .count(),
+                    1,
+                    "cycle {cycle} must not re-wrap previous cycle's exhausted error: {}",
+                    exhausted.msg()
+                );
+                let len = exhausted.msg().len();
+                if let Some(base) = baseline_len {
+                    assert!(
+                        len <= base + 16,
+                        "cycle {cycle} error length grew unexpectedly: {len} vs baseline {base}"
+                    );
+                } else {
+                    baseline_len = Some(len);
+                }
+            }
+        }
+
+        // (b2) Across consecutive reconnect cycles under finite max_duration where
+        // Attempt 1 leaves rem <= sleep_for, Cycle 2+ replaces Cycle 1's refusal and
+        // keeps msg() O(1) without re-wrapping.
+        {
+            let policy = ReconnectPolicy::bounded(
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+            );
+            let mut state = QwpWsReconnectState::new(
+                policy,
+                "managed write reconnect",
+                ReconnectReason::Disconnect,
+                Error::new(ErrorCode::SocketError, "initial disconnect"),
+            );
+
+            state.attempts += 1;
+            let (_, expired) = state.record_retryable_error(make_retriable_refusal());
+            assert!(expired);
+            let mut exhausted = state.retry_budget_exhausted_error();
+            assert_eq!(exhausted.code(), ErrorCode::ManagedHandshakeRefused);
+
+            let mut baseline_len = None;
+            for cycle in 2..=6 {
+                let ongoing = if cycle % 2 == 0 {
+                    Error::new(ErrorCode::DiscoveryUnavailable, "quorum lost")
+                } else {
+                    Error::new(ErrorCode::ConnectTimeout, "connect timed out")
+                };
+                let expected_code = ongoing.code();
+
+                state = QwpWsReconnectState::new(
+                    policy,
+                    "managed write reconnect",
+                    ReconnectReason::Disconnect,
+                    exhausted,
+                );
+                state.attempts += 1;
+                let (_, expired) = state.record_retryable_error(ongoing);
+                assert!(expired);
+                assert_eq!(state.last_error().code(), expected_code);
+                assert!(state.last_error().managed_handshake_refusal().is_none());
+
+                exhausted = state.retry_budget_exhausted_error();
+                assert_eq!(exhausted.code(), expected_code);
+                assert!(exhausted.managed_handshake_refusal().is_none());
+                assert_eq!(
+                    exhausted
+                        .msg()
+                        .matches("reconnect retry budget exhausted")
+                        .count(),
+                    1,
+                    "finite-budget cycle {cycle} must not re-wrap previous cycle's error: {}",
+                    exhausted.msg()
+                );
+                let len = exhausted.msg().len();
+                if let Some(base) = baseline_len {
+                    assert!(
+                        len <= base + 16,
+                        "finite-budget cycle {cycle} error length grew: {len} vs baseline {base}"
+                    );
+                } else {
+                    baseline_len = Some(len);
+                }
+            }
+        }
     }
 }

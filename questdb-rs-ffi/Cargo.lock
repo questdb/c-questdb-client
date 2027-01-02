@@ -1260,6 +1260,8 @@ dependencies = [
  "libc",
  "questdb-confstr-ffi",
  "questdb-rs",
+ "rustls",
+ "rustls-pki-types",
  "zeroize",
 ]
 

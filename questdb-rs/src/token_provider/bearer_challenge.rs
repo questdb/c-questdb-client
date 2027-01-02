@@ -101,9 +101,32 @@ pub(crate) fn bearer_error(www_authenticate: &str) -> Option<String> {
 /// The Bearer `error` of a rejected request's `WWW-Authenticate` header,
 /// sanitized and capped for diagnostics and the refresh decision.
 pub(crate) fn sanitized_bearer_error(www_authenticate: Option<&str>) -> Option<String> {
+    sanitized_bearer_error_redacted(www_authenticate, "")
+}
+
+/// Like [`sanitized_bearer_error`], while redacting `credential` (both before
+/// and after control-byte stripping, and strictly before length truncation)
+/// so an endpoint echoing the presented credential in `WWW-Authenticate` can
+/// never leak it into returned errors or structured fields.
+#[cfg_attr(not(feature = "_sender-qwp-ws"), allow(dead_code))]
+pub(crate) fn sanitized_bearer_error_redacted(
+    www_authenticate: Option<&str>,
+    credential: &str,
+) -> Option<String> {
+    const REDACTED: &str = "[redacted credential]";
     let error = bearer_error(www_authenticate?)?;
-    let clean = crate::display_text::sanitize_display_text(&error);
-    Some(clean.chars().take(MAX_BEARER_ERROR_CHARS).collect())
+    let pre = if !credential.is_empty() && error.contains(credential) {
+        error.replace(credential, REDACTED)
+    } else {
+        error
+    };
+    let clean = crate::display_text::sanitize_display_text(&pre);
+    let post = if !credential.is_empty() && clean.contains(credential) {
+        clean.replace(credential, REDACTED)
+    } else {
+        clean
+    };
+    Some(post.chars().take(MAX_BEARER_ERROR_CHARS).collect())
 }
 
 /// Whether a 401 whose Bearer challenge carried `bearer_error` warrants a token
