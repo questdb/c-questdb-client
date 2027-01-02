@@ -289,8 +289,11 @@ impl WsTransport {
     ///
     /// Uses the server's non-root path verbatim and normalizes empty or bare-root
     /// `"/"` paths to [`DEFAULT_PATH`] (`/read/v1`).
-    #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test convenience wrapper forwarding discovered-endpoint parameters directly"
+    )]
     pub(crate) fn connect_discovered<V: UpgradeHeaderValue>(
         config: &ReaderConfig,
         origin: &ParsedQwpOrigin,
@@ -301,16 +304,15 @@ impl WsTransport {
         deadline: Instant,
         abort: &LookupAbortHandle,
     ) -> Result<Self> {
-        let (tls_stream, handshake) = connect_discovered_upgraded(
+        let req = DiscoveredConnectRequest {
             config,
             origin,
             tls_identity,
             roots_reloader,
-            addr_offset,
             extra_headers,
-            deadline,
-            abort,
-        )?;
+        };
+        let (tls_stream, handshake) =
+            connect_discovered_upgraded(req, addr_offset, deadline, abort)?;
 
         let blocking_tcp = tls_stream.tcp.into_blocking()?;
         let stream = Stream::Tls(Box::new(rustls::StreamOwned::new(
@@ -331,29 +333,17 @@ impl WsTransport {
     /// chattering server cannot starve later candidates or outlive hub shutdown /
     /// Raft-fork cancellation. Converts the socket to blocking mode only after
     /// the initial frame is read.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn connect_discovered_with_initial_frame<V: UpgradeHeaderValue>(
-        config: &ReaderConfig,
-        origin: &ParsedQwpOrigin,
-        tls_identity: &TlsPeerName,
-        roots_reloader: &TlsRootsReloader,
+        req: DiscoveredConnectRequest<'_, V>,
         addr_offset: &mut usize,
-        extra_headers: &[(&'static str, V)],
         candidate_deadline: Instant,
         walk_deadline: Instant,
         abort: &LookupAbortHandle,
     ) -> Result<(Self, Option<(FrameHeader, Bytes)>)> {
+        let config = req.config;
         let effective_deadline = candidate_deadline.min(walk_deadline);
-        let (mut tls_stream, handshake) = connect_discovered_upgraded(
-            config,
-            origin,
-            tls_identity,
-            roots_reloader,
-            addr_offset,
-            extra_headers,
-            effective_deadline,
-            abort,
-        )?;
+        let (mut tls_stream, handshake) =
+            connect_discovered_upgraded(req, addr_offset, effective_deadline, abort)?;
 
         let server_version = validate_negotiated_headers(&handshake.headers, config)?;
         let mut mask_keys = MaskKeySource::new().map_err(|e| fmt!(ConfigError, "{}", e.0))?;
@@ -547,17 +537,28 @@ impl Write for TlsAbortableStream<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Endpoint and TLS parameters for dialing a coordinator-discovered egress server.
+pub(crate) struct DiscoveredConnectRequest<'a, V: UpgradeHeaderValue> {
+    pub(crate) config: &'a ReaderConfig,
+    pub(crate) origin: &'a ParsedQwpOrigin,
+    pub(crate) tls_identity: &'a TlsPeerName,
+    pub(crate) roots_reloader: &'a TlsRootsReloader,
+    pub(crate) extra_headers: &'a [(&'static str, V)],
+}
+
 fn connect_discovered_upgraded<'a, V: UpgradeHeaderValue>(
-    config: &ReaderConfig,
-    origin: &ParsedQwpOrigin,
-    tls_identity: &TlsPeerName,
-    roots_reloader: &TlsRootsReloader,
+    req: DiscoveredConnectRequest<'_, V>,
     addr_offset: &mut usize,
-    extra_headers: &[(&'static str, V)],
     deadline: Instant,
     abort: &'a LookupAbortHandle,
 ) -> Result<(TlsAbortableStream<'a>, DataPlaneHandshake)> {
+    let DiscoveredConnectRequest {
+        config,
+        origin,
+        tls_identity,
+        roots_reloader,
+        extra_headers,
+    } = req;
     let path = resolved_discovered_path(origin);
     validate_outbound_http_path(path)?;
     let host_header = TlsPeerName::format_http_host(&origin.host, origin.port);

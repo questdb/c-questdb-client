@@ -469,7 +469,10 @@ impl ColumnConn {
     /// failure proven to precede transmission ([`PublishError::BeforeWrite`]).
     /// Publish-only callers treat both alike; the ACKing flush path uses the
     /// distinction to classify delivery certainty (see `FlushFailure`).
-    #[cfg_attr(not(any(test, feature = "arrow-ingress")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "arrow-ingress")),
+        allow(dead_code, reason = "called by arrow-ingress and unit tests")
+    )]
     pub(crate) fn publish_qwp<F>(
         &mut self,
         encode: F,
@@ -619,15 +622,33 @@ impl ColumnConn {
 
     /// Drain any QWP responses available without blocking, processing each
     /// (OK acks, durable acks, etc.) into the in-flight bookkeeping.
+    #[cfg_attr(
+        not(any(test, feature = "arrow-ingress")),
+        allow(dead_code, reason = "called by arrow-ingress and unit tests")
+    )]
     pub(crate) fn try_drain_acks(&mut self) -> Result<()> {
+        self.try_drain_acks_capped(None)
+    }
+
+    /// Like [`try_drain_acks`](Self::try_drain_acks), while bounding inbound
+    /// control-frame chatter and PONG writes by `max_wait` when supplied.
+    pub(crate) fn try_drain_acks_capped(&mut self, max_wait: Option<Duration>) -> Result<()> {
         if self.must_close || self.stream.is_none() {
             return Err(error::fmt!(
                 SocketError,
                 "QWP/WebSocket connection latched as terminal."
             ));
         }
-        while let Some(response) = self.try_recv_qwp_response(None)? {
+        let base_timeout = socket_timeout_opt(self.request_timeout);
+        let effective = max_wait
+            .map(|cap| effective_sync_timeout(self.request_timeout, Some(cap)).unwrap_or(cap));
+        let deadline = WaitDeadline::from_budget(effective, WaitTimeoutKind::SyncAck);
+        while let Some(response) = self.try_recv_qwp_response(deadline)? {
             self.process_response(response)?;
+            self.remaining_or_timeout(deadline)?;
+        }
+        if deadline.is_some() {
+            self.set_timeouts(base_timeout, base_timeout)?;
         }
         Ok(())
     }
@@ -640,7 +661,10 @@ impl ColumnConn {
     /// frees nothing, so the loop waits for `in_flight` to actually fall rather
     /// than for the first OK. One monotonic deadline bounds the wait across
     /// every inbound frame including Ping/Pong chatter.
-    #[cfg_attr(not(any(test, feature = "arrow-ingress")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "arrow-ingress")),
+        allow(dead_code, reason = "called by arrow-ingress and unit tests")
+    )]
     pub(crate) fn drain_one_ack_blocking(&mut self) -> Result<()> {
         self.drain_one_ack_blocking_capped(None)
     }
@@ -4052,5 +4076,65 @@ mod tests {
             armed.is_some_and(|t| t <= Duration::from_millis(150)),
             "publish_qwp_with_timeout must cap socket write timeout below request_timeout (30 s), got {armed:?}"
         );
+    }
+
+    #[test]
+    fn try_drain_acks_capped_bounds_ping_chatter_and_restores_timeouts() {
+        use crate::ws::nosigpipe::NoSigpipeTcp;
+
+        // Subcase 1: Single Ping within cap sends Pong and restores base request_timeout.
+        {
+            let (client, mut server) = loopback_pair();
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::LegacyReplicated,
+            );
+            conn.request_timeout = Duration::from_secs(30);
+            // Server-to-client unmasked Ping frame (FIN=1, opcode=0x9, payload="hi").
+            conn.leftover.extend_from_slice(&[0x89, 0x02, b'h', b'i']);
+
+            conn.try_drain_acks_capped(Some(Duration::from_millis(120)))
+                .expect("single ping within cap must drain cleanly");
+
+            server
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("server read timeout");
+            let mut pong = [0u8; 8];
+            server.read_exact(&mut pong).expect("server receives pong");
+            assert_eq!(pong[0], 0x8A, "expected FIN Pong opcode");
+            assert_eq!(
+                plain_tcp(&conn).write_timeout().expect("write_timeout"),
+                Some(Duration::from_secs(30)),
+                "base request_timeout must be restored after capped drain"
+            );
+        }
+
+        // Subcase 2: Continuous Ping chatter hits deterministic cap deadline without looping.
+        {
+            let (client, _server) = loopback_pair();
+            let mut conn = ColumnConn::for_test(
+                WsStream::Plain(NoSigpipeTcp::new(client).expect("nosigpipe")),
+                DurableAckTiers::LegacyReplicated,
+            );
+            conn.request_timeout = Duration::from_secs(30);
+            for _ in 0..8 {
+                conn.leftover.extend_from_slice(&[0x89, 0x02, b'p', b'!']);
+            }
+
+            let _clock = TestClockGuard::with_steps(&[
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+            ]);
+            let err = conn
+                .try_drain_acks_capped(Some(Duration::from_millis(120)))
+                .expect_err("continuous ping chatter must trip close cap deadline");
+            assert_eq!(err.code(), crate::ErrorCode::SocketError);
+            assert!(
+                conn.must_close(),
+                "deadline expiry during capped drain must latch connection"
+            );
+        }
     }
 }

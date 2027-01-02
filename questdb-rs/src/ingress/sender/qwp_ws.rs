@@ -4926,23 +4926,33 @@ fn managed_write_error_is_retryable_in_round(err: &crate::Error) -> bool {
 /// Selects the retryable error to retain or return when an attempt or round ends.
 ///
 /// When `budget_expired` is true (remaining budget cannot cover the next backoff
-/// sleep or the deadline was reached) and the final attempt ended only with a
-/// generic expiry error (`DiscoveryUnavailable` or `ConnectTimeout`), preserve a
-/// prior specific `ManagedHandshakeRefused` instead of overwriting it.
+/// sleep or the deadline was reached):
+/// - If the final attempt ended only with a generic expiry error
+///   (`DiscoveryUnavailable` or `ConnectTimeout`), preserve a prior specific
+///   `ManagedHandshakeRefused` instead of overwriting it.
+/// - If the final attempt ended only because a retry `lookup_fresh` timed out
+///   against the exhausted connect budget (`is_discovery_lookup_budget_timeout()`),
+///   preserve any prior non-`DiscoveryUnavailable` data-plane error
+///   (`ConnectTimeout`, `SocketError`, etc.) so a healthy coordinator is not
+///   falsely blamed for connect-budget exhaustion.
 pub(crate) fn select_managed_write_retryable_error(
     prior: Option<crate::Error>,
     current: crate::Error,
     budget_expired: bool,
 ) -> crate::Error {
-    if budget_expired
-        && matches!(
+    if budget_expired && let Some(prev) = prior {
+        if matches!(
             current.code(),
             crate::ErrorCode::DiscoveryUnavailable | crate::ErrorCode::ConnectTimeout
-        )
-        && let Some(prev) = prior
-        && prev.code() == crate::ErrorCode::ManagedHandshakeRefused
-    {
-        return prev;
+        ) && prev.code() == crate::ErrorCode::ManagedHandshakeRefused
+        {
+            return prev;
+        }
+        if current.is_discovery_lookup_budget_timeout()
+            && prev.code() != crate::ErrorCode::DiscoveryUnavailable
+        {
+            return prev;
+        }
     }
     current
 }
@@ -5441,6 +5451,14 @@ pub(crate) fn connect_managed_write_round(
             },
         );
         let outcome = client.lookup_fresh(lookup_timeout, &attempt_abort);
+        let is_lookup_request_timeout = matches!(
+            &outcome,
+            crate::discovery::DiscoveryOutcome::Unavailable {
+                reason: crate::discovery::ReasonCode::RequestTimeout,
+                quorum_unavailable: false,
+                ..
+            }
+        );
 
         let attempt = match fencer.begin_connect(outcome, attempt_abort) {
             Ok(attempt) => attempt,
@@ -5462,6 +5480,11 @@ pub(crate) fn connect_managed_write_round(
                     let rem = overall_deadline.saturating_duration_since(now);
                     let raw_sleep = managed_write_retry_sleep(backoff);
                     let budget_expired = rem <= raw_sleep;
+                    let err = if budget_expired && is_lookup_request_timeout {
+                        err.with_discovery_lookup_budget_timeout()
+                    } else {
+                        err
+                    };
                     let selected = select_managed_write_retryable_error(
                         last_retryable_error.take(),
                         err,
@@ -13129,13 +13152,52 @@ mod tests {
                 Some("revision_conflict")
             );
 
-            // Generic or absent prior errors still surface the expiry error.
+            // Generic or absent prior errors still surface an untagged expiry error.
             let generic_prior = select_managed_write_retryable_error(
                 Some(crate::Error::new(crate::ErrorCode::SocketError, "reset")),
                 crate::Error::new(crate::ErrorCode::DiscoveryUnavailable, "lookup timed out"),
                 true,
             );
             assert_eq!(generic_prior.code(), crate::ErrorCode::DiscoveryUnavailable);
+
+            // A budget-truncated retry lookup timeout preserves prior data-plane errors
+            // at budget expiry, but still surfaces DiscoveryUnavailable mid-round or when
+            // no prior data-plane error exists.
+            let preserved_timeout = select_managed_write_retryable_error(
+                Some(crate::Error::new(
+                    crate::ErrorCode::ConnectTimeout,
+                    "upgrade timed out",
+                )),
+                crate::Error::new(crate::ErrorCode::DiscoveryUnavailable, "lookup timed out")
+                    .with_discovery_lookup_budget_timeout(),
+                true,
+            );
+            assert_eq!(preserved_timeout.code(), crate::ErrorCode::ConnectTimeout);
+
+            let mid_round_budget_timeout = select_managed_write_retryable_error(
+                Some(crate::Error::new(
+                    crate::ErrorCode::ConnectTimeout,
+                    "upgrade timed out",
+                )),
+                crate::Error::new(crate::ErrorCode::DiscoveryUnavailable, "lookup timed out")
+                    .with_discovery_lookup_budget_timeout(),
+                false,
+            );
+            assert_eq!(
+                mid_round_budget_timeout.code(),
+                crate::ErrorCode::DiscoveryUnavailable
+            );
+
+            let absent_prior_budget_timeout = select_managed_write_retryable_error(
+                None,
+                crate::Error::new(crate::ErrorCode::DiscoveryUnavailable, "lookup timed out")
+                    .with_discovery_lookup_budget_timeout(),
+                true,
+            );
+            assert_eq!(
+                absent_prior_budget_timeout.code(),
+                crate::ErrorCode::DiscoveryUnavailable
+            );
 
             let absent_prior = select_managed_write_retryable_error(
                 None,
@@ -13388,6 +13450,149 @@ mod tests {
                 release_stall.abort();
                 server.stop_and_join();
                 assert_eq!(err.code(), crate::ErrorCode::ConnectTimeout);
+            }
+
+            // Subtest D: Attempt 1 times out during data-plane HTTP upgrade (ConnectTimeout);
+            // Attempt 2 runs out of overall_deadline mid-lookup (ReasonCode::RequestTimeout,
+            // quorum_unavailable=false) -> must preserve ConnectTimeout instead of blaming
+            // the healthy coordinator with DiscoveryUnavailable.
+            {
+                let release_stall = Arc::new(LookupAbortHandle::new());
+                let release_srv = Arc::clone(&release_stall);
+                let (port, server) = spawn_managed_tls_server(1, move |_idx, _req| {
+                    ManagedTlsServerAction::StallUntil(Arc::clone(&release_srv))
+                });
+
+                struct FirstActiveThenReasonClient {
+                    snap: Arc<DiscoverySnapshot>,
+                    lookups: AtomicUsize,
+                    second_reason: ReasonCode,
+                    second_quorum_unavailable: bool,
+                }
+
+                impl DiscoveryClient for FirstActiveThenReasonClient {
+                    fn lookup_fresh(
+                        &self,
+                        timeout: Duration,
+                        abort: &LookupAbortHandle,
+                    ) -> DiscoveryOutcome {
+                        let n = self.lookups.fetch_add(1, Ordering::AcqRel) + 1;
+                        if n == 1 {
+                            return DiscoveryOutcome::Ok(Arc::clone(&self.snap));
+                        }
+                        let _ = abort.sleep_until(saturating_deadline(
+                            Instant::now(),
+                            timeout.saturating_add(Duration::from_millis(5)),
+                        ));
+                        DiscoveryOutcome::Unavailable {
+                            reason: self.second_reason,
+                            quorum_unavailable: self.second_quorum_unavailable,
+                            detail: "coordinator discovery lookup timed out".to_owned(),
+                        }
+                    }
+
+                    fn watch(
+                        &self,
+                        _after_cursor: Option<Cursor>,
+                        _attach_delay: Duration,
+                        _listener: Arc<dyn WatchListener>,
+                        _parent_stop: Option<LookupAbortHandle>,
+                    ) -> crate::Result<WatchHandle> {
+                        Ok(WatchHandle::noop())
+                    }
+
+                    fn pinned_scope(&self) -> ObservedScopePins {
+                        ObservedScopePins::default()
+                    }
+
+                    fn close(&self) {}
+                }
+
+                let mut qwp_ws_short_auth =
+                    QwpWsConfig::default().normalized_for_discovery().unwrap();
+                qwp_ws_short_auth.auth_timeout =
+                    ConfigSetting::new_specified(Duration::from_millis(80));
+
+                let client = Arc::new(FirstActiveThenReasonClient {
+                    snap: active_snapshot("127.0.0.1", port, 1, 1),
+                    lookups: AtomicUsize::new(0),
+                    second_reason: ReasonCode::RequestTimeout,
+                    second_quorum_unavailable: false,
+                });
+                let client_dyn: Arc<dyn DiscoveryClient> = client.clone();
+                let fencer = ManagedConnectFencer::new();
+                let slot = Arc::new(Mutex::new(None));
+                let root_abort = LookupAbortHandle::new();
+                let mut offset = 0usize;
+
+                let err = match connect_managed_write_round(
+                    &client_dyn,
+                    &fencer,
+                    &roots,
+                    Duration::from_millis(1_000),
+                    &slot,
+                    &mut offset,
+                    QwpWsConnectKind::Foreground,
+                    &qwp_ws_short_auth,
+                    None,
+                    None,
+                    None,
+                    &root_abort,
+                    Some(Duration::from_millis(400)),
+                ) {
+                    Ok(_) => panic!("expected round to fail at budget expiry"),
+                    Err(err) => err,
+                };
+                release_stall.abort();
+                server.stop_and_join();
+                assert_eq!(client.lookups.load(Ordering::Acquire), 2);
+                assert_eq!(
+                    err.code(),
+                    crate::ErrorCode::ConnectTimeout,
+                    "budget-exhausted retry lookup timeout must preserve prior ConnectTimeout, got: {err}"
+                );
+
+                // Subtest E: Same setup, except Attempt 2 reports explicit coordinator
+                // AuthorityUnavailable (quorum_unavailable=true) -> must still surface
+                // DiscoveryUnavailable rather than masking real coordinator unavailability.
+                let release_stall2 = Arc::new(LookupAbortHandle::new());
+                let release_srv2 = Arc::clone(&release_stall2);
+                let (port2, server2) = spawn_managed_tls_server(1, move |_idx, _req| {
+                    ManagedTlsServerAction::StallUntil(Arc::clone(&release_srv2))
+                });
+                let client2 = Arc::new(FirstActiveThenReasonClient {
+                    snap: active_snapshot("127.0.0.1", port2, 1, 1),
+                    lookups: AtomicUsize::new(0),
+                    second_reason: ReasonCode::AuthorityUnavailable,
+                    second_quorum_unavailable: true,
+                });
+                let client2_dyn: Arc<dyn DiscoveryClient> = client2.clone();
+                let fencer2 = ManagedConnectFencer::new();
+                let slot2 = Arc::new(Mutex::new(None));
+                let mut offset2 = 0usize;
+
+                let err2 = match connect_managed_write_round(
+                    &client2_dyn,
+                    &fencer2,
+                    &roots,
+                    Duration::from_millis(1_000),
+                    &slot2,
+                    &mut offset2,
+                    QwpWsConnectKind::Foreground,
+                    &qwp_ws_short_auth,
+                    None,
+                    None,
+                    None,
+                    &root_abort,
+                    Some(Duration::from_millis(400)),
+                ) {
+                    Ok(_) => panic!("expected round to fail at budget expiry"),
+                    Err(err) => err,
+                };
+                release_stall2.abort();
+                server2.stop_and_join();
+                assert_eq!(client2.lookups.load(Ordering::Acquire), 2);
+                assert_eq!(err2.code(), crate::ErrorCode::DiscoveryUnavailable);
             }
         }
 

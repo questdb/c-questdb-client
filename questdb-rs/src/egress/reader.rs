@@ -75,7 +75,9 @@ use crate::egress::server_event::{ServerEvent, ServerInfo, ServerRole, decode_fr
 use crate::egress::symbol_dict::SymbolDict;
 use crate::egress::tls::build_discovery_roots_reloader;
 use crate::egress::tracker::HostHealthTracker;
-use crate::egress::transport::{CLOSE_TIMEOUT, WRITE_TIMEOUT, WsTransport};
+use crate::egress::transport::{
+    CLOSE_TIMEOUT, DiscoveredConnectRequest, WRITE_TIMEOUT, WsTransport,
+};
 use crate::egress::wire::capabilities::{has_query_flags, has_query_timeout};
 use crate::egress::wire::header::HEADER_LEN;
 use crate::egress::wire::msg_kind::MsgKind;
@@ -4097,9 +4099,9 @@ struct DiscoveryWalkOutcome {
 /// Computes the refresh timeout for discovery reads.
 ///
 /// When a prior valid snapshot exists, clamps refresh to
-/// `min(lookup_timeout, remaining_budget / 2)` (using the outer failover
-/// budget when present) so at least half of the remaining budget is preserved
-/// for dialing replicas on quorum loss.
+/// `min(lookup_timeout, min(walk_rem, outer_rem) / 2)` so at least half of the
+/// tighter remaining budget (current walk or outer failover budget) is
+/// preserved for dialing cached replicas on quorum loss or coordinator timeout.
 fn compute_discovery_refresh_timeout(
     lookup_timeout: Duration,
     walk_deadline: Instant,
@@ -4120,8 +4122,9 @@ fn compute_discovery_refresh_timeout(
     if outer_rem.is_zero() {
         return Duration::ZERO;
     }
-    let half_outer = (outer_rem / 2).max(Duration::from_millis(1));
-    lookup_timeout.min(half_outer).min(walk_rem)
+    let effective_rem = walk_rem.min(outer_rem);
+    let half_budget = (effective_rem / 2).max(Duration::from_millis(1));
+    lookup_timeout.min(half_budget)
 }
 
 fn annotate_stale_snapshot_error(err: Error, stale_reason: Option<&str>) -> Error {
@@ -4159,12 +4162,14 @@ fn connect_discovered_server(
 ) -> Result<(WsTransport, Option<ServerInfo>)> {
     let endpoint_label = Endpoint::new(server.qwp_origin.host.clone(), server.qwp_origin.port);
     let (mut transport, initial_frame) = WsTransport::connect_discovered_with_initial_frame(
-        cfg,
-        &server.qwp_origin,
-        &server.tls_identity,
-        roots_reloader,
+        DiscoveredConnectRequest {
+            config: cfg,
+            origin: &server.qwp_origin,
+            tls_identity: &server.tls_identity,
+            roots_reloader,
+            extra_headers: upgrade_headers,
+        },
         addr_offset,
-        upgrade_headers,
         candidate_deadline,
         walk_deadline,
         abort,
@@ -6424,7 +6429,8 @@ mod tests {
                 compute_discovery_refresh_timeout(lookup_timeout, walk_dl, Some(fb_dl), true, now);
             assert_eq!(clamped, Duration::from_millis(2_000));
 
-            // Prior snapshot with generous failover budget (20,000 ms -> capped by lookup_timeout 5,000 ms).
+            // Prior snapshot with generous failover budget (20,000 ms) and generous walk
+            // (15,000 ms) -> half of min(15,000, 20,000) is 7,500 ms -> capped by lookup_timeout 5,000 ms.
             let fb_dl_big = now + Duration::from_millis(20_000);
             let capped = compute_discovery_refresh_timeout(
                 lookup_timeout,
@@ -6434,6 +6440,20 @@ mod tests {
                 now,
             );
             assert_eq!(capped, Duration::from_millis(5_000));
+
+            // Prior snapshot where the current walk (500 ms) is shorter than the outer
+            // failover budget (30,000 ms): must cap refresh at half of walk_rem (250 ms)
+            // so the remaining 250 ms is preserved for dialing healthy cached replicas.
+            let short_walk_dl = now + Duration::from_millis(500);
+            let long_fb_dl = now + Duration::from_millis(30_000);
+            let clamped_walk = compute_discovery_refresh_timeout(
+                lookup_timeout,
+                short_walk_dl,
+                Some(long_fb_dl),
+                true,
+                now,
+            );
+            assert_eq!(clamped_walk, Duration::from_millis(250));
         }
 
         #[test]

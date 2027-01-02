@@ -1322,7 +1322,10 @@ impl DirectColumnBackend {
             }
         };
 
-        self.conn.try_drain_acks().map_err(direct_not_delivered)?;
+        let preflight_cap = remaining_cap(cap_deadline).map_err(direct_not_delivered)?;
+        self.conn
+            .try_drain_acks_capped(preflight_cap)
+            .map_err(direct_not_delivered)?;
 
         // Whole-chunk fast path: no slicing, no extra allocation. Only when a
         // single frame would exceed the negotiated cap do we fall back to

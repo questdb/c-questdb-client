@@ -38,7 +38,9 @@ use crate::discovery::types::{
 };
 use crate::display_text::sanitize_display_text;
 use crate::error::{self, Error, ErrorCode, ManagedHandshakeRefusal, Result};
-use crate::token_provider::bearer_challenge::sanitized_bearer_error_redacted;
+use crate::token_provider::bearer_challenge::{
+    allows_token_refresh, sanitized_bearer_error, sanitized_bearer_error_redacted,
+};
 use crate::token_provider::redaction::sanitize_error_text;
 
 #[allow(dead_code)]
@@ -479,6 +481,8 @@ impl ManagedQwpUpgradeRequest {
         let credential = auth_header.map_or("", authorization_credential);
         if status == 401 || status == 403 {
             let www_authenticate = join_all_headers_ci(headers, "www-authenticate");
+            let raw_bearer_error = sanitized_bearer_error(www_authenticate.as_deref());
+            let allows_refresh = allows_token_refresh(raw_bearer_error.as_deref());
             let bearer_error =
                 sanitized_bearer_error_redacted(www_authenticate.as_deref(), credential);
             let detail = bearer_error
@@ -490,9 +494,11 @@ impl ManagedQwpUpgradeRequest {
                 "WebSocket upgrade authentication failed: HTTP status {status}{detail}{reason_detail}"
             )
             .with_ws_http_status(status)
-            .with_bearer_challenge_error(bearer_error);
+            .with_bearer_challenge_error(bearer_error)
+            .with_bearer_challenge_allows_refresh(allows_refresh);
         }
 
+        let raw_error_code = sanitize_error_code(headers);
         let error_code = sanitize_error_code_redacted(headers, credential);
         if (300..=399).contains(&status) {
             return managed_handshake_refused_error(
@@ -505,7 +511,7 @@ impl ManagedQwpUpgradeRequest {
             .with_ws_http_status(status);
         }
 
-        let retriable = error_code.as_deref() != Some("unsupported_configuration")
+        let retriable = raw_error_code.as_deref() != Some("unsupported_configuration")
             && (status == 409 || status == 421 || status == 429 || (500..=599).contains(&status));
 
         managed_handshake_refused_error(
@@ -2076,5 +2082,62 @@ mod tests {
             "unexpected body diagnostic: {}",
             err.msg()
         );
+    }
+
+    #[test]
+    fn classify_non_101_decides_refresh_and_retriability_before_redaction() {
+        // 1. Opaque token "token" overlaps with "invalid_token": diagnostic is redacted,
+        //    yet 401 token refresh remains permitted.
+        let err_401_refresh = ManagedQwpUpgradeRequest::classify_non_101(
+            401,
+            &[("WWW-Authenticate", "Bearer error=\"invalid_token\"")],
+            b"",
+            Some("Bearer token"),
+        );
+        assert_eq!(err_401_refresh.code(), ErrorCode::AuthError);
+        assert!(
+            err_401_refresh.upgrade_401_allows_token_refresh(),
+            "401 invalid_token must still allow refresh when credential overlaps token text"
+        );
+        assert_eq!(
+            err_401_refresh.bearer_challenge_error(),
+            Some("invalid_[redacted credential]")
+        );
+        assert!(!err_401_refresh.msg().contains("invalid_token"));
+
+        // 2. Opaque token "scope" overlaps with "insufficient_scope": refresh remains denied.
+        let err_401_scope = ManagedQwpUpgradeRequest::classify_non_101(
+            401,
+            &[("WWW-Authenticate", "Bearer error=\"insufficient_scope\"")],
+            b"",
+            Some("Bearer scope"),
+        );
+        assert!(!err_401_scope.upgrade_401_allows_token_refresh());
+        assert_eq!(
+            err_401_scope.bearer_challenge_error(),
+            Some("insufficient_[redacted credential]")
+        );
+
+        // 3. Opaque token "configuration" overlaps with "unsupported_configuration":
+        //    refusal stays terminal (non-retriable) while diagnostic remains redacted.
+        let err_500_terminal = ManagedQwpUpgradeRequest::classify_non_101(
+            500,
+            &[("X-QuestDB-Error-Code", "unsupported_configuration")],
+            b"",
+            Some("Bearer configuration"),
+        );
+        assert_eq!(err_500_terminal.code(), ErrorCode::ManagedHandshakeRefused);
+        let refusal = err_500_terminal
+            .managed_handshake_refusal()
+            .expect("structured refusal");
+        assert!(
+            !refusal.is_retriable(),
+            "unsupported_configuration must remain non-retriable when credential overlaps code text"
+        );
+        assert_eq!(
+            refusal.error_code(),
+            Some("unsupported_[redacted credential]")
+        );
+        assert!(!err_500_terminal.msg().contains("unsupported_configuration"));
     }
 }

@@ -507,6 +507,10 @@ struct PoolState<S> {
     /// Disk-backed store-and-forward slot reservations. Empty for in-memory
     /// SF and direct senders; populated for pool-minted disk slot indices.
     slots: SlotReservations,
+    /// Number of threads currently parked inside the acquire-timeout condvar
+    /// wait (test-only synchronization hook).
+    #[cfg(test)]
+    waiting_acquire: usize,
 }
 
 impl<S> Default for PoolState<S> {
@@ -516,6 +520,8 @@ impl<S> Default for PoolState<S> {
             in_use: 0,
             closing: 0,
             slots: SlotReservations::default(),
+            #[cfg(test)]
+            waiting_acquire: 0,
         }
     }
 }
@@ -531,6 +537,8 @@ impl<S> PoolState<S> {
             in_use: 0,
             closing: 0,
             slots: SlotReservations::with_disk_slots(pool_max),
+            #[cfg(test)]
+            waiting_acquire: 0,
         }
     }
 
@@ -3434,11 +3442,19 @@ fn pick_sender_inner<S: PoolableSender>(
                 continue;
             }
             if let Some(wait_for) = remaining_wait(&mut acquire_deadline, inner.acquire_timeout) {
+                #[cfg(test)]
+                {
+                    state.waiting_acquire += 1;
+                }
                 let (next_state, _) = match cv.wait_timeout(state, wait_for) {
                     Ok((guard, result)) => (guard, result),
                     Err(poisoned) => poisoned.into_inner(),
                 };
                 state = next_state;
+                #[cfg(test)]
+                {
+                    state.waiting_acquire = state.waiting_acquire.saturating_sub(1);
+                }
                 continue;
             }
             let in_use = state.in_use;
@@ -4000,6 +4016,7 @@ fn return_sfa_to_pool(
             state.closing += 1;
         } else {
             state.in_use = state.in_use.saturating_sub(1);
+            inner.cv.notify_all();
         }
     }
     let _release = release_slot.then(|| SenderSlotRelease {
@@ -6705,6 +6722,61 @@ mod tests {
             st.in_use = 0;
             st.closing = 0;
         }
+        db.close();
+    }
+
+    #[test]
+    fn discarding_in_memory_sender_notifies_waiting_borrower_at_capacity() {
+        let client = FakeHubDiscoveryClient::new(crate::discovery::DiscoveryOutcome::Unavailable {
+            reason: crate::discovery::ReasonCode::BootPending,
+            quorum_unavailable: false,
+            detail: "unused".to_owned(),
+        });
+        let (events, _) = make_recording_connection_events();
+        let db = make_test_discovery_db_with_conf(
+            client,
+            events,
+            "sender_pool_min=0;sender_pool_max=1;lazy_connect=true;\
+             pool_reap=manual;acquire_timeout_ms=10000;close_flush_timeout_millis=0;",
+        );
+
+        let mut s1 = db.borrow_sender().expect("borrow first in-memory sender");
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let s2 = db.borrow_sender().expect(
+                    "waiting borrower must wake when discarded in-memory sender releases capacity",
+                );
+                drop(s2);
+            });
+
+            // Wait deterministically until the second borrower is parked inside
+            // `inner.cv.wait_timeout` (lock released atomically by wait_timeout).
+            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let waiting = super::lock_state(&db.inner.state).waiting_acquire;
+                if waiting == 1 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < wait_deadline,
+                    "waiter thread did not enter acquire condvar wait"
+                );
+                std::thread::yield_now();
+            }
+
+            // Discard the in-memory sender (slot_index == None): must decrement
+            // `in_use` and wake the waiting borrower immediately instead of letting
+            // it stall for acquire_timeout_ms=10000.
+            let t0 = std::time::Instant::now();
+            s1.drop_on_return();
+            drop(s1);
+            waiter.join().expect("waiter thread panicked");
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(5),
+                "waiting borrower stalled instead of waking on discarded in-memory sender: {:?}",
+                t0.elapsed()
+            );
+        });
         db.close();
     }
 }

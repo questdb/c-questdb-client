@@ -584,6 +584,14 @@ struct ErrorInner {
     /// context to its message (notably after a WebSocket upgrade 401).
     #[cfg(feature = "_sender-qwp-ws")]
     terminal_token_provider_failure: bool,
+    /// Set when a managed write `DiscoveryUnavailable` error originated purely
+    /// from a client-side `lookup_fresh` `RequestTimeout` at overall connect
+    /// budget expiry (as opposed to an explicit coordinator unavailability
+    /// refusal/quorum loss). Prevents tail-end budget exhaustion during a retry
+    /// lookup from clobbering an earlier data-plane error (`ConnectTimeout`,
+    /// `SocketError`, etc.).
+    #[cfg(feature = "_sender-qwp-ws")]
+    discovery_lookup_budget_timeout: bool,
     /// Structured OIDC failure details retained across conversion into the
     /// client-wide error type. OIDC-only.
     #[cfg(feature = "_oidc")]
@@ -612,10 +620,16 @@ struct ErrorInner {
     #[cfg(any(feature = "_sender-qwp-ws", feature = "_egress"))]
     ws_http_status: Option<u16>,
     /// The `error` parameter of a `WWW-Authenticate: Bearer` challenge on a
-    /// rejected WebSocket upgrade, sanitized. Decides whether a 401 is worth a
-    /// token refresh (RFC 6750 §3.1).
+    /// rejected WebSocket upgrade, sanitized (and redacted when carrying
+    /// managed-write diagnostics).
     #[cfg(any(feature = "_sender-qwp-ws", feature = "_egress"))]
     bearer_challenge_error: Option<String>,
+    /// Pre-redaction token-refresh eligibility decision for a 401 Bearer
+    /// challenge, kept separate from `bearer_challenge_error` so credential
+    /// redaction of short tokens (e.g. `"token"`) cannot turn an eligible
+    /// `invalid_token` challenge into a non-refreshable error.
+    #[cfg(any(feature = "_sender-qwp-ws", feature = "_egress"))]
+    bearer_challenge_allows_refresh: Option<bool>,
     /// How a token source or provider classified its failure.
     #[cfg(any(
         feature = "_sender-http",
@@ -646,6 +660,8 @@ impl Error {
             managed_handshake_refusal: None,
             #[cfg(feature = "_sender-qwp-ws")]
             terminal_token_provider_failure: false,
+            #[cfg(feature = "_sender-qwp-ws")]
+            discovery_lookup_budget_timeout: false,
             #[cfg(feature = "_oidc")]
             oidc_error: None,
             #[cfg(feature = "_sender-qwp-ws")]
@@ -660,6 +676,8 @@ impl Error {
             ws_http_status: None,
             #[cfg(any(feature = "_sender-qwp-ws", feature = "_egress"))]
             bearer_challenge_error: None,
+            #[cfg(any(feature = "_sender-qwp-ws", feature = "_egress"))]
+            bearer_challenge_allows_refresh: None,
             #[cfg(any(
                 feature = "_sender-http",
                 feature = "_sender-qwp-ws",
@@ -813,6 +831,17 @@ impl Error {
         self.0.terminal_token_provider_failure
     }
 
+    #[cfg(feature = "_sender-qwp-ws")]
+    pub(crate) fn with_discovery_lookup_budget_timeout(mut self) -> Self {
+        self.0.discovery_lookup_budget_timeout = true;
+        self
+    }
+
+    #[cfg(feature = "_sender-qwp-ws")]
+    pub(crate) fn is_discovery_lookup_budget_timeout(&self) -> bool {
+        self.0.discovery_lookup_budget_timeout
+    }
+
     /// Attach the structured OIDC failure that produced this client-wide
     /// error. This preserves device-flow diagnostics for FFI and other generic
     /// error consumers without adding OIDC-specific variants to [`ErrorCode`].
@@ -841,6 +870,10 @@ impl Error {
         self.0.msg = msg.into();
         if code != ErrorCode::ManagedHandshakeRefused {
             self.0.managed_handshake_refusal = None;
+        }
+        #[cfg(feature = "_sender-qwp-ws")]
+        if code != ErrorCode::DiscoveryUnavailable {
+            self.0.discovery_lookup_budget_timeout = false;
         }
         self
     }
@@ -1011,6 +1044,15 @@ impl Error {
         self
     }
 
+    /// Record the pre-redaction token-refresh decision for a 401 Bearer
+    /// challenge so redaction of the diagnostic `bearer_challenge_error`
+    /// text cannot suppress a valid `invalid_token` refresh.
+    #[cfg(feature = "_sender-qwp-ws")]
+    pub(crate) fn with_bearer_challenge_allows_refresh(mut self, allows_refresh: bool) -> Self {
+        self.0.bearer_challenge_allows_refresh = Some(allows_refresh);
+        self
+    }
+
     #[cfg(all(test, any(feature = "_sender-qwp-ws", feature = "_egress")))]
     pub(crate) fn bearer_challenge_error(&self) -> Option<&str> {
         self.0.bearer_challenge_error.as_deref()
@@ -1022,9 +1064,11 @@ impl Error {
     #[cfg(any(feature = "_sender-qwp-ws", feature = "_egress"))]
     pub(crate) fn upgrade_401_allows_token_refresh(&self) -> bool {
         self.ws_http_status() == Some(401)
-            && crate::token_provider::bearer_challenge::allows_token_refresh(
-                self.0.bearer_challenge_error.as_deref(),
-            )
+            && self.0.bearer_challenge_allows_refresh.unwrap_or_else(|| {
+                crate::token_provider::bearer_challenge::allows_token_refresh(
+                    self.0.bearer_challenge_error.as_deref(),
+                )
+            })
     }
 
     /// Get the error code (category) of this error.

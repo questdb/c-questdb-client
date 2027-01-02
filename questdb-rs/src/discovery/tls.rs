@@ -58,6 +58,10 @@ pub(crate) const MAX_CERT_OR_KEY_FILE_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_ROOTS_FILE_BYTES: usize = 8 * 1024 * 1024;
 /// Single retry delay for transient rotation windows (missing, empty, parse, or pair mismatch).
 const RELOAD_RETRY_DELAY: Duration = Duration::from_millis(50);
+/// Startup budget for initial TLS reloader construction: large enough for the
+/// single `RELOAD_RETRY_DELAY` sleep plus the second file read even under CI
+/// scheduler jitter, while keeping startup strictly bounded.
+const STARTUP_RELOAD_BUDGET: Duration = Duration::from_millis(500);
 
 fn tls_err(msg: impl Into<String>, coordinator: bool) -> Error {
     let err = Error::new(ErrorCode::TlsError, msg);
@@ -691,6 +695,19 @@ impl CoordinatorTlsReloader {
     /// startup error without echoing raw file paths or keys.
     #[allow(dead_code)]
     pub(crate) fn new(paths: DiscoveryTlsPaths, fallback_ca: CertificateAuthority) -> Result<Self> {
+        Self::new_inner(
+            paths,
+            fallback_ca,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn new_inner(
+        paths: DiscoveryTlsPaths,
+        fallback_ca: CertificateAuthority,
+        #[cfg(test)] before_retry_sleep: Option<BeforeRetryHook>,
+    ) -> Result<Self> {
         if paths.cert.is_some() != paths.key.is_some() {
             return Err(tls_err(
                 "discovery_tls_cert and discovery_tls_key must be configured together",
@@ -714,9 +731,9 @@ impl CoordinatorTlsReloader {
             #[cfg(test)]
             retry_delay: Mutex::new(None),
             #[cfg(test)]
-            before_retry_sleep: Mutex::new(None),
+            before_retry_sleep: Mutex::new(before_retry_sleep),
         };
-        let startup_deadline = Instant::now() + RELOAD_RETRY_DELAY;
+        let startup_deadline = Instant::now() + STARTUP_RELOAD_BUDGET;
         let abort = LookupAbortHandle::new();
         reloader.refresh(startup_deadline, &abort)?;
         Ok(reloader)
@@ -1024,6 +1041,21 @@ impl TlsRootsReloader {
         password: Option<Zeroizing<String>>,
         fallback_ca: CertificateAuthority,
     ) -> Result<Self> {
+        Self::new_inner(
+            roots_path,
+            password,
+            fallback_ca,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn new_inner(
+        roots_path: Option<PathBuf>,
+        password: Option<Zeroizing<String>>,
+        fallback_ca: CertificateAuthority,
+        #[cfg(test)] before_retry_sleep: Option<BeforeRetryHook>,
+    ) -> Result<Self> {
         if roots_path.is_none() && password.is_some() {
             return Err(tls_err(
                 "tls_roots_password requires an explicit tls_roots file path",
@@ -1042,9 +1074,9 @@ impl TlsRootsReloader {
             #[cfg(test)]
             retry_delay: Mutex::new(None),
             #[cfg(test)]
-            before_retry_sleep: Mutex::new(None),
+            before_retry_sleep: Mutex::new(before_retry_sleep),
         };
-        let startup_deadline = Instant::now() + RELOAD_RETRY_DELAY;
+        let startup_deadline = Instant::now() + STARTUP_RELOAD_BUDGET;
         let abort = LookupAbortHandle::new();
         reloader.client_config(startup_deadline, &abort)?;
         Ok(reloader)
@@ -2588,5 +2620,45 @@ mod tests {
             parse_single_private_key_pem_zeroizing(&two_keys),
             Err(ReloadError::Fatal(_))
         ));
+    }
+
+    #[test]
+    fn constructors_recover_when_tls_file_repaired_during_startup_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_ca = fixture_bytes("server_rootCA.pem");
+
+        // 1. CoordinatorTlsReloader: empty file on attempt 1, repaired before retry sleep.
+        let coord_ca = dir.path().join("coord_startup_ca.pem");
+        fs::write(&coord_ca, b"").unwrap();
+        let coord_ca_repair = coord_ca.clone();
+        let valid_ca_coord = valid_ca.clone();
+        let coord_reloader = CoordinatorTlsReloader::new_inner(
+            DiscoveryTlsPaths {
+                roots: Some(coord_ca),
+                cert: None,
+                key: None,
+                identity: None,
+            },
+            CertificateAuthority::PemFile,
+            Some(Arc::new(move || {
+                fs::write(&coord_ca_repair, &valid_ca_coord).unwrap();
+            })),
+        )
+        .expect("CoordinatorTlsReloader startup must recover on second attempt after retry sleep");
+        assert!(coord_reloader.active.lock().unwrap().is_some());
+
+        // 2. TlsRootsReloader: missing file on attempt 1, created before retry sleep.
+        let dp_ca = dir.path().join("dp_startup_ca.pem");
+        let dp_ca_repair = dp_ca.clone();
+        let dp_reloader = TlsRootsReloader::new_inner(
+            Some(dp_ca),
+            None,
+            CertificateAuthority::PemFile,
+            Some(Arc::new(move || {
+                fs::write(&dp_ca_repair, &valid_ca).unwrap();
+            })),
+        )
+        .expect("TlsRootsReloader startup must recover on second attempt after retry sleep");
+        assert!(dp_reloader.active.lock().unwrap().is_some());
     }
 }
